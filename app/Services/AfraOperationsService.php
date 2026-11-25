@@ -116,7 +116,7 @@ class AfraOperationsService
     }
 
     /** Creates the return slip (FR) for the parcels received: their stock goes back to the warehouse. */
-    public function receiveReturns(int $accountId, int $warehouseId, array $orderIds, ?string $title = null): array
+    public function receiveReturns(int $accountId, int $warehouseId, array $orderIds, ?string $title = null, ?UploadedFile $file = null): array
     {
         $orders = $this->afraOrders($accountId)->whereIn('orders.id', $orderIds)->whereNull('shipment_id')
             ->whereNotIn('order_status_id', [AfraShippingService::PAID_STATUS, AfraShippingService::RETURNED_STATUS])->get();
@@ -124,10 +124,12 @@ class AfraOperationsService
             throw new AfraException('Aucune commande à mettre sur le bon de retour.');
         }
 
+        $documentPath = $file && $file->isValid() ? $file->store('shipments/returns', 'public') : null;
+
         return $this->createSlip(self::SLIP_RETURN, $warehouseId, $title ?: 'Retour Afra '.now()->format('d/m/Y H:i'),
             // keep the delivery fee already known: the return slip must not erase it
             $orders->map(fn ($o) => ['id' => $o->id, 'carrier_price' => (float) $o->real_carrier_price])->values()->all(),
-            null, $orders->count());
+            null, $orders->count(), $documentPath);
     }
 
     // endregion

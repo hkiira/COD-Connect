@@ -383,10 +383,11 @@ class AfraShippingController extends Controller
             'order_ids'    => 'required|array|min:1',
             'order_ids.*'  => 'integer',
             'title'        => 'nullable|string|max:255',
+            'file'         => 'nullable|file|mimes:pdf|max:20480',
         ]);
 
         return $this->attempt(fn () => $operations->receiveReturns(
-            $this->accountId(), $data['warehouse_id'], $data['order_ids'], $data['title'] ?? null
+            $this->accountId(), $data['warehouse_id'], $data['order_ids'], $data['title'] ?? null, $request->file('file')
         ));
     }
 
