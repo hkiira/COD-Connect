@@ -1,57 +1,101 @@
 # Production deployment with aaPanel
 
-The application is deployed on the server itself: pull the code, then run `scripts/deploy.sh`. There is no
-GitHub Actions deployment (it needed SSH secrets and a deploy user; it was removed).
+GitHub Actions connects to aaPanel over SSH on pushes to `main` and runs `scripts/deploy.sh main` in the server checkout.
+The same workflow supports a manual run from `main`. It deploys the latest commit on `origin/main` when it runs.
 
 ## One-time server setup
 
-1. Create the website in aaPanel with the Laravel `public` directory as document root.
-2. Clone the repository into the application folder (the `origin` remote must point to
-   `https://github.com/hkiira/COD-Connect.git`). For a private repository add the server's SSH key under
-   **GitHub → Settings → Deploy keys** (read-only is enough) and clone with the SSH URL.
-3. Create `.env` from `.env.example` and fill it in (database, `APP_KEY`, mail, the `WOOCOMMERCE_*` and `AFRA_*`
-   variables below). Never commit `.env` and never change `APP_KEY` afterwards: stored credentials are encrypted
-   with it.
-4. Make sure PHP CLI is 8.3 or newer (`php -v`). If `php` points to an older version use the full aaPanel path, for
-   example `/www/server/php/83/bin/php`.
-5. The web user must be able to write `storage` and `bootstrap/cache`:
-   `chown -R www:www storage bootstrap/cache`.
-6. Add the cron below (aaPanel → Cron → Shell Script, every minute): the scheduler runs the Afra and WooCommerce
-   jobs, so without it nothing is imported or pushed automatically.
+1. Create a dedicated Linux user such as `codconnect-deploy` with Bash and regular user privileges. Give it ownership
+   of an empty project directory such as `/www/wwwroot/codconnect`. Use a reachable SSH port for the GitHub-hosted runner.
+2. For a private repo, create an SSH key as `codconnect-deploy` on the VPS and add its public key under **GitHub → Settings
+   → Deploy keys** with read-only access. Verify GitHub's host key on the VPS before the first clone. As the deploy user,
+   clone `git@github.com:hkiira/COD-Connect.git` into the project directory. Once the workflow is on `main`, make sure the
+   checkout contains the updated `scripts/deploy.sh` before configuring Actions. [GitHub SSH fingerprints](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints)
+3. Set the aaPanel site document root to the Laravel `public` directory. Select PHP 8.4 for the site and check that
+   `/www/server/php/84/bin/php -v` reports at least PHP 8.4.1 for the current `composer.lock`. Install Composer, `flock`
+   (available in `util-linux`) and `setfacl` (available in `acl`).
+4. For a migration, restore the production database, `.env`, `storage/app`, Passport keys under `storage/oauth-*.key`
+   and any existing files in `public/qrcodes`. Use the original `APP_KEY` so stored credentials can be decrypted. Update
+   the database connection and paths for this VPS, and set `APP_ENV=production` and `APP_DEBUG=false`. For a fresh install,
+   configure `.env` from `.env.example` and generate Laravel and Passport keys once.
+5. Give both the deploy user and the aaPanel PHP user runtime access. Run these commands as a server administrator from
+   the project directory, using the actual PHP user if it differs from `www`.
 
    ```bash
-   cd /www/wwwroot/<site> && php artisan schedule:run >> /dev/null 2>&1
+   deploy_user=codconnect-deploy
+   web_user=www
+   sudo install -d -m 755 -o "$deploy_user" -g "$deploy_user" public/qrcodes
+   sudo setfacl -R -m "u:$deploy_user:rwX,u:$web_user:rwX" storage bootstrap/cache public/qrcodes
+   sudo find storage bootstrap/cache public/qrcodes -type d \
+       -exec setfacl -m "d:u:$deploy_user:rwx,d:u:$web_user:rwx" {} +
+
+   for file in .env storage/oauth-*.key storage/app/google/credentials.json; do
+       [ -f "$file" ] || continue
+       sudo chown "$deploy_user:$deploy_user" "$file"
+       sudo setfacl -b "$file"
+       sudo chmod 600 "$file"
+       sudo setfacl -m "u:$web_user:r--" "$file"
+   done
    ```
 
-## Deploying an update
+6. Once the new site is live, run this in **aaPanel → Cron → Shell Script** every minute. The scheduler imports
+   WooCommerce orders and starts the WooCommerce and Afra queue workers.
 
-Over SSH (or aaPanel → Terminal), in the application folder:
+   ```bash
+   cd /www/wwwroot/codconnect && /www/server/php/84/bin/php artisan schedule:run
+   ```
 
-```bash
-cd /www/wwwroot/<site>
-bash scripts/deploy.sh                # branch main
-bash scripts/deploy.sh feat/something # another branch
-```
+## Configure GitHub Actions
 
-With another PHP or a Composer that is not in `PATH`:
-
-```bash
-PHP_BIN=/www/server/php/83/bin/php COMPOSER_BIN=/usr/local/bin/composer bash scripts/deploy.sh
-```
-
-The script refuses to run when tracked files were edited by hand on the server (`git stash` or
-`git checkout -- .` first), fast-forwards to `origin/<branch>`, runs `composer install --no-dev`,
-`php artisan migrate --force`, rebuilds the caches (`artisan optimize`) and restarts the queue workers. It never
-touches `.env`, `storage` or any file that Git does not track.
-
-If something goes wrong, go back to the previous commit and deploy again:
+Generate a dedicated key for GitHub Actions to connect to the VPS. On a trusted workstation, choose an unused key path.
 
 ```bash
-git log --oneline -5
-git checkout <previous commit>    # then: php artisan optimize:clear && php artisan optimize
+ssh-keygen -t ed25519 -N '' -C codconnect-actions -f ~/.ssh/codconnect-actions
 ```
 
-(Migrations are not undone automatically: restore the database backup if one has to be reverted.)
+Append the `.pub` key, prefixed by `restrict `, to `~/.ssh/authorized_keys` for `codconnect-deploy` on the VPS. Set
+permissions to `700` on its `.ssh` directory and `600` on `authorized_keys`. For the known-hosts value, read the VPS's
+public SSH host key from the aaPanel terminal using the exact host set in `AAPANEL_HOST`.
+
+```bash
+sudo awk -v host='203.0.113.10' '{ print host, $1, $2 }' /etc/ssh/ssh_host_ed25519_key.pub
+```
+
+Replace the example address with the VPS IP or hostname. For a custom SSH port, use the corresponding known-hosts
+format, such as `host='[203.0.113.10]:2222'`. Use the active SSH host public key if the server uses a different key file.
+
+In the GitHub repo, open **Settings → Secrets and variables → Actions** and add the following repository secrets.
+
+| Secret | Value |
+| --- | --- |
+| `AAPANEL_HOST` | SSH hostname or public IP of the new VPS |
+| `AAPANEL_SSH_KEY` | Full private key `codconnect-actions` generated on the workstation |
+| `AAPANEL_KNOWN_HOSTS` | Full known-hosts line from the VPS terminal |
+
+Add these under **Variables** on the same page. [GitHub Actions secrets documentation](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets)
+
+| Variable | Value |
+| --- | --- |
+| `AAPANEL_APP_PATH` | Required absolute Laravel project path, for example `/www/wwwroot/codconnect` |
+| `AAPANEL_USER` | Optional SSH username, defaults to `codconnect-deploy` |
+| `AAPANEL_PORT` | Optional SSH port, defaults to `22` |
+| `AAPANEL_PHP_BIN` | Optional PHP CLI executable, defaults to `/www/server/php/84/bin/php` |
+
+Open **Actions → Deploy CODConnect to aaPanel → Run workflow** and select `main` to verify the first deployment. The log
+shows the deployed commit. Check the site and `php artisan schedule:list` with the aaPanel PHP binary.
+
+## Deploying manually and rolling back
+
+To deploy from the VPS terminal, connect as the deploy user and run this in the application directory.
+
+```bash
+PHP_BIN=/www/server/php/84/bin/php bash scripts/deploy.sh main
+```
+
+The script locks the checkout during a deployment, checks tracked changes, fast-forwards from GitHub, installs PHP
+dependencies, runs migrations and rebuilds the Laravel caches. Resolve any tracked server changes before retrying.
+To roll back an app change, revert the release commit on `main` and let Actions deploy the revert. Plan database
+rollback separately if the release changes the schema.
 
 ## Database maintenance after a deploy or a restore
 

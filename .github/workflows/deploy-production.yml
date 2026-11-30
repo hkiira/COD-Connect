@@ -1,0 +1,55 @@
+name: Deploy CODConnect to aaPanel
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: codconnect-aapanel-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Deploy over SSH
+        shell: bash
+        env:
+          AAPANEL_HOST: ${{ secrets.AAPANEL_HOST }}
+          AAPANEL_SSH_KEY: ${{ secrets.AAPANEL_SSH_KEY }}
+          AAPANEL_KNOWN_HOSTS: ${{ secrets.AAPANEL_KNOWN_HOSTS }}
+          AAPANEL_APP_PATH: ${{ vars.AAPANEL_APP_PATH }}
+          AAPANEL_USER: ${{ vars.AAPANEL_USER || 'codconnect-deploy' }}
+          AAPANEL_PORT: ${{ vars.AAPANEL_PORT || '22' }}
+          AAPANEL_PHP_BIN: ${{ vars.AAPANEL_PHP_BIN || '/www/server/php/84/bin/php' }}
+        run: |
+          set -euo pipefail
+          : "${AAPANEL_HOST:?Set the AAPANEL_HOST repository secret}"
+          : "${AAPANEL_SSH_KEY:?Set the AAPANEL_SSH_KEY repository secret}"
+          : "${AAPANEL_KNOWN_HOSTS:?Set the AAPANEL_KNOWN_HOSTS repository secret}"
+          : "${AAPANEL_APP_PATH:?Set the AAPANEL_APP_PATH repository variable}"
+
+          umask 077
+          ssh_dir="$(mktemp -d)"
+          trap 'rm -f -- "$ssh_dir/key" "$ssh_dir/known_hosts"; rmdir -- "$ssh_dir"' EXIT
+          printf '%s\n' "$AAPANEL_SSH_KEY" | tr -d '\r' > "$ssh_dir/key"
+          printf '%s\n' "$AAPANEL_KNOWN_HOSTS" | tr -d '\r' > "$ssh_dir/known_hosts"
+
+          printf 'cd -- %q\nexport PHP_BIN=%q\nexec bash scripts/deploy.sh main\n' \
+            "$AAPANEL_APP_PATH" "$AAPANEL_PHP_BIN" |
+            ssh -T -p "$AAPANEL_PORT" -l "$AAPANEL_USER" -i "$ssh_dir/key" \
+              -o BatchMode=yes \
+              -o IdentitiesOnly=yes \
+              -o StrictHostKeyChecking=yes \
+              -o "UserKnownHostsFile=$ssh_dir/known_hosts" \
+              -o GlobalKnownHostsFile=/dev/null \
+              -o ConnectTimeout=15 \
+              -o ServerAliveInterval=30 \
+              -- "$AAPANEL_HOST" 'bash -se'
