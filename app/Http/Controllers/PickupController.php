@@ -375,7 +375,7 @@ class PickupController extends Controller
             $request["account_user_id"] = getAccountUser()->id;
             $account_id = getAccountUser()->account_id;
             $request['code'] = (isset($request['code'])) ? $request['code'] : DefaultCodeController::getAccountCode('Pickup', $account_id);
-            $pickup_only = collect($request)->only('code', 'title', 'warehouse_id', 'comment', 'carrier_id', 'statut', 'account_user_id', 'created_at', 'updated_at');
+            $pickup_only = collect($request)->only('code', 'title', 'warehouse_id', 'comment', 'carrier_id', 'collector_id', 'statut', 'account_user_id', 'created_at', 'updated_at');
             $pickup = Pickup::create($pickup_only->all());
             if (isset($request['orders'])) {
                 self::validatePickup(new Request($request['orders']), $pickup);
@@ -453,8 +453,8 @@ class PickupController extends Controller
         if (isset($request['pickupInfo'])) {
             $data["pickupInfo"]['data'] = $pickup;
             // Add the list of orders in the same structure as active orders
-            $data["pickupInfo"]['orders'] = $pickup->orders->map(function ($order) {
-                $orderData = $order->only('id', 'code', 'pickup_id', 'comment', 'order_id', 'created_at');
+            $data["pickupInfo"]['orders'] = $pickup->orders->map(function ($order) use ($pickup) {
+                $orderData = $order->only('id', 'code', 'pickup_id', 'comment', 'order_id', 'order_status_id', 'created_at');
                 $orderData['carriers'] = $order->city->activeCarriers->map(function ($carrier) {
                     return $carrier->only('id', 'title');
                 });
@@ -470,7 +470,7 @@ class PickupController extends Controller
                     return [
                         "id" => $comment->id,
                         "title" => $comment->title,
-                        "user" => $comment->accountUser->user,
+                        "user" => $comment->accountUser?->user,
                         "status" => $comment->orderStatus,
                     ];
                 });
@@ -531,7 +531,7 @@ class PickupController extends Controller
             $request['orders']['all']['inAccount'] = ["account_id", getAccountUser()->account_id];
             $orders = FilterController::searchs(new Request($request['orders']['all']), $model, ['id', 'code'], true, []);
             $orders['data'] = collect($orders['data'])->map(function ($data) {
-                $orderData = $data->only('id', 'code', 'pickup_id', 'comment', 'order_id', 'created_at');
+                $orderData = $data->only('id', 'code', 'pickup_id', 'comment', 'order_id', 'order_status_id', 'created_at');
                 $orderData['carriers'] = $data->city->activeCarriers->map(function ($carrier) {
                     return $carrier->only('id', 'title');
                 });
@@ -547,7 +547,7 @@ class PickupController extends Controller
                     return [
                         "id" => $comment->id,
                         "title" => $comment->title,
-                        "user" => $comment->accountUser->user,
+                        "user" => $comment->accountUser?->user,
                         "status" => $comment->orderStatus,
                     ];
                 });
@@ -600,7 +600,7 @@ class PickupController extends Controller
             $request['orders']['active']['inAccount'] = ["account_id", getAccountUser()->account_id];
             $orders = FilterController::searchs(new Request($request['orders']['active']), $model, ['id', 'code'], true, []);
             $orders['data'] = collect($orders['data'])->map(function ($data) {
-                $orderData = $data->only('id', 'code', 'pickup_id', 'comment', 'order_id', 'created_at');
+                $orderData = $data->only('id', 'code', 'pickup_id', 'comment', 'order_id', 'order_status_id', 'created_at');
                 $orderData['carriers'] = $data->city->activeCarriers->map(function ($carrier) {
                     return $carrier->only('id', 'title');
                 });
@@ -616,7 +616,7 @@ class PickupController extends Controller
                     return [
                         "id" => $comment->id,
                         "title" => $comment->title,
-                        "user" => $comment->accountUser->user,
+                        "user" => $comment->accountUser?->user,
                         "status" => $comment->orderStatus,
                     ];
                 });
@@ -667,8 +667,13 @@ class PickupController extends Controller
             $request['orders']['inactive']['where'] = ["column" => 'pickup_id', "value" => null];
             $request['orders']['inactive']['whereArray'] = ["column" => 'order_status_id', "values" => [4]];
             $orders = FilterController::searchs(new Request($request['orders']['inactive']), $model, ['id', 'code'], true, []);
-            $orders['data'] = collect($orders['data'])->map(function ($data) {
-                $orderData = $data->only('id', 'code', 'comment', 'pickup_id', 'order_id', 'created_at');
+            $warehouse = Warehouse::find($pickup->warehouse_id);
+            $fromWarehouseParent = $warehouse ? $warehouse->childWarehouses()->where('warehouse_type_id', 2)->first() : null;
+            $from_warehouse = $fromWarehouseParent ? $fromWarehouseParent->childWarehouses()->where(['warehouse_nature_id' => 1, 'warehouse_type_id' => 3])->first() : null;
+            $from_warehouse_id = $from_warehouse ? $from_warehouse->id : null;
+
+            $orders['data'] = collect($orders['data'])->map(function ($data) use ($from_warehouse_id) {
+                $orderData = $data->only('id', 'code', 'comment', 'pickup_id', 'order_id', 'order_status_id', 'created_at');
                 $orderData['carriers'] = $data->city->activeCarriers->map(function ($carrier) {
                     return $carrier->only('id', 'title');
                 });
@@ -684,7 +689,7 @@ class PickupController extends Controller
                     return [
                         "id" => $comment->id,
                         "title" => $comment->title,
-                        "user" => $comment->accountUser->user,
+                        "user" => $comment->accountUser?->user,
                         "status" => $comment->orderStatus,
                     ];
                 });
