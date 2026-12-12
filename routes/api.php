@@ -43,6 +43,7 @@ use App\Http\Controllers\{
     CommentController,
     SubCommentController,
     OrderController,
+    OrderImportController,
     OrderDuplicateController,
     PermissionController,
     ImageController,
@@ -66,7 +67,6 @@ use App\Http\Controllers\{
     TransfertController,
     ReturnController,
     CustomerTypeController,
-    LeadController,
     CommissionTypeController,
     CommissionController,
     AccountCarrierController,
@@ -285,13 +285,6 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
     Route::get('customers/counts', [CustomerController::class, 'counts']);
 
     Route::apiResource('customers', CustomerController::class);
-
-    // Leads stay separate from customers until an order is created.
-    Route::get('leads', [LeadController::class, 'index']);
-    Route::patch('leads/{id}', [LeadController::class, 'update']);
-    Route::post('leads/import/preview', [LeadController::class, 'previewImport']);
-    Route::post('leads/import', [LeadController::class, 'import']);
-
     Route::resource('payment_types', PaymentTypeController::class);
     Route::resource('payment_methods', PaymentMethodController::class);
     Route::get('carriers/available/{cityId}', [CarrierController::class, 'availableForCity']);
@@ -321,6 +314,14 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
     Route::post('orders/{id}/sync-sheet', [OrderController::class, 'syncSheet']);
     Route::post('orders/count-by-phones', [OrderController::class, 'countByPhones']);
     Route::post('orders/exchange', [OrderController::class, 'createExchange']);
+    // TikTok XLSX staging: rows are prepared here and become real orders only on create-orders.
+    Route::get('order-imports', [OrderImportController::class, 'index']);
+    Route::post('order-imports', [OrderImportController::class, 'store']);
+    Route::get('order-imports/{batch}', [OrderImportController::class, 'show']);
+    Route::patch('order-imports/{batch}/mapping', [OrderImportController::class, 'updateMapping']);
+    Route::patch('order-imports/{batch}/rows/{row}', [OrderImportController::class, 'updateRow']);
+    Route::post('order-imports/{batch}/validate', [OrderImportController::class, 'validateRows']);
+    Route::post('order-imports/{batch}/create-orders', [OrderImportController::class, 'createOrders']);
     Route::resource('order_statuses', OrderStatusController::class);
     Route::resource('comments', CommentController::class);
     Route::resource('subcomments', SubCommentController::class);
