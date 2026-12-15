@@ -12,6 +12,7 @@ use App\Models\account_city;
 use App\Models\account_code;
 use Validator;
 use Auth;
+use App\Services\AccessPermissionService;
 
 class RegisterController extends BaseController
 {
@@ -187,10 +188,21 @@ class RegisterController extends BaseController
 
         $user = auth()->user();
         $accountUser = getAccountUser();
-        $roles = $accountUser ? $accountUser->roles->pluck('name')->toArray() : [];
+        if (!$accountUser || (int) $accountUser->statut !== 1 || (int) ($user->statut ?? 1) !== 1) {
+            return response()->json(['statut' => 0, 'error_message' => 'This account is inactive.'], 403);
+        }
+        $access = app(AccessPermissionService::class)->effectiveAccess($accountUser);
+        $accounts = $user->accountUsers()->where('statut', 1)->with('account:id,name,statut')->get()->map(fn ($membership) => [
+            'account_user_id' => (int) $membership->id,
+            'account_id' => (int) $membership->account_id,
+            'name' => $membership->account?->name,
+        ])->values();
 
         $userData = $user->toArray();
-        $userData['roles'] = $roles;
+        $userData['roles'] = $access['role_names'] ?? [];
+        $userData['account'] = $access['account_id'];
+        $userData['accounts'] = $accounts;
+        $userData['access'] = $access;
 
         return response()->json([
             'statut' => 1,

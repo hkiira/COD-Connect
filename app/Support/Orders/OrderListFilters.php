@@ -33,6 +33,7 @@ final class OrderListFilters
     public static function query(array $request): Builder
     {
         $query = Order::where('orders.account_id', getAccountUser()->account_id);
+        self::applyVisibility($query);
 
         $hasReviews = null;
         if (isset($request['has_reviews'])) {
@@ -72,6 +73,25 @@ final class OrderListFilters
 
         if (! empty($request['assigned_to']) && is_array($request['assigned_to'])) {
             self::applyAssignees($query, $request['assigned_to']);
+        }
+
+        return $query;
+    }
+
+    /** Apply the account user's configured order visibility to any order query. */
+    public static function applyVisibility(Builder $query, $actor = null): Builder
+    {
+        $actor ??= getAccountUser();
+        if (!$actor) {
+            return $query;
+        }
+
+        $scope = app(\App\Services\AccessPermissionService::class)->scopeFor($actor, 'orders');
+        if (in_array($scope['scope_type'], ['self', 'assigned'], true)) {
+            $query->where('orders.assigned_to', $actor->id);
+        } elseif ($scope['scope_type'] === 'warehouses') {
+            $warehouseIds = app(\App\Services\AccessPermissionService::class)->warehouseIdsFor($actor, 'orders');
+            $query->whereIn('orders.warehouse_id', $warehouseIds);
         }
 
         return $query;

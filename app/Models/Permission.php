@@ -11,7 +11,10 @@ class Permission extends SpatiePermission
 
     protected $dates = ['deleted_at'];
     protected $fillable = [
-        'name', 'guard_name', 'statut','permission_type_id'
+        'name', 'guard_name', 'statut','permission_type_id', 'default_profiles'
+    ];
+    protected $casts = [
+        'default_profiles' => 'array',
     ];
     public function permissionType(){
         return $this->belongsTo(PermissionType::class);

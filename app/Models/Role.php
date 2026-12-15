@@ -11,7 +11,11 @@ class Role extends SpatieRole
 
     protected $dates = ['deleted_at'];
     protected $fillable = [
-        'name', 'guard_name', 'statut', 'role_type_id'
+        'name', 'guard_name', 'statut', 'role_type_id', 'access_profile', 'auto_sync_permissions', 'template_key', 'source_role_id'
+    ];
+    protected $casts = [
+        'auto_sync_permissions' => 'boolean',
+        'source_role_id' => 'integer',
     ];
     public function accounts()
     {

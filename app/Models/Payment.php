@@ -23,6 +23,19 @@ class Payment extends Model
         'created_at',
         'updated_at',
         'statut',
+        'payment_type',
+        'payee_type',
+        'payee_id',
+        'batch_code',
+        'settlement_amount',
+        'settlement_reference',
+        'event_type',
+    ];
+
+    protected $casts = [
+        'date_debut' => 'date:Y-m-d',
+        'date_end' => 'date:Y-m-d',
+        'settlement_amount' => 'decimal:2',
     ];
     public function parentPayment()
     {
@@ -33,6 +46,21 @@ class Payment extends Model
     {
         return $this->hasMany(Payment::class, 'payment_id');
     }
+
+    public function settlements()
+    {
+        return $this->childPayments()->where('payment_type', 'settlement');
+    }
+
+    public function ledgerTransactions()
+    {
+        return $this->morphMany(Transaction::class, 'transaction');
+    }
+
+    public function auditEvents()
+    {
+        return $this->childPayments()->where('payment_type', 'audit');
+    }
     public function paymentables()
     {
         return $this->hasMany(Paymentable::class, 'payment_id');
@@ -40,6 +68,26 @@ class Payment extends Model
     public function accountUser()
     {
         return $this->belongsTo(AccountUser::class);
+    }
+
+    public function payee()
+    {
+        return $this->morphTo(__FUNCTION__, 'payee_type', 'payee_id')->morphWith([
+            AccountUser::class => ['user'], AccountCarrier::class => ['carrier'],
+        ]);
+    }
+
+    public function scopeRoot($query)
+    {
+        return $query->whereNull('payment_id');
+    }
+
+    public function scopeDocuments($query)
+    {
+        return $query->whereNull('payment_id')->where(function ($query) {
+            $query->whereNull('payment_type')
+                ->orWhereNotIn('payment_type', ['settlement', 'audit']);
+        });
     }
     public function paymentMethod()
     {

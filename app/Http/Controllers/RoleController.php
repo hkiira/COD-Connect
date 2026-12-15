@@ -5,6 +5,9 @@ namespace App\Http\Controllers;
 use Illuminate\Http\Request;
 use App\Models\Permission;
 use App\Models\Role;
+use App\Models\Account;
+use App\Models\AccountUser;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
 
 class RoleController extends Controller
@@ -14,24 +17,17 @@ class RoleController extends Controller
         // Affiche la liste des permissions
         $request = collect($request->query())->toArray();
         $filters = HelperFunctions::filterColumns($request,[]);
-        if(isset($filters['permissions']) && (count($filters['permissions'])>0)){
-            if($filters['search']){
-                $roles = Role::with('permissions')->whereHas('permissions', function ($query) use ($filters) {
-                    $query->whereIn('id', $filters['permissions']);
-                })
-                ->orWhere('name','like',"%{$filters['search']}%")
-                ->orderBy($filters['sort'][0]['column'], $filters['sort'][0]['order'])
-                ->get();
-            }else{
-                $roles = Role::with('permissions')->whereHas('permissions', function ($query) use ($filters) {
-                    $query->whereIn('id', $filters['permissions']);
-                })
-                ->orderBy($filters['sort'][0]['column'], $filters['sort'][0]['order'])
-                ->get();
-            }
-        }else{
-            $roles = Role::with('permissions')->where('name','like',"%{$filters['search']}%")->get();
+        $roleQuery = Role::whereIn('id', $this->accountRoleIds())->with('permissions');
+        if (isset($filters['permissions']) && count($filters['permissions']) > 0) {
+            $roleQuery->whereHas('permissions', function ($query) use ($filters) {
+                $query->whereIn('id', $filters['permissions']);
+            });
         }
+        if (!empty($filters['search'])) {
+            $roleQuery->where('name', 'like', "%{$filters['search']}%");
+        }
+        $roleQuery->orderBy($filters['sort'][0]['column'], $filters['sort'][0]['order']);
+        $roles = $roleQuery->get();
         
         $dataPagination =  HelperFunctions::getPagination(collect($roles), $filters['pagination']['per_page'], $filters['pagination']['current_page']);
         return $dataPagination;
@@ -80,17 +76,37 @@ class RoleController extends Controller
                 'data' => $validator->errors(),
             ]);       
         };
-        $roles = collect($request->all())->map(function ($role) {
+        $accountId = (int) getAccountUser()->account_id;
+        $roles = collect($request->all())->map(function ($role) use ($accountId) {
             $data=collect($role);
             $role_only=collect($role)->only('name','statut','role_type_id','permissions');
+            $accessService = app(\App\Services\AccessPermissionService::class);
+            $profileKey = $data['access_profile'] ?? $accessService->profileKeyForName((string) $data['name']);
+            $autoSync = array_key_exists('auto_sync_permissions', $data->all())
+                ? (bool) $data['auto_sync_permissions']
+                : (bool) $profileKey;
+            $permissionIds = $autoSync && $profileKey
+                ? $accessService->permissionIdsForProfile($profileKey)
+                : collect($data['permissions'] ?? [])->filter(fn ($id) => is_numeric($id))->map(fn ($id) => (int) $id)->values()->all();
+            $this->assertCanDelegate($permissionIds);
+            $role_only['access_profile'] = $autoSync ? $profileKey : null;
+            $role_only['auto_sync_permissions'] = $autoSync;
             $role = Role::create($role_only->all());
-            if(isset($data['permissions'])){
-                foreach ($data['permissions'] as $key => $permissionId) {
+            DB::table('model_has_roles')->updateOrInsert([
+                'role_id' => $role->id,
+                'model_type' => Account::class,
+                'model_id' => $accountId,
+            ], []);
+            if($permissionIds){
+                foreach ($permissionIds as $permissionId) {
                     $permission = Permission::find($permissionId);
                     if($permission){
                         $role->givePermissionTo($permission);
                     }
                 }
+            }
+            if ($autoSync && $profileKey) {
+                $accessService->syncRoleDefaults($role);
             }
             return $role;
         });
@@ -105,7 +121,7 @@ class RoleController extends Controller
     {
         $request = collect($request->query())->toArray();
         $data=[];
-        $role = Role::find($id);
+        $role = Role::whereIn('id', $this->accountRoleIds())->find($id);
         if(!$role)
             return response()->json([
                 'statut'=>0,
@@ -166,9 +182,19 @@ class RoleController extends Controller
                 'data' => $validator->errors(),
             ]);       
         };
+        foreach ($request->all() as $roleData) {
+            $this->assertCanDelegate(
+                collect($roleData['permissionsToActive'] ?? [])
+                    ->filter(fn ($id) => is_numeric($id))
+                    ->map(fn ($id) => (int) $id)
+                    ->values()
+                    ->all()
+            );
+        }
         $roles = collect($request->all())->map(function ($role) use ($id) {
             $role_all=collect($role)->all();
-            $role = role::find($role_all['id']);
+            $role = Role::whereIn('id', $this->accountRoleIds())->findOrFail($role_all['id']);
+            abort_if($role->template_key, 422, 'Standard roles must be customized before editing.');
             if(isset($role_all['permissionsToActive'])){
                 foreach ($role_all['permissionsToActive'] as $key => $permissionId) {
                     $permission = Permission::find($permissionId);
@@ -195,11 +221,66 @@ class RoleController extends Controller
     
     public function destroy($id)
     {
-        $role = Role::find($id);
+        $role = Role::whereIn('id', $this->accountRoleIds())->findOrFail($id);
+        abort_if($role->template_key, 422, 'Standard roles cannot be deleted.');
         $role->delete();
         return response()->json([
             'statut' => 1,
             'data ' => $role,
         ]);
+    }
+
+    private function accountRoleIds(): array
+    {
+        $accountId = (int) getAccountUser()->account_id;
+        $accountUserIds = AccountUser::where('account_id', $accountId)->pluck('id');
+
+        $assigned = DB::table('model_has_roles')
+            ->where(function ($query) use ($accountId, $accountUserIds) {
+                $query->where(fn ($nested) => $nested->where('model_type', Account::class)->where('model_id', $accountId))
+                    ->orWhere(fn ($nested) => $nested->where('model_type', AccountUser::class)->whereIn('model_id', $accountUserIds));
+            })
+            ->pluck('role_id')
+            ->map(fn ($id) => (int) $id)
+            ->all();
+
+        $templates = \Illuminate\Support\Facades\Schema::hasColumn('roles', 'template_key')
+            ? Role::whereNotNull('template_key')
+                ->where('guard_name', 'api')
+                ->where(fn ($query) => $query->whereNull('statut')->orWhere('statut', 1))
+                ->pluck('id')
+                ->map(fn ($id) => (int) $id)
+                ->all()
+            : [];
+
+        return collect($assigned)->merge($templates)->unique()->values()->all();
+    }
+
+    private function assertCanDelegate(array $permissionIds): void
+    {
+        if ($permissionIds === []) {
+            return;
+        }
+
+        $actor = getAccountUser();
+        abort_unless($actor, 401, 'Authenticated account user required.');
+
+        $accessService = app(\App\Services\AccessPermissionService::class);
+        if ($accessService->isAdmin($actor)) {
+            return;
+        }
+
+        $requested = Permission::query()
+            ->where('guard_name', 'api')
+            ->whereIn('id', $permissionIds)
+            ->where(fn ($query) => $query->whereNull('statut')->orWhere('statut', 1))
+            ->pluck('name');
+        $owned = collect($accessService->permissionNamesFor($actor));
+
+        abort_unless(
+            $requested->diff($owned)->isEmpty(),
+            403,
+            'You cannot grant permissions you do not possess.'
+        );
     }
 }

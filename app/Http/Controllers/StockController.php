@@ -8,6 +8,7 @@ use App\Models\AccountUser;
 use App\Http\Resources\ProductInventoryResource;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
+use App\Services\AccessPermissionService;
 
 class StockController extends Controller
 {
@@ -26,11 +27,15 @@ class StockController extends Controller
         // This prevents cross-account data exposure and enables
         // account-specific pricing / stock data in the response.
         if (Auth::check()) {
-            $accountUserIds = AccountUser::where('account_id', getAccountUser()->account_id)
-                ->pluck('id')
-                ->toArray();
-            $query->whereIn('account_user_id', $accountUserIds)
-                  ->where('statut', 1);
+            $actor = getAccountUser();
+            $access = app(AccessPermissionService::class);
+            $accountUserIds = $access->accountUserIdsFor($actor, 'inventory');
+            $query->whereIn('account_user_id', $accountUserIds)->where('statut', 1);
+            $scope = $access->scopeFor($actor, 'inventory');
+            if ($scope['scope_type'] === 'warehouses') {
+                $warehouseIds = $access->warehouseIdsFor($actor, 'inventory');
+                $query->whereHas('productVariationAttributes.activeWarehouses', fn ($warehouseQuery) => $warehouseQuery->whereIn('warehouses.id', $warehouseIds));
+            }
         }
 
         // Search Filter

@@ -5,11 +5,26 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\SoftDeletes; // Import the SoftDeletes trait
+use App\Models\Scopes\ProductAccountScope;
 
 class Product extends Model
 {
     use SoftDeletes;
     protected $dates = ['deleted_at'];
+
+    protected static function booted(): void
+    {
+        static::addGlobalScope(new ProductAccountScope());
+
+        static::creating(function (self $product): void {
+            if ($product->getAttribute('account_user_id') === null && function_exists('getAccountUser')) {
+                $accountUser = getAccountUser();
+                if ($accountUser) {
+                    $product->setAttribute('account_user_id', $accountUser->id);
+                }
+            }
+        });
+    }
 
     public const STATUS_INACTIVE = 0;
     public const STATUS_ACTIVE = 1;
@@ -25,7 +40,6 @@ class Product extends Model
         'price',
         'sellingprice',
         'account_user_id',
-        'account_id',
         'product_type_id',
     ];
     protected $casts = [

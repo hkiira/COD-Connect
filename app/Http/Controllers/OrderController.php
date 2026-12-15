@@ -1342,7 +1342,9 @@ class OrderController extends Controller
     }
     public function generatePdf($id)
     {
-        $order = Order::findOrFail($id);
+        $orderQuery = Order::where('account_id', getAccountUser()->account_id);
+        OrderListFilters::applyVisibility($orderQuery);
+        $order = $orderQuery->findOrFail($id);
         QrCode::size(100)->generate($order->code, public_path('qrcodes/' . $order->code . '.png'));
         $total = 0;
         $order->activePvas->map(function ($activePva) use (&$total) {
@@ -1402,7 +1404,9 @@ class OrderController extends Controller
     {
         $request = collect($request->query())->toArray();
         $data = [];
-        $order = Order::find($id);
+        $orderQuery = Order::where('account_id', getAccountUser()->account_id);
+        OrderListFilters::applyVisibility($orderQuery);
+        $order = $orderQuery->find($id);
         if (!$order)
             return response()->json([
                 'statut' => 0,

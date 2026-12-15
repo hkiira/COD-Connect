@@ -18,6 +18,10 @@ class AccountUser extends Model
         'user_id',
         'statut'
     ];
+    protected $casts = [
+        'statut' => 'integer',
+        'access_version' => 'integer',
+    ];
 
     public function deplacements()
     {

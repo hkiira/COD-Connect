@@ -67,6 +67,7 @@ class Kernel extends HttpKernel
         'role' => \Spatie\Permission\Middleware\RoleMiddleware::class,
         'permission' => \Spatie\Permission\Middleware\PermissionMiddleware::class,
         'role_or_permission' => \Spatie\Permission\Middleware\RoleOrPermissionMiddleware::class,
+        'access' => \App\Http\Middleware\AccessPermissionMiddleware::class,
         'VerifyDomain' => \App\Http\Middleware\VerifyDomain::class,
         'asap.webhook' => \App\Http\Middleware\VerifyAsapDeliveryWebhook::class,
     ];

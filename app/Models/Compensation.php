@@ -25,7 +25,7 @@ class Compensation extends Model
 
     public function compensationType()
     {
-        return $this->belongTo(CompensationType::class);
+        return $this->belongsTo(CompensationType::class);
     }
     public function compensationGoal()
     {

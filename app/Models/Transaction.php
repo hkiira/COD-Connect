@@ -18,6 +18,11 @@ class Transaction extends Model
         'transaction_type',
         'transaction_type_id',
         'account_user_id',
+        'supplier_id',
+        'carrier_id',
+        'direction',
+        'category',
+        'notes',
         'created_at',
         'updated_at',
         'statut',
@@ -43,5 +48,27 @@ class Transaction extends Model
     public function cashDrawer()
     {
         return $this->belongsTo(CashDrawer::class);
+    }
+
+    public function supplier()
+    {
+        return $this->belongsTo(Supplier::class);
+    }
+
+    public function carrier()
+    {
+        return $this->belongsTo(Carrier::class);
+    }
+
+    public function source()
+    {
+        return $this->morphTo(null, 'transaction_type', 'transaction_id');
+    }
+
+    public function scopeVisible($query)
+    {
+        return $query->where('statut', 1)->where(function ($query) {
+            $query->whereNull('category')->orWhere('category', '!=', 'legacy_duplicate');
+        });
     }
 }

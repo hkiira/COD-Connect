@@ -1,142 +1,189 @@
 <?php
 
-
 namespace App\Http\Controllers;
 
-use App\Models\Order;
-use Illuminate\Http\Request;
 use App\Models\AccountUser;
-use App\Models\Warehouse;
-use App\Models\Transaction;
-use App\Models\Pickup;
 use App\Models\Carrier;
-use App\Models\Collector;
-use Illuminate\Support\Facades\Validator;
-use ReflectionClass;
+use App\Models\Expense;
+use App\Models\Payment;
+use App\Models\Shipment;
+use App\Models\Supplier;
+use App\Models\Transaction;
+use App\Services\AccessPermissionService;
+use Illuminate\Http\Request;
 
 class TransactionController extends Controller
 {
     public function index(Request $request)
     {
+        $accountUserIds = app(AccessPermissionService::class)->accountUserIdsFor(getAccountUser(), 'payments');
+        $query = Transaction::query()
+            ->whereIn('account_user_id', $accountUserIds)
+            ->with(['transactionType', 'accountUser.user']);
 
-        $searchIds = [];
-        $request = collect($request->query())->toArray();
-        if (isset($request['carriers']) && array_filter($request['carriers'], function ($value) {
-            return $value !== null;
-        })) {
-            foreach ($request['carriers'] as $carrier) {
-                if (Carrier::find($carrier))
-                    $searchIds = array_merge($searchIds, Carrier::find($carrier)->pickups->pluck('id')->unique()->toArray());
-            }
-            $request['whereArray'] = ['column' => 'id', 'values' => $searchIds];
+        if (!$request->boolean('include_legacy')) {
+            $query->where(function ($query) {
+                $query->whereNull('category')->orWhereNotIn('category', ['legacy_duplicate']);
+            });
         }
-        if (isset($request['users']) && array_filter($request['users'], function ($value) {
-            return $value !== null;
-        })) {
-            foreach ($request['users'] as $carrier) {
-                if (Carrier::find($carrier))
-                    $searchIds = array_merge($searchIds, Carrier::find($carrier)->pickups->pluck('id')->unique()->toArray());
-            }
-            $request['whereArray'] = ['column' => 'id', 'values' => $searchIds];
+        if ($request->filled('category')) {
+            $query->where('category', $request->string('category')->toString());
         }
-        if (isset($request['suppliers']) && array_filter($request['suppliers'], function ($value) {
-            return $value !== null;
-        })) {
-            foreach ($request['suppliers'] as $warehouseId) {
-                if (Warehouse::find($warehouseId))
-                    $searchIds = array_merge($searchIds, Warehouse::find($warehouseId)->pickups->pluck('id')->unique()->toArray());
-            }
-            $request['whereArray'] = ['column' => 'id', 'values' => $searchIds];
+        if ($request->filled('direction')) {
+            $query->where('direction', $request->string('direction')->toString());
         }
-        $associated = [];
-        $model = 'App\\Models\\Transaction';
-        $request['inAccountUser'] = ['account_user_id', getAccountUser()->account_id];
-        $datas = FilterController::searchs(new Request($request), $model, ['id', 'code'], true, $associated);
-        $datas['data'] = $datas['data']->map(function ($transaction) {
-            $transactionData = $transaction->only('id', 'amount', 'statut', 'transaction_type', 'transaction_id', 'created_at');
-            $transactionData['user'] = [
-                "id" => $transaction->accountUser->id,
-                "firstname" => $transaction->accountUser->user->firstname,
-                "lastname" => $transaction->accountUser->user->lastname,
-                "images" => $transaction->accountUser->user->images,
-            ];
-            $fullyQualifiedName = $transactionData['transaction_type'];
-            $reflection = new ReflectionClass($fullyQualifiedName);
-            $transactionData['model'] = $reflection->getShortName();
-            $transactionData['about'] = ($transactionData['transaction_type']::find($transactionData['transaction_id'])) ? $transactionData['transaction_type']::find($transactionData['transaction_id'])->code : null;
-            $transactionData['transaction_type'] = $transaction->transactionType->title;
-            return $transactionData;
-        });
-        return  $datas;
+        if ($request->filled('statut')) {
+            $query->where('statut', (int) $request->input('statut'));
+        }
+
+        $paginator = $query->latest('id')->paginate(
+            (int) $request->input('per_page', $request->input('pagination.per_page', 25)),
+            ['*'],
+            'page',
+            $request->has('page')
+                ? max(1, (int) $request->input('page'))
+                : max(1, (int) $request->input('pagination.current_page', 0) + 1)
+        );
+        $paginator->through(fn (Transaction $transaction) => $this->format($transaction));
+
+        return response()->json(['statut' => 1, 'data' => $paginator]);
     }
 
     public function create(Request $request)
     {
-
-        return response()->json([
-            'statut' => 1,
-            'data' => [],
-        ]);
+        return response()->json(['statut' => 1, 'data' => []]);
     }
 
+    /**
+     * Legacy callers (shipments and older integrations) still enter here.
+     * Payment settlements use PaymentLedgerService directly, so a retry cannot
+     * create a second movement for the same settlement.
+     */
     public static function store(Request $requests)
     {
-        $transactions = collect($requests->except('_method'))->map(function ($request) {
-            $request["account_user_id"] = getAccountUser()->id;
-            $account_id = getAccountUser()->account_id;
-            $request['code'] = DefaultCodeController::getAccountCode('Transaction', $account_id);
-            switch ($request['type']) {
-                case 'shipment':
-                    $request['transaction_type'] = "App\Models\Shipment";
-                    break;
-                case 'carrier':
-                    $request['transaction_type'] = "App\Models\Carrier";
-                    break;
-                case 'commission':
-                    $request['transaction_type'] = "App\Models\Payment";
-                    break;
+        $actor = getAccountUser();
+        if (!$actor) {
+            return response()->json(['statut' => 0, 'data' => ['account' => ['No active account context.']]], 422);
+        }
 
-                default:
-                    $request['transaction_type'] = "App\Models\Shipment";
-                    break;
+        $items = $requests->except('_method');
+        if (!array_is_list($items)) {
+            $items = [$items];
+        }
+
+        $transactions = collect($items)->map(function (array $data) use ($actor) {
+            $type = strtolower((string) ($data['type'] ?? 'shipment'));
+            $sourceType = $data['transaction_type'] ?? match ($type) {
+                'payment', 'commission' => Payment::class,
+                'expense' => Expense::class,
+                'supplier' => Supplier::class,
+                'carrier' => Carrier::class,
+                default => Shipment::class,
+            };
+            $sourceId = isset($data['transaction_id']) ? (int) $data['transaction_id'] : null;
+            $amount = round((float) ($data['amount'] ?? 0), 2);
+            $transactionTypeId = (int) ($data['transaction_type_id'] ?? 2);
+            $statut = (int) ($data['statut'] ?? 1);
+
+            if ($sourceId && $sourceType === Payment::class) {
+                $existing = Transaction::where('transaction_type', Payment::class)
+                    ->where('transaction_id', $sourceId)
+                    ->where('amount', $amount)
+                    ->where('transaction_type_id', $transactionTypeId)
+                    ->where('statut', 1)
+                    ->first();
+                if ($existing) {
+                    return $existing;
+                }
             }
-            $transaction_only = collect($request)->only('code', 'account_user_id', 'transaction_type', 'transaction_id', 'amount', 'transaction_type_id');
-            $transaction = Transaction::create($transaction_only->all());
-            return $transaction;
+
+            $direction = $data['direction'] ?? ($transactionTypeId === 1 ? 'in' : ($transactionTypeId === 2 ? 'out' : null));
+            $category = $data['category'] ?? match ($type) {
+                'payment', 'commission' => 'payment',
+                'expense' => 'expense',
+                'supplier' => 'supplier',
+                'carrier' => 'carrier',
+                'shipment' => 'shipment',
+                default => 'legacy',
+            };
+
+            return Transaction::create([
+                'code' => $data['code'] ?? DefaultCodeController::getAccountCode('Transaction', $actor->account_id) ?? ('TRX-' . strtoupper(bin2hex(random_bytes(4)))),
+                'title' => $data['title'] ?? null,
+                'account_user_id' => $actor->id,
+                'transaction_type' => $sourceType,
+                'transaction_id' => $sourceId,
+                'amount' => $amount,
+                'direction' => $direction,
+                'category' => $category,
+                'supplier_id' => $data['supplier_id'] ?? null,
+                'carrier_id' => $data['carrier_id'] ?? null,
+                'transaction_type_id' => $transactionTypeId,
+                'statut' => $statut,
+            ]);
         });
-        return response()->json([
-            'statut' => 1,
-            'data' => $transactions,
-        ]);
+
+        return response()->json(['statut' => 1, 'data' => $transactions]);
     }
 
     public function edit(Request $request, $id)
     {
-        $request = collect($request->query())->toArray();
-        $data = [];
-
-        return response()->json([
-            'statut' => 1,
-            'data' => $data
-        ]);
+        $transaction = $this->accountTransaction($id);
+        return response()->json(['statut' => 1, 'data' => $this->format($transaction)]);
     }
 
-
-    public function update(Request $requests)
+    /** Transactions are ledger records; corrections go through payment reversal. */
+    public function update(Request $requests, $id)
     {
-
         return response()->json([
-            'statut' => 1,
-            'data' => [],
-        ]);
+            'statut' => 0,
+            'data' => ['transaction' => ['Transactions are read-only; use the payment reversal action.']],
+        ], 422);
     }
-
 
     public function destroy($id)
     {
         return response()->json([
-            'statut' => 1,
-            'data' => [],
-        ]);
+            'statut' => 0,
+            'data' => ['transaction' => ['Transactions are read-only; use the payment reversal action.']],
+        ], 422);
+    }
+
+    protected function accountTransaction(int|string $id): Transaction
+    {
+        $accountUserIds = app(AccessPermissionService::class)->accountUserIdsFor(getAccountUser(), 'payments');
+        return Transaction::whereIn('account_user_id', $accountUserIds)->findOrFail($id);
+    }
+
+    protected function format(Transaction $transaction): array
+    {
+        $source = null;
+        try {
+            $source = $transaction->source;
+        } catch (\Throwable) {
+            // Deleted shipment/order references remain visible as legacy history.
+        }
+
+        return [
+            'id' => $transaction->id,
+            'code' => $transaction->code,
+            'title' => $transaction->title,
+            'amount' => (float) $transaction->amount,
+            'direction' => $transaction->direction,
+            'category' => $transaction->category,
+            'statut' => (int) $transaction->statut,
+            'transaction_type' => $transaction->transaction_type,
+            'transaction_id' => $transaction->transaction_id,
+            'model' => $transaction->transaction_type ? class_basename($transaction->transaction_type) : null,
+            'about' => $source?->code,
+            'transaction_type_info' => $transaction->transactionType?->only(['id', 'code', 'title']),
+            'user' => $transaction->accountUser?->user ? [
+                'id' => $transaction->accountUser->id,
+                'firstname' => $transaction->accountUser->user->firstname,
+                'lastname' => $transaction->accountUser->user->lastname,
+                'images' => $transaction->accountUser->user->images,
+            ] : null,
+            'created_at' => optional($transaction->created_at)->toISOString(),
+        ];
     }
 }

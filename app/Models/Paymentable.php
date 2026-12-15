@@ -20,6 +20,12 @@ class Paymentable extends Model
         'created_at',
         'updated_at',
         'statut',
+        'line_type',
+    ];
+
+    protected $casts = [
+        'amount' => 'decimal:2',
+        'commission' => 'decimal:2',
     ];
 
     public function payment()
@@ -44,6 +50,14 @@ class Paymentable extends Model
     // Define the morphTo relationship
     public function paymentable()
     {
-        return $this->morphTo();
+        return $this->morphTo()->morphWith([
+            AccountUserOrderStatus::class => ['order'],
+            OrderComment::class => ['order'],
+        ]);
+    }
+
+    public function getLineAmountAttribute($value)
+    {
+        return $this->commission;
     }
 }

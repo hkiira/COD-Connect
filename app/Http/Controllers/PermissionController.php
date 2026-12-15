@@ -88,6 +88,7 @@ class PermissionController extends Controller
                     $role->givePermissionTo($permission);
                 }
             }
+            app(\App\Services\AccessPermissionService::class)->syncNewPermission($permission);
             return $permission;
         });
 

@@ -36,9 +36,13 @@ class AccountContext
             return null;
         }
 
-        $key = $user->getAuthIdentifier();
+        $requestedAccountId = function_exists('request') ? request()->header('X-Account-Id') : null;
+        $key = $user->getAuthIdentifier() . ':' . ((int) $requestedAccountId ?: 'default');
         if (! array_key_exists($key, self::$resolved)) {
-            self::$resolved[$key] = $user->accountUsers()->first()?->account_id;
+            $membership = $requestedAccountId
+                ? $user->accountUsers()->where('account_id', (int) $requestedAccountId)->where('statut', 1)->first()
+                : null;
+            self::$resolved[$key] = $membership?->account_id ?? $user->accountUsers()->where('statut', 1)->first()?->account_id;
         }
 
         return self::$resolved[$key];

@@ -273,6 +273,8 @@ class FilterController extends Controller
             case 'roles':
                 $object = "App\\Models\\Role";
                 $selectElement = ['id', 'name'];
+                $roleIds = app(\App\Services\AccessPermissionService::class)->roleIdsForAccount((int) getAccountUser()->account_id);
+                $conditions[] = ['column' => 'id', 'values' => $roleIds, 'operator' => 'whereIn'];
                 break;
             case 'warehouses':
                 $object = "App\\Models\\Warehouse";
@@ -613,7 +615,11 @@ class FilterController extends Controller
                 ->where('id', $id)
                 ->when($conditions, function ($query) use ($conditions) {
                     foreach ($conditions as $condition) {
-                        $query->where($condition['column'], $condition['value']);
+                        if (($condition['operator'] ?? null) === 'whereIn') {
+                            $query->whereIn($condition['column'], $condition['values'] ?? []);
+                        } else {
+                            $query->where($condition['column'], $condition['value']);
+                        }
                     }
                 })
                 ->when($inAccount == 1, function ($query) {
@@ -636,7 +642,11 @@ class FilterController extends Controller
                 })
                 ->when($conditions, function ($query) use ($conditions) {
                     foreach ($conditions as $condition) {
-                        $query->where($condition['column'], $condition['value']);
+                        if (($condition['operator'] ?? null) === 'whereIn') {
+                            $query->whereIn($condition['column'], $condition['values'] ?? []);
+                        } else {
+                            $query->where($condition['column'], $condition['value']);
+                        }
                     }
                 })
                 ->where('statut', 1)
@@ -820,6 +830,8 @@ class FilterController extends Controller
             case 'roles':
                 $object = "App\\Models\\Role";
                 $selectElement = ['id', 'name'];
+                $roleIds = app(\App\Services\AccessPermissionService::class)->roleIdsForAccount((int) getAccountUser()->account_id);
+                $conditions[] = ['column' => 'id', 'values' => $roleIds, 'operator' => 'whereIn'];
                 break;
             case 'warehouses':
                 $object = "App\\Models\\Warehouse";
@@ -1219,7 +1231,11 @@ class FilterController extends Controller
                 ->where('id', $id)
                 ->when(($conditions), function ($query) use ($conditions) {
                     foreach ($conditions as $key => $condition) {
-                        $query->where($condition['column'], $condition['value']);
+                        if (($condition['operator'] ?? null) === 'whereIn') {
+                            $query->whereIn($condition['column'], $condition['values'] ?? []);
+                        } else {
+                            $query->where($condition['column'], $condition['value']);
+                        }
                     }
                 })
                 ->when(($inAccount), function ($query) {
@@ -1241,11 +1257,19 @@ class FilterController extends Controller
                 ->when(($conditions), function ($query) use ($conditions) {
                     if (count($conditions) > 1) {
                         foreach ($conditions as $key => $condition) {
-                            $query->orWhere($condition['column'], $condition['value']);
+                            if (($condition['operator'] ?? null) === 'whereIn') {
+                                $query->orWhereIn($condition['column'], $condition['values'] ?? []);
+                            } else {
+                                $query->orWhere($condition['column'], $condition['value']);
+                            }
                         }
                     } else {
                         foreach ($conditions as $key => $condition) {
-                            $query->where($condition['column'], $condition['value']);
+                            if (($condition['operator'] ?? null) === 'whereIn') {
+                                $query->whereIn($condition['column'], $condition['values'] ?? []);
+                            } else {
+                                $query->where($condition['column'], $condition['value']);
+                            }
                         }
                     }
                 })->where('statut', 1)

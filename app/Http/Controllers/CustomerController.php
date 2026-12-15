@@ -157,6 +157,7 @@ class CustomerController extends Controller
             return response()->json(['statut' => 0, 'data' => 'Account ID not found.'], 422);
         }
         $query = Customer::query()->where('customers.account_id', $accountId);
+        self::applyVisibility($query);
 
         // Handle search (name, code, note, or raw/normalized phone)
         if ($request->filled('search')) {
@@ -418,7 +419,9 @@ class CustomerController extends Controller
      */
     public function show($id)
     {
-        $customer = Customer::where('account_id', getAccountUser()->account_id)
+        $customerQuery = Customer::where('account_id', getAccountUser()->account_id);
+        self::applyVisibility($customerQuery);
+        $customer = $customerQuery
             ->with(['phones', 'addresses.city', 'customerType', 'images', 'tags'])
             ->find($id);
 
@@ -566,6 +569,23 @@ class CustomerController extends Controller
         ];
 
         return response()->json(['statut' => 1, 'data' => $customerData]);
+    }
+
+    private static function applyVisibility($query): void
+    {
+        $actor = getAccountUser();
+        if (!$actor) {
+            return;
+        }
+
+        $access = app(\App\Services\AccessPermissionService::class);
+        $scope = $access->scopeFor($actor, 'customers');
+        if (in_array($scope['scope_type'], ['self', 'assigned'], true)) {
+            $query->whereHas('orders', fn ($orderQuery) => $orderQuery->where('assigned_to', $actor->id));
+        } elseif ($scope['scope_type'] === 'warehouses') {
+            $warehouseIds = $access->warehouseIdsFor($actor, 'customers');
+            $query->whereHas('orders', fn ($orderQuery) => $orderQuery->whereIn('warehouse_id', $warehouseIds));
+        }
     }
 
     /**

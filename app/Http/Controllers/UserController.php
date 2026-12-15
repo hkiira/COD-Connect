@@ -279,7 +279,8 @@ class UserController extends Controller
     {
         $request = collect($request->query())->toArray();
         $data = [];
-        $accountUser = AccountUser::with(['user.images', 'user.addresses.city', 'user.phones.PhoneTypes'])->find($id);
+        $accountUser = $this->accountUser($id);
+        $accountUser?->load(['user.images', 'user.addresses.city', 'user.phones.PhoneTypes']);
 
         if (!$accountUser)
             return response()->json([
@@ -336,7 +337,7 @@ class UserController extends Controller
     {
         $phoneableType = "App\Models\User";
         $validator = Validator::make($requests->except('_method'), [
-            '*.id' => 'required|exists:users,id',
+            '*.id' => 'required|integer',
             '*.name' => [ // Validate title field
                 'max:255', // Title should not exceed 255 characters
                 function ($attribute, $value, $fail) use ($requests) { // Custom validation rule
@@ -344,7 +345,7 @@ class UserController extends Controller
                     RestoreController::renameRemovedRecords('user', 'name', $value);
                     $index = str_replace(['*', '.name'], '', $attribute);
                     $accountUserId = $requests->input("{$index}.id");
-                    $accountUser = AccountUser::find($accountUserId);
+                    $accountUser = $this->accountUser($accountUserId);
                     $userId = $accountUser ? $accountUser->user_id : null;
                     $nameModel = User::where('name', $value)->orderBy('created_at', 'desc')->first();
                     if ($nameModel && $userId !== null && $userId != $nameModel->id) {
@@ -423,7 +424,7 @@ class UserController extends Controller
         $users = collect($requests->except("_method"))->map(function ($request) {
             $request["account_id"] = getAccountUser()->account_id;
             $user_only = collect($request)->only('id', 'name', 'firstname', 'lastname', 'cin', 'birthday', 'statut');
-            $accountUser = AccountUser::where(['account_id' => getAccountUser()->account_id, 'user_id' => $user_only['id']])->first();
+            $accountUser = $this->accountUser($user_only['id']);
             $user = User::find($accountUser->user_id);
             $user->update($user_only->all());
             if (isset($request['phones'])) {
@@ -510,11 +511,25 @@ class UserController extends Controller
 
     public function destroy($id)
     {
-        $user = User::find($id);
-        $user->delete();
+        $accountUser = $this->accountUser($id);
+        $accountUser->update(['statut' => 0]);
+        $user = User::findOrFail($accountUser->user_id);
+        // Keep a shared user record alive if it still belongs to another
+        // active account; deleting it here would cross the tenant boundary.
+        if (!$user->accountUsers()->where('statut', 1)->exists()) {
+            $user->update(['statut' => 0]);
+        }
         return response()->json([
             'statut' => 1,
             'data' => $user,
         ]);
+    }
+
+    private function accountUser(int|string $id): AccountUser
+    {
+        return AccountUser::where('account_id', getAccountUser()->account_id)
+            ->where(fn ($query) => $query->whereKey($id)->orWhere('user_id', $id))
+            ->with('user')
+            ->firstOrFail();
     }
 }

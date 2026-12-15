@@ -110,6 +110,7 @@ use App\Http\Controllers\{
     NextController,
     ProductAnalyticsController
 };
+use App\Http\Controllers\AccessControlController;
 use App\Http\Controllers\API\RegisterController;
 use App\Models\ExpenseType;
 use App\Services\AsapDeliveryService;
@@ -130,17 +131,19 @@ use App\Services\AsapDeliveryService;
 // });
 Route::post('register_new_account', [RegisterController::class, 'register_new_account']);
 Route::post('login', [RegisterController::class, 'login'])->middleware('throttle:login')->name('login');
+Route::post('auth/activate', [AccessControlController::class, 'activate'])->middleware('throttle:login');
 Route::get('filterselect/wp-cities', [FilterController::class, 'cities']);
 Route::get('webhooks/asap-delivery', [AsapDeliveryWebhookController::class, 'handle'])->middleware('asap.webhook');
 Route::post('wc/stores/discover', [WooCommerceWebhookController::class, 'discover']);
 Route::post('wc/stores/{id}/webhook', [WooCommerceWebhookController::class, 'handle']);
 // Route::resource('PhoneTypes', PhoneTypesController::class);
 
-Route::middleware(['VerifyDomain', 'auth.optional'])->group(function () {
+Route::middleware(['VerifyDomain', 'auth:api', 'access'])->group(function () {
     Route::get('inventory', [StockController::class, 'index']);
 });
 
-Route::middleware(['auth:api', 'VerifyDomain'])->group(function () {
+Route::middleware(['auth:api', 'VerifyDomain', 'access'])->group(function () {
+    Route::get('auth/me', [AccessControlController::class, 'me']);
     Route::get('returns/print/{id}', [ReturnController::class, 'generatePdf']);
     Route::get('returns/inventory/{id}', [ReturnController::class, 'inventoryPdf']);
     Route::get('receipts/print/{id}', [ReceiptController::class, 'generatePdf']);
@@ -243,6 +246,19 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
     Route::resource('variation_attributes', VariationAttributesController::class);
     Route::resource('pvas', PVAController::class);
     Route::resource('users', UserController::class);
+    Route::get('access-control', [AccessControlController::class, 'index']);
+    Route::post('access-control/users', [AccessControlController::class, 'storeUser']);
+    Route::put('access-control/users/{accountUserId}', [AccessControlController::class, 'updateUser']);
+    Route::post('access-control/roles', [AccessControlController::class, 'storeRole']);
+    Route::put('access-control/roles/{roleId}', [AccessControlController::class, 'updateRole']);
+    Route::post('access-control/roles/{roleId}/customize', [AccessControlController::class, 'customizeRole']);
+    Route::post('access-control/permissions', [AccessControlController::class, 'storePermission']);
+    Route::post('access-control/sync-defaults', [AccessControlController::class, 'syncDefaults']);
+    Route::post('access-control/users/{accountUserId}/overrides', [AccessControlController::class, 'storeOverride']);
+    Route::delete('access-control/users/{accountUserId}/overrides/{permissionId}', [AccessControlController::class, 'deleteOverride']);
+    Route::put('access-control/users/{accountUserId}/scope', [AccessControlController::class, 'updateScope']);
+    Route::post('access-control/users/{accountUserId}/activation', [AccessControlController::class, 'issueActivation']);
+    Route::get('access-control/audit', [AccessControlController::class, 'auditIndex']);
     Route::resource('accounts', AccountController::class);
     Route::get('account-merge/accounts', [AccountMergeController::class, 'accounts']);
     Route::get('account-merge/inspect', [AccountMergeController::class, 'inspect']);
@@ -333,6 +349,22 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
     Route::get('shipments/print/{id}/pdf', [ShipmentController::class, 'printShipmentPdf']);
     Route::resource('shipment_types', ShipmentTypeController::class);
     Route::resource('transaction_types', TransactionTypeController::class);
+    Route::get('payments/workspace', [\App\Http\Controllers\PaymentWorkspaceController::class, 'index']);
+    Route::post('payments/workspace/prepare', [\App\Http\Controllers\PaymentWorkspaceController::class, 'prepare']);
+    Route::post('payments/workspace/order-commissions/preview', [\App\Http\Controllers\PaymentWorkspaceController::class, 'previewOrderCommission']);
+    Route::post('payments/workspace/order-commissions/orders', [\App\Http\Controllers\PaymentWorkspaceController::class, 'inspectOrderCommission']);
+    Route::post('payments/workspace/order-commissions', [\App\Http\Controllers\PaymentWorkspaceController::class, 'createOrderCommission']);
+    Route::post('payments/workspace/bulk', [\App\Http\Controllers\PaymentWorkspaceController::class, 'bulk']);
+    Route::post('payments/workspace/rules', [\App\Http\Controllers\PaymentWorkspaceController::class, 'saveRule']);
+    Route::put('payments/workspace/rules/{id}', [\App\Http\Controllers\PaymentWorkspaceController::class, 'saveRule']);
+    Route::post('payments/{id}/lines', [\App\Http\Controllers\PaymentWorkspaceController::class, 'addLine']);
+    Route::get('payments/movements', [PaymentController::class, 'movements']);
+    Route::get('payments/beneficiaries', [PaymentController::class, 'beneficiaries']);
+    Route::post('payments/{id}/calculate', [PaymentController::class, 'calculate']);
+    Route::post('payments/{id}/approve', [PaymentController::class, 'approve']);
+    Route::post('payments/{id}/settlements', [PaymentController::class, 'settlements']);
+    Route::post('payments/{id}/reverse', [PaymentController::class, 'reverse']);
+    Route::get('payments/{id}/history', [PaymentController::class, 'history']);
     Route::resource('payments', PaymentController::class);
     Route::get('dashboard', [DashboardController::class, 'dashboard']);
     Route::resource('dashboards', DashboardController::class);
