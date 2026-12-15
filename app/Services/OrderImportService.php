@@ -446,6 +446,12 @@ class OrderImportService
         // the Windows WAMP worker, while Laravel Excel still removes its temporary copy.
         config(['excel.temporary_files.local_path' => sys_get_temp_dir()]);
 
+        // Some lead-export XLSX files store workbook relationship targets as absolute
+        // package paths (for example /xl/sharedStrings.xml). PhpSpreadsheet joins these
+        // to the workbook directory, which can make PHP treat them as filesystem paths.
+        // Normalize those targets in a temporary copy before handing it to the parser.
+        $normalizedPath = $this->normalizeWorkbookRelationshipPaths($file);
+
         $import = new class implements ToCollection {
             public function collection(Collection $rows): void
             {
@@ -453,7 +459,18 @@ class OrderImportService
             }
         };
 
-        $sheet = Excel::toCollection($import, $file)->first();
+        try {
+            $normalizedFile = new UploadedFile(
+                $normalizedPath,
+                $file->getClientOriginalName(),
+                $file->getClientMimeType(),
+                UPLOAD_ERR_OK,
+                true
+            );
+            $sheet = Excel::toCollection($import, $normalizedFile)->first();
+        } finally {
+            @unlink($normalizedPath);
+        }
         if (!$sheet || $sheet->isEmpty()) {
             throw new \InvalidArgumentException('The file is empty or could not be read.');
         }
@@ -477,6 +494,57 @@ class OrderImportService
         }
 
         return [$headers, $rows];
+    }
+
+    private function normalizeWorkbookRelationshipPaths(UploadedFile $file): string
+    {
+        $path = tempnam(sys_get_temp_dir(), 'codconnect-orders-');
+        if ($path === false) {
+            throw new \RuntimeException('Could not create a temporary file for the Excel import.');
+        }
+
+        $source = new \ZipArchive();
+        $destination = new \ZipArchive();
+        try {
+            if ($source->open($file->getRealPath()) !== true) {
+                throw new \InvalidArgumentException('The uploaded Excel file could not be opened.');
+            }
+            if ($destination->open($path, \ZipArchive::CREATE | \ZipArchive::OVERWRITE) !== true) {
+                throw new \RuntimeException('Could not prepare the Excel file for import.');
+            }
+
+            for ($index = 0; $index < $source->numFiles; $index++) {
+                $name = $source->getNameIndex($index);
+                if ($name === false) {
+                    continue;
+                }
+                $contents = $source->getFromIndex($index);
+                if ($contents === false) {
+                    throw new \InvalidArgumentException('The uploaded Excel file is damaged.');
+                }
+                if ($name === 'xl/_rels/workbook.xml.rels') {
+                    $contents = preg_replace_callback(
+                        '/(Target\s*=\s*)(["\'])\/xl\/([^"\']+)\2/i',
+                        static fn (array $match): string => $match[1] . $match[2] . $match[3] . $match[2],
+                        $contents
+                    );
+                }
+
+                if (str_ends_with($name, '/')) {
+                    $destination->addEmptyDir($name);
+                } else {
+                    $destination->addFromString($name, $contents);
+                }
+            }
+        } catch (Throwable $e) {
+            @unlink($path);
+            throw $e;
+        } finally {
+            $source->close();
+            $destination->close();
+        }
+
+        return $path;
     }
 
     /** @return array<int, mixed> */
