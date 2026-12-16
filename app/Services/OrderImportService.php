@@ -922,6 +922,8 @@ class OrderImportService
             ]],
         ];
 
+        // Keep order creation on the canonical controller path so account codes,
+        // customer reuse, addresses and order lines behave like regular orders.
         $response = OrderController::store(new HttpRequest([0 => $payload]), 2);
         $body = $response instanceof \Illuminate\Http\JsonResponse ? $response->getData(true) : [];
         if (($body['statut'] ?? 0) !== 1) {

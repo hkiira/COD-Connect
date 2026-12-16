@@ -929,7 +929,7 @@ class OrderController extends Controller
             }
 
             // A code supplied by the caller (imports) is kept as is.
-            if (isset($orderData['code'])) {
+            if (isset($orderData['code']) && trim((string) $orderData['code']) !== '') {
                 return $orderData['code'] . $suffix;
             }
 
@@ -1183,8 +1183,11 @@ class OrderController extends Controller
                     $request['customer_id'] = $customer->id;
                     $request['order_status_id'] = 1;
 
-                    // Build business order code for non-import flow.
-                    if ($isImport == 0) {
+                    // Keep a code supplied by an external import, but use the same account
+                    // code generator as the regular order flow whenever the payload has no
+                    // usable code. This is important for imports such as TikTok rows, whose
+                    // source data does not contain a CodConnect order code.
+                    if (!isset($request['code']) || trim((string) $request['code']) === '') {
                         $request['code'] = $generateOrderCode($request);
                     }
 
