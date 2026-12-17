@@ -7,6 +7,7 @@ use Illuminate\Support\Facades\DB;
 use App\Models\Order; // Assuming you have an Order model
 use App\Models\City; // Assuming you have a City model
 use App\Models\Product; // Assuming you have a Product model
+use App\Support\DateRangeNormalizer;
 
 class AnalyticsController extends Controller
 {
@@ -50,22 +51,27 @@ class AnalyticsController extends Controller
 
     private function getDateFilters(Request $request)
     {
-        $startDate = $request->input('start_date', now()->subDays(30)->toDateString());
-        $endDate = $request->input('end_date', now()->toDateString());
-
-        $start = new \DateTime($startDate);
-        $end = new \DateTime($endDate);
-        $diff = $start->diff($end);
-
-        $previousEnd = (clone $start)->modify('-1 day');
-        $previousStart = (clone $previousEnd)->modify('-' . $diff->days . ' days');
+        [$start, $end] = $this->dateRange($request);
+        $diffInDays = $start->diffInDays($end);
+        $previousEnd = $start->subMicrosecond();
+        $previousStart = $previousEnd->subDays($diffInDays);
 
         return [
-            'current_start' => $start->format('Y-m-d'),
-            'current_end' => $end->format('Y-m-d'),
-            'previous_start' => $previousStart->format('Y-m-d'),
-            'previous_end' => $previousEnd->format('Y-m-d'),
+            'current_start' => $start,
+            'current_end' => $end,
+            'previous_start' => $previousStart,
+            'previous_end' => $previousEnd,
         ];
+    }
+
+    private function dateRange(Request $request): array
+    {
+        return DateRangeNormalizer::normalize(
+            $request->input('start_date', now()->subDays(30)->toDateString()),
+            $request->input('end_date', now()->toDateString()),
+            'start_date',
+            'end_date',
+        );
     }
 
     private function getKpiData($startDate, $endDate, $cityId)
@@ -117,8 +123,7 @@ class AnalyticsController extends Controller
 
     public function salesVsRefusals(Request $request)
     {
-        $startDate = $request->input('start_date', now()->subDays(30)->toDateString());
-        $endDate = $request->input('end_date', now()->toDateString());
+        [$startDate, $endDate] = $this->dateRange($request);
         $cityId = $request->input('city_id');
 
         $query = Order::join('order_statuses', 'orders.order_status_id', '=', 'order_statuses.id')
@@ -142,8 +147,7 @@ class AnalyticsController extends Controller
 
     public function sizeMatrix(Request $request)
     {
-        $startDate = $request->input('start_date', now()->subDays(30)->toDateString());
-        $endDate = $request->input('end_date', now()->toDateString());
+        [$startDate, $endDate] = $this->dateRange($request);
         $cityId = $request->input('city_id');
 
         $query = DB::table('order_pva')
@@ -174,8 +178,7 @@ class AnalyticsController extends Controller
 
     public function geographic(Request $request)
     {
-        $startDate = $request->input('start_date', now()->subDays(30)->toDateString());
-        $endDate = $request->input('end_date', now()->toDateString());
+        [$startDate, $endDate] = $this->dateRange($request);
 
         $query = City::select('cities.title as city')
             ->addSelect(DB::raw('COUNT(orders.id) as total_orders'))
@@ -193,8 +196,7 @@ class AnalyticsController extends Controller
 
     public function refusalReasons(Request $request)
     {
-        $startDate = $request->input('start_date', now()->subDays(30)->toDateString());
-        $endDate = $request->input('end_date', now()->toDateString());
+        [$startDate, $endDate] = $this->dateRange($request);
         $cityId = $request->input('city_id');
 
         $query = DB::table('comments')
@@ -227,8 +229,7 @@ class AnalyticsController extends Controller
 
     public function acquisitionSources(Request $request)
     {
-        $startDate = $request->input('start_date', now()->subDays(30)->toDateString());
-        $endDate = $request->input('end_date', now()->toDateString());
+        [$startDate, $endDate] = $this->dateRange($request);
         $cityId = $request->input('city_id');
 
         $query = Order::join('brand_source', 'orders.brand_source_id', '=', 'brand_source.id')
@@ -285,8 +286,7 @@ class AnalyticsController extends Controller
 
     public function productPerformance(Request $request)
     {
-        $startDate = $request->input('start_date', now()->subDays(30)->toDateString());
-        $endDate = $request->input('end_date', now()->toDateString());
+        [$startDate, $endDate] = $this->dateRange($request);
         $cityId = $request->input('city_id');
         $limit = $request->input('limit', 10);
 

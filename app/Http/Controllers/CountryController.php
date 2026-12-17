@@ -7,6 +7,7 @@ use App\Models\Country;
 use App\Models\CountryHistory;
 use App\Models\Region;
 use App\Models\Image;
+use App\Support\DateRangeNormalizer;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Validator;
 
@@ -24,6 +25,7 @@ class CountryController extends Controller
         $currentPage = (int) ($params['pagination']['current_page'] ?? 0) + 1;
         $startDate   = $params['startDate'] ?? null;
         $endDate     = $params['endDate'] ?? null;
+        [$startBoundary, $endBoundary] = DateRangeNormalizer::normalize($startDate, $endDate, 'startDate', 'endDate');
 
         $selectedRegions = (isset($params['regions']) && is_array($params['regions'])
             && array_filter($params['regions'], fn($v) => $v !== null))
@@ -47,8 +49,13 @@ class CountryController extends Controller
                     $q->whereIn('id', $countryIds->toArray());
                 }
             })
-            ->when($startDate && $endDate, function ($q) use ($startDate, $endDate) {
-                $q->whereBetween('created_at', ["{$startDate} 00:00:00", "{$endDate} 23:59:59"]);
+            ->when($startBoundary || $endBoundary, function ($q) use ($startBoundary, $endBoundary) {
+                if ($startBoundary) {
+                    $q->where('created_at', '>=', $startBoundary);
+                }
+                if ($endBoundary) {
+                    $q->where('created_at', '<=', $endBoundary);
+                }
             })
             ->orderBy($sort['column'], $sort['order'])
             ->paginate($perPage, ['*'], 'page', $currentPage);

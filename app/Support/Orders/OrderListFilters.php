@@ -3,6 +3,8 @@
 namespace App\Support\Orders;
 
 use App\Models\Order;
+use App\Support\DateRangeNormalizer;
+use App\Support\Products\ProductFilter;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
 
@@ -45,8 +47,22 @@ final class OrderListFilters
             $hasReviews ? $query->whereHas('review') : $query->whereDoesntHave('review');
         }
 
+        $productFilters = ProductFilter::fromInput($request);
+        if ($productFilters !== []) {
+            ProductFilter::applyToLineRelation(
+                $query,
+                'activeOrderPvas',
+                'productVariationAttribute',
+                $productFilters
+            );
+        }
+
         foreach (self::FILTER_MAP as $key => $info) {
             if (! empty($request[$key]) && is_array($request[$key])) {
+                if ($key === 'products' && $productFilters !== []) {
+                    continue;
+                }
+
                 if ($info[0] === 'column') {
                     $query->whereIn($info[1], $request[$key]);
                 } else {
@@ -64,11 +80,17 @@ final class OrderListFilters
             }
         }
 
-        if (! empty($request['startDate'])) {
-            $query->where('orders.created_at', '>=', $request['startDate'] . ' 00:00:00');
+        [$startDate, $endDate] = DateRangeNormalizer::normalize(
+            $request['startDate'] ?? null,
+            $request['endDate'] ?? null,
+            'startDate',
+            'endDate',
+        );
+        if ($startDate) {
+            $query->where('orders.created_at', '>=', $startDate);
         }
-        if (! empty($request['endDate'])) {
-            $query->where('orders.created_at', '<=', $request['endDate'] . ' 23:59:59');
+        if ($endDate) {
+            $query->where('orders.created_at', '<=', $endDate);
         }
 
         if (! empty($request['assigned_to']) && is_array($request['assigned_to'])) {

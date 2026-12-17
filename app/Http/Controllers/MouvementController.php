@@ -12,6 +12,8 @@ use App\Models\Shipment;
 use App\Models\SupplierReceipt;
 use App\Models\Warehouse;
 use App\Models\WarehousePva;
+use App\Support\DateRangeNormalizer;
+use App\Support\Products\ProductFilter;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 
@@ -245,6 +247,7 @@ class MouvementController extends Controller
         }
 
         // 4. Filter by Products & Variations (supports both pva_id and attribute_id)
+        $productFilters = ProductFilter::fromInput($params);
         $selectedProductIds = [];
         if (!empty($params['products']) && is_array($params['products'])) {
             $selectedProductIds = array_values(array_filter(array_map('intval', $params['products'])));
@@ -261,7 +264,14 @@ class MouvementController extends Controller
 
         $activeFilterPvaIds = null;
 
-        if (!empty($selectedProductIds)) {
+        if ($productFilters !== []) {
+            ProductFilter::applyToLineRelation(
+                $query,
+                'mouvementPvas',
+                'productVariationAttribute',
+                $productFilters
+            );
+        } elseif (!empty($selectedProductIds)) {
             $activeFilterPvaIds = ProductVariationAttribute::whereIn('product_id', $selectedProductIds)
                 ->pluck('id')
                 ->map(fn ($id) => (int) $id)
@@ -408,13 +418,12 @@ class MouvementController extends Controller
         }
 
         // 9. Filter by Date Range
-        $startDate = $params['date_from'] ?? $params['start_date'] ?? null;
-        $endDate = $params['date_to'] ?? $params['end_date'] ?? null;
-        if (!empty($startDate)) {
-            $query->whereDate('created_at', '>=', substr((string) $startDate, 0, 10));
+        [$startDate, $endDate] = DateRangeNormalizer::fromRequest($params, ['date_from', 'start_date'], ['date_to', 'end_date']);
+        if ($startDate) {
+            $query->where('created_at', '>=', $startDate);
         }
-        if (!empty($endDate)) {
-            $query->whereDate('created_at', '<=', substr((string) $endDate, 0, 10));
+        if ($endDate) {
+            $query->where('created_at', '<=', $endDate);
         }
 
         // 10. Search Query (Code, Description, Receipt, Supplier, Order Code, Pickup, Carrier, Product)

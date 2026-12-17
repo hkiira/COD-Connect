@@ -3,9 +3,8 @@
 
 namespace App\Http\Controllers;
 
-use Carbon\Carbon;
-
 use App\Models\Order;
+use App\Support\DateRangeNormalizer;
 use Illuminate\Http\Request;
 use App\Models\AccountUser;
 use App\Models\OrderPva;
@@ -15,6 +14,7 @@ use App\Models\Transaction;
 use App\Models\User;
 use Exception;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 
 class DashboardController extends Controller
 {
@@ -34,12 +34,15 @@ class DashboardController extends Controller
 
     public function index(Request $request)
     {
-        $startDate = $request->query('start_date', Carbon::now()->subDays(7)->format('Y-m-d'));
-        $endDate = $request->query('end_date', Carbon::now()->format('Y-m-d'));
+        $startDate = $request->query('start_date', now()->subDays(7)->toDateString());
+        $endDate = $request->query('end_date', now()->toDateString());
         $carrier = $request->query('carrier', 'All Carriers');
 
-        $start = Carbon::parse($startDate)->startOfDay();
-        $end = Carbon::parse($endDate)->endOfDay();
+        try {
+            [$start, $end] = DateRangeNormalizer::normalize($startDate, $endDate, 'start_date', 'end_date');
+        } catch (ValidationException $exception) {
+            return response()->json(['statut' => 0, 'data' => $exception->errors()], 422);
+        }
 
         // Previous period for trend calculation
         $diffInDays = $start->diffInDays($end) + 1;

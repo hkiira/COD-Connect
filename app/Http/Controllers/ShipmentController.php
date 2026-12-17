@@ -11,6 +11,7 @@ use App\Models\Pickup;
 use App\Models\Shipment;
 use App\Models\Carrier;
 use App\Models\ShipmentType;
+use App\Support\DateRangeNormalizer;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Validator;
 
@@ -43,11 +44,17 @@ class ShipmentController extends Controller
             $query->whereIn('statut', $params['status']);
         }
         // Add startDate and endDate filters for created_at
-        if (!empty($params['startDate'])) {
-            $query->whereDate('created_at', '>=', $params['startDate']);
+        [$startDate, $endDate] = DateRangeNormalizer::normalize(
+            $params['startDate'] ?? null,
+            $params['endDate'] ?? null,
+            'startDate',
+            'endDate',
+        );
+        if ($startDate) {
+            $query->where('created_at', '>=', $startDate);
         }
-        if (!empty($params['endDate'])) {
-            $query->whereDate('created_at', '<=', $params['endDate']);
+        if ($endDate) {
+            $query->where('created_at', '<=', $endDate);
         }
         if (!empty($params['search'])) {
             $search = $params['search'];

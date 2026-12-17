@@ -6,6 +6,7 @@ use App\Models\{AccountCarrier, AccountCompensation, AccountUser, Compensation, 
 use App\Services\PaymentLedgerService;
 use App\Services\OrderCommissionService;
 use App\Services\AccessPermissionService;
+use App\Support\DateRangeNormalizer;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
@@ -73,9 +74,19 @@ class PaymentWorkspaceController extends Controller
                 ];
             });
         $documents = $documents->concat($historicalExpenses)->sortByDesc('created_at')->values();
-        $filtered = $documents->filter(function ($row) use ($request) {
-            if ($request->filled('start_date') && $row['date_end'] < $request->input('start_date')) return false;
-            if ($request->filled('end_date') && $row['date_debut'] > $request->input('end_date')) return false;
+        [$rangeStart, $rangeEnd] = DateRangeNormalizer::normalize(
+            $request->input('start_date'),
+            $request->input('end_date'),
+        );
+        $filtered = $documents->filter(function ($row) use ($request, $rangeStart, $rangeEnd) {
+            [$rowStart, $rowEnd] = DateRangeNormalizer::normalize(
+                $row['date_debut'] ?? null,
+                $row['date_end'] ?? null,
+                'date_debut',
+                'date_end',
+            );
+            if ($rangeStart && $rowEnd && $rowEnd->lt($rangeStart)) return false;
+            if ($rangeEnd && $rowStart && $rowStart->gt($rangeEnd)) return false;
             if ($request->filled('payment_type') && $row['payment_type'] !== $request->input('payment_type')) return false;
             if ($request->filled('statut') && (string) $row['statut'] !== (string) $request->input('statut')) return false;
             if ($request->filled('search')) {

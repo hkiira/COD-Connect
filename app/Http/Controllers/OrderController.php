@@ -747,14 +747,18 @@ class OrderController extends Controller
     public function counts(Request $request)
     {
         $accountId = getAccountUser()->account_id;
+        $filterParams = collect($request->query())->toArray();
+        $baseQuery = $filterParams === []
+            ? Order::where('account_id', $accountId)
+            : OrderListFilters::query($filterParams);
 
-        $counts = Order::where('account_id', $accountId)
+        $counts = (clone $baseQuery)
             ->select('order_status_id', DB::raw('count(*) as count'))
             ->groupBy('order_status_id')
             ->pluck('count', 'order_status_id')
             ->all();
 
-        $allCount = Order::where('account_id', $accountId)->count();
+        $allCount = (clone $baseQuery)->count();
 
         $pendingConfirmation = $counts[1] ?? 0;
         $confirmed = ($counts[4] ?? 0) + ($counts[5] ?? 0);

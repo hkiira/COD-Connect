@@ -20,6 +20,7 @@ use App\Models\PaymentMethod;
 use App\Models\Supplier;
 use App\Models\Transaction;
 use App\Services\AccessPermissionService;
+use App\Support\DateRangeNormalizer;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
@@ -608,8 +609,12 @@ class PaymentLedgerService
             $query->where(fn ($q) => $q->where('code', 'like', '%' . $request->input('search') . '%')
                 ->orWhere('title', 'like', '%' . $request->input('search') . '%'));
         }
-        if ($request->filled('start_date')) $query->whereDate('created_at', '>=', $request->input('start_date'));
-        if ($request->filled('end_date')) $query->whereDate('created_at', '<=', $request->input('end_date'));
+        [$startDate, $endDate] = DateRangeNormalizer::normalize(
+            $request->input('start_date'),
+            $request->input('end_date'),
+        );
+        if ($startDate) $query->where('created_at', '>=', $startDate);
+        if ($endDate) $query->where('created_at', '<=', $endDate);
 
         if (!$request->boolean('include_legacy')) {
             $query->where(function ($query) {

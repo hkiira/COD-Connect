@@ -6,15 +6,16 @@ use App\Models\AccountUser;
 use App\Models\MessageTemplate;
 use App\Models\Order;
 use App\Support\Orders\OrderAge;
+use App\Support\DateRangeNormalizer;
 use App\Support\Orders\OrderListFilters;
 use App\Support\Orders\OrderQueues;
 use App\Support\Orders\OrderReasons;
 use App\Support\Orders\OrderStatus;
-use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
 
 /**
  * The tools of the order workspaces: queue counters, assignment to agents, the focus mode queue
@@ -239,17 +240,17 @@ class OrderWorkspaceController extends Controller
      */
     public function agentStats(Request $request)
     {
-        $validator = Validator::make($request->query(), [
-            'start_date' => 'nullable|date',
-            'end_date' => 'nullable|date|after_or_equal:start_date',
-        ]);
-        if ($validator->fails()) {
-            return response()->json(['statut' => 0, 'data' => $validator->errors()], 422);
-        }
-
         $accountId = getAccountUser()->account_id;
-        $start = Carbon::parse($request->query('start_date', now()->subDays(6)->toDateString()))->startOfDay();
-        $end = Carbon::parse($request->query('end_date', now()->toDateString()))->endOfDay();
+        try {
+            [$start, $end] = DateRangeNormalizer::normalize(
+                $request->query('start_date', now()->subDays(6)->toDateString()),
+                $request->query('end_date', now()->toDateString()),
+                'start_date',
+                'end_date',
+            );
+        } catch (ValidationException $exception) {
+            return response()->json(['statut' => 0, 'data' => $exception->errors()], 422);
+        }
         $noAnswer = implode(',', OrderReasons::noAnswer());
 
         // one row per reason an agent applied in the period, on this account's orders

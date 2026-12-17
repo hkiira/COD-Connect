@@ -20,6 +20,7 @@ use App\Models\ProductVariationAttribute;
 use App\Models\Image;
 use App\Models\AccountUser;
 use App\Http\Resources\OfferCreateDataResource;
+use App\Support\Products\ProductFilter;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Validator;
 
@@ -29,7 +30,19 @@ class OfferController extends Controller
     {
         $searchIds = [];
         $request = collect($request->query())->toArray();
-        if (isset($request['products']) && array_filter($request['products'], function ($value) {
+        $productFilters = ProductFilter::fromInput($request);
+        if ($productFilters !== []) {
+            $offerQuery = Offer::query()->where('account_id', getAccountUser()->account_id);
+            ProductFilter::applyToOfferRelation($offerQuery, $productFilters);
+            $searchIds = array_merge(
+                $searchIds,
+                $offerQuery->pluck('offers.id')->map(fn ($id) => (int) $id)->all()
+            );
+            $request['whereArray'] = [
+                'column' => 'id',
+                'values' => array_values(array_unique($searchIds)),
+            ];
+        } elseif (isset($request['products']) && array_filter($request['products'], function ($value) {
             return $value !== null;
         })) {
             foreach ($request['products'] as $productId) {

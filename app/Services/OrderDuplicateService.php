@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Models\Order;
 use App\Models\Customer;
+use App\Support\DateRangeNormalizer;
 use App\Support\Orders\OrderStatus;
 use Illuminate\Support\Facades\DB;
 use Carbon\Carbon;
@@ -59,8 +60,10 @@ class OrderDuplicateService
         $isSameDay = $windowHours === 'same_day';
         $windowHoursInt = is_numeric($windowHours) ? (int) $windowHours : 48;
 
-        $startDate = !empty($filters['start_date']) ? Carbon::parse($filters['start_date'])->startOfDay() : null;
-        $endDate = !empty($filters['end_date']) ? Carbon::parse($filters['end_date'])->endOfDay() : null;
+        [$startDate, $endDate] = DateRangeNormalizer::normalize(
+            $filters['start_date'] ?? null,
+            $filters['end_date'] ?? null,
+        );
         $search = trim($filters['search'] ?? '');
 
         $page = max(1, (int) ($filters['page'] ?? 1));

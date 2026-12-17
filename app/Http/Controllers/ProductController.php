@@ -29,6 +29,7 @@ use App\Http\Controllers\VariationAttributesController;
 use App\Http\Controllers\HelperFunctions;
 use App\Models\BrandSource;
 use App\Support\ProductOwnership;
+use App\Support\DateRangeNormalizer;
 use App\Support\Products\ProductValidator;
 use Illuminate\Support\Facades\DB;
 
@@ -265,8 +266,12 @@ class ProductController extends Controller
             }
         }
 
-        if ($startDate && $endDate) {
-            $productsQuery->whereBetween('created_at', [$startDate . ' 00:00:00', $endDate . ' 23:59:59']);
+        [$startBoundary, $endBoundary] = DateRangeNormalizer::normalize($startDate, $endDate, 'startDate', 'endDate');
+        if ($startBoundary) {
+            $productsQuery->where('created_at', '>=', $startBoundary);
+        }
+        if ($endBoundary) {
+            $productsQuery->where('created_at', '<=', $endBoundary);
         }
 
         foreach ($sorts as $sort) {

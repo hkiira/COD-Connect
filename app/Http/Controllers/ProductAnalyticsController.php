@@ -8,6 +8,7 @@ use App\Models\ProductVariationAttribute;
 use App\Models\Shipment;
 use App\Models\SupplierReceipt;
 use App\Support\ProductOwnership;
+use App\Support\DateRangeNormalizer;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -72,11 +73,17 @@ class ProductAnalyticsController extends Controller
             ->whereNull('mp.deleted_at')
             ->whereNull('m.deleted_at');
 
-        if ($request->filled('date_from')) {
-            $mvtQuery->where('m.created_at', '>=', $request->input('date_from') . ' 00:00:00');
+        [$dateFrom, $dateTo] = DateRangeNormalizer::normalize(
+            $request->input('date_from'),
+            $request->input('date_to'),
+            'date_from',
+            'date_to',
+        );
+        if ($dateFrom) {
+            $mvtQuery->where('m.created_at', '>=', $dateFrom);
         }
-        if ($request->filled('date_to')) {
-            $mvtQuery->where('m.created_at', '<=', $request->input('date_to') . ' 23:59:59');
+        if ($dateTo) {
+            $mvtQuery->where('m.created_at', '<=', $dateTo);
         }
         if ($request->filled('warehouse_id')) {
             $whId = (int) $request->input('warehouse_id');
@@ -223,11 +230,17 @@ class ProductAnalyticsController extends Controller
             ->whereIn('sa.product_variation_attribute_id', $pvaIds)
             ->where('sa.account_id', $accountId);
 
-        if ($request->filled('date_from')) {
-            $adjQuery->where('sa.created_at', '>=', $request->input('date_from') . ' 00:00:00');
+        [$dateFrom, $dateTo] = DateRangeNormalizer::normalize(
+            $request->input('date_from'),
+            $request->input('date_to'),
+            'date_from',
+            'date_to',
+        );
+        if ($dateFrom) {
+            $adjQuery->where('sa.created_at', '>=', $dateFrom);
         }
-        if ($request->filled('date_to')) {
-            $adjQuery->where('sa.created_at', '<=', $request->input('date_to') . ' 23:59:59');
+        if ($dateTo) {
+            $adjQuery->where('sa.created_at', '<=', $dateTo);
         }
         if ($request->filled('warehouse_id')) {
             $adjQuery->where('sa.warehouse_id', (int) $request->input('warehouse_id'));
@@ -339,9 +352,13 @@ class ProductAnalyticsController extends Controller
             ]);
         }
 
-        $isCustomRange = $request->filled('date_from') && $request->filled('date_to');
-        $dateFrom = $request->input('date_from');
-        $dateTo = $request->input('date_to');
+        [$dateFrom, $dateTo] = DateRangeNormalizer::normalize(
+            $request->input('date_from'),
+            $request->input('date_to'),
+            'date_from',
+            'date_to',
+        );
+        $isCustomRange = $dateFrom || $dateTo;
 
         // Period filter (default 30 days if not custom range)
         $period = $request->input('period', '30');
@@ -356,9 +373,13 @@ class ProductAnalyticsController extends Controller
             ->whereNull('op.deleted_at')
             ->whereNull('o.deleted_at');
 
-        if ($isCustomRange) {
-            $ordersQuery->whereBetween('o.created_at', [$dateFrom . ' 00:00:00', $dateTo . ' 23:59:59']);
-        } elseif ($startDate) {
+        if ($dateFrom) {
+            $ordersQuery->where('o.created_at', '>=', $dateFrom);
+        }
+        if ($dateTo) {
+            $ordersQuery->where('o.created_at', '<=', $dateTo);
+        }
+        if (!$isCustomRange && $startDate) {
             $ordersQuery->where('o.created_at', '>=', $startDate);
         }
 
@@ -396,7 +417,7 @@ class ProductAnalyticsController extends Controller
         $returnRate = $shippedFinished > 0 ? round(($returnedOrders / $shippedFinished) * 100, 1) : 0;
 
         if ($isCustomRange) {
-            $calcDays = max(1, \Carbon\Carbon::parse($dateFrom)->diffInDays(\Carbon\Carbon::parse($dateTo)) + 1);
+            $calcDays = max(1, $dateFrom && $dateTo ? $dateFrom->diffInDays($dateTo) + 1 : 1);
         } else {
             $calcDays = $startDate ? $days : max(1, now()->diffInDays($product->created_at ?: now()));
         }
@@ -481,8 +502,8 @@ class ProductAnalyticsController extends Controller
             'statut' => 1,
             'data' => [
                 'period' => $period,
-                'date_from' => $dateFrom,
-                'date_to' => $dateTo,
+                'date_from' => $dateFrom?->toISOString(),
+                'date_to' => $dateTo?->toISOString(),
                 'kpis' => [
                     'total_orders' => $totalOrders,
                     'total_units_sold' => (int) $totalUnitsSold,

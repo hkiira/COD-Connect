@@ -12,6 +12,8 @@ use App\Models\ProductBrandSource;
 use App\Models\Shipment;
 use App\Models\Supplier;
 use App\Models\City;
+use App\Support\Products\ProductFilter;
+use App\Support\DateRangeNormalizer;
 use Illuminate\Support\Facades\Auth;
 
 class FilterController extends Controller
@@ -44,6 +46,12 @@ class FilterController extends Controller
 
         // organiser les colonnes
         $filters = HelperFunctions::filterColumns($request->toArray(), $columns);
+        [$startDate, $endDate] = DateRangeNormalizer::normalize(
+            $filters['startDate'] ?? null,
+            $filters['endDate'] ?? null,
+            'startDate',
+            'endDate',
+        );
         $modelToSearch = collect();
         // array pour récupérer la liste des modéles a appeler avec le modéle principale
         $withObjects = [];
@@ -165,8 +173,13 @@ class FilterController extends Controller
                 }
             })
             // recherche entre deux dates
-            ->when($filters['startDate'] && $filters['endDate'], function ($query) use ($filters) {
-                $query->whereBetween('created_at', [$filters['startDate'] . " 00:00:00", $filters['endDate'] . " 23:59:59"]);
+            ->when($startDate || $endDate, function ($query) use ($startDate, $endDate) {
+                if ($startDate) {
+                    $query->where('created_at', '>=', $startDate);
+                }
+                if ($endDate) {
+                    $query->where('created_at', '<=', $endDate);
+                }
             })
             //tri
             ->when($filters['sort'], function ($query) use ($filters) {
@@ -1151,6 +1164,33 @@ class FilterController extends Controller
                 return ["statut" => 1, "type" => $model, "data" => $sorted->toArray()];
             case 'products':
                 $object = "App\\Models\\Product";
+
+                if ($request->boolean('tree')) {
+                    return [
+                        "statut" => 1,
+                        "type" => $model,
+                        "data" => ProductFilter::treeOptions(),
+                    ];
+                }
+
+                // The order filters request the generic product list without
+                // a brand-source id.  Without this branch, the legacy query
+                // below compares brand_source_id with null and returns no
+                // products at all.
+                if ($id === null) {
+                    $datas = $object::query()
+                        ->where('statut', 1)
+                        ->select(['id', 'title', 'reference'])
+                        ->distinct()
+                        ->orderBy('title')
+                        ->orderBy('id')
+                        ->get()
+                        ->unique('id')
+                        ->values();
+
+                    return ["statut" => 1, "type" => $model, "data" => $datas->toArray()];
+                }
+
                 $inAccountUsers = AccountUser::where('account_id', getAccountUser()->account_id)->pluck('id')->toArray();
                 /*$products = Product::whereIn('account_user_id', $inAccountUsers)->get();
                 $brandsources = BrandSource::where('account_id', getAccountUser()->account_id)->get();

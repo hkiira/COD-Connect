@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Models\Customer;
 use App\Services\CustomerIdentityService;
 use App\Support\Orders\ReturnRules;
+use App\Support\Products\ProductFilter;
 use App\Models\Address;
 use App\Models\Phone;
 use Illuminate\Http\Request;
@@ -203,8 +204,20 @@ class CustomerController extends Controller
             }
         }
 
-        // Handle Product Bought filter
-        if ($request->filled('product_id')) {
+        // Handle the hierarchical Product → TypeAttribute → Attribute filter.
+        $productFilters = ProductFilter::fromInput($request->query());
+        if ($productFilters !== []) {
+            $query->whereHas('orders', function ($orderQuery) use ($productFilters) {
+                $orderQuery->where('orders.type', 'sale');
+                ProductFilter::applyToLineRelation(
+                    $orderQuery,
+                    'orderPvas',
+                    'productVariationAttribute',
+                    $productFilters
+                );
+            });
+        // Handle legacy Product Bought filter
+        } elseif ($request->filled('product_id')) {
             $productId = (int) $request->input('product_id');
             if ($productId > 0) {
                 $query->whereHas('orders', function ($oq) use ($productId) {

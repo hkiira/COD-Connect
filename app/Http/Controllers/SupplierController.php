@@ -11,6 +11,7 @@ use App\Models\Warehouse;
 use App\Models\ProductVariationAttribute;
 use App\Models\Account;
 use App\Models\Image;
+use App\Support\Products\ProductFilter;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Facades\Auth;
 use App\Http\Controllers\HelperFunctions;
@@ -31,7 +32,16 @@ class SupplierController extends Controller
             }
             $request['whereArray'] = ['column' => 'id', 'values' => $searchIds];
         }
-        if (isset($request['products']) && array_filter($request['products'], function ($value) {
+        $productFilters = ProductFilter::fromInput($request);
+        if ($productFilters !== []) {
+            $matchingSupplierIds = ProductFilter::matchingIds(
+                Supplier::query()->where('account_id', getAccountUser()->account_id),
+                'activePvas',
+                $productFilters
+            );
+            $searchIds = array_values(array_unique(array_merge($searchIds, $matchingSupplierIds)));
+            $request['whereArray'] = ['column' => 'id', 'values' => $searchIds];
+        } elseif (isset($request['products']) && array_filter($request['products'], function ($value) {
             return $value !== null;
         })) {
             foreach ($request['products'] as $productId) {

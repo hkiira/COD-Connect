@@ -10,6 +10,7 @@ use App\Models\PaymentMethod;
 use App\Models\Paymentable;
 use App\Models\Supplier;
 use App\Services\PaymentLedgerService;
+use App\Support\Products\ProductFilter;
 use Barryvdh\DomPDF\Facade\Pdf as FacadePdf;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Validator;
@@ -43,6 +44,30 @@ class PaymentController extends Controller
                     $query->whereIn('account_user_id', $ids)->orWhere(function ($query) use ($ids) {
                         $query->where('payee_type', AccountUser::class)->whereIn('payee_id', $ids);
                     });
+                });
+            }
+        }
+
+        $productFilters = ProductFilter::fromInput($request->query());
+        if ($productFilters !== []) {
+            $query->whereHas('orders', function ($orderQuery) use ($productFilters): void {
+                ProductFilter::applyToLineRelation(
+                    $orderQuery,
+                    'orderPvas',
+                    'productVariationAttribute',
+                    $productFilters
+                );
+            });
+        } elseif ($request->filled('products')) {
+            $productIds = collect((array) $request->input('products'))
+                ->map(fn ($id) => (int) $id)
+                ->filter()
+                ->values()
+                ->all();
+
+            if ($productIds !== []) {
+                $query->whereHas('orders.orderPvas.productVariationAttribute', function ($pvaQuery) use ($productIds): void {
+                    $pvaQuery->whereIn('product_id', $productIds);
                 });
             }
         }
