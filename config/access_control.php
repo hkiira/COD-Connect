@@ -241,6 +241,7 @@ return [
         'brand_source*' => ['GET' => 'catalog.view', '*' => 'catalog.manage'],
         'delivery_men*' => ['GET' => 'logistics.view', '*' => 'logistics.manage'],
         'synchronisation*' => ['GET' => 'integrations.manage', '*' => 'integrations.manage'],
+        'order-sync-settings*' => ['GET' => 'integrations.manage', '*' => 'integrations.manage'],
         'scrap*' => ['GET' => 'settings.manage', '*' => 'settings.manage'],
         'overviews*' => ['GET' => 'reports.view', '*' => 'reports.view'],
         'catalog-tools*' => ['GET' => 'catalog.view', '*' => 'catalog.manage'],

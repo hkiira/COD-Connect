@@ -2078,6 +2078,21 @@ class OrderController extends Controller
                     }
                 };
             }
+
+            // If enabled for this account, confirmation creates a preparation pickup. The
+            // remote carrier call is dispatched only after the surrounding transaction commits.
+            if ($local === 0
+                && $previousStatus !== OrderStatus::CONFIRMED
+                && (int) $order->order_status_id === OrderStatus::CONFIRMED) {
+                $actorId = (int) (getAccountUser()?->id ?? 0);
+                $pickupId = app(\App\Services\OrderConfirmationSyncService::class)->prepare($order, $actorId);
+                if ($pickupId) {
+                    $accountId = (int) $order->account_id;
+                    $afterCommit[] = function () use ($accountId, $pickupId, $actorId) {
+                        \App\Jobs\SyncOrderConfirmationJob::dispatch($accountId, $pickupId, $actorId);
+                    };
+                }
+            }
             if ($local == 1)
                 return $order->activeOrderPvas;
             if ($local == 2)

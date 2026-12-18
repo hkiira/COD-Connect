@@ -102,6 +102,7 @@ use App\Http\Controllers\{
     AfraDeliveryController,
     StockController,
     OverviewController,
+    OrderSyncSettingsController,
     ScrapController,
     MouvementController,
     AnalyticsController,
@@ -308,6 +309,8 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
     Route::resource('salaries', SalaryController::class);
     Route::resource('bonuses', BonusController::class);
     Route::get('orders/counts', [OrderController::class, 'counts']);
+    Route::get('order-sync-settings', [OrderSyncSettingsController::class, 'show']);
+    Route::put('order-sync-settings', [OrderSyncSettingsController::class, 'update']);
     Route::get('orders/duplicates', [OrderDuplicateController::class, 'index']);
     Route::post('orders/duplicates/bulk-delete', [OrderDuplicateController::class, 'bulkDelete']);
     // order workspaces: queue counters, assignment, focus mode, team figures, WhatsApp messages

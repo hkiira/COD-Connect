@@ -34,6 +34,10 @@ class Kernel extends ConsoleKernel
         $schedule->command('queue:work database --queue=woocommerce --stop-when-empty --max-time=55 --tries=3')
             ->everyMinute()->withoutOverlapping(10)->runInBackground();
 
+        // Automatic carrier sends created by the order-confirmation setting.
+        $schedule->command('queue:work database --queue=order-sync --stop-when-empty --max-time=55 --tries=1')
+            ->everyMinute()->withoutOverlapping(10)->runInBackground();
+
         // Afra: read the statuses of the open Afra orders of every account that has credentials.
         $schedule->call(function () {
             \App\Models\AccountCarrier::where('carrier_id', \App\Services\AfraShippingClient::carrierId())
