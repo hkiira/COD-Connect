@@ -3,6 +3,8 @@
 namespace App\Services;
 
 use App\Support\OverviewLabels;
+use App\Support\DateRangeNormalizer;
+use Carbon\CarbonImmutable;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
@@ -43,6 +45,7 @@ class CatalogOverviewService
             'summary'             => $this->summary($dates, $accountId, $delivery),
             'products_by_type'    => $this->productsByType($accountId),
             'products_by_brand'   => $this->productsByBrand($dates, $accountId),
+            'shipments_by_day'    => $this->shipmentsByDay($dates['current'], $accountId),
             'top_categories'      => $this->topCategories($accountId),
             'delivery'            => $delivery,
             'delivery_by_product' => $this->deliveryByProduct($dates, $accountId, $delivery['rate']),
@@ -289,6 +292,73 @@ class CatalogOverviewService
     // endregion
 
     // region delivery
+
+    /** Daily dispatched units, including subsequent returns, with matching variation details. */
+    public function shipmentsByDay(array $range, int $accountId): array
+    {
+        $days = [];
+        foreach (DateRangeNormalizer::periods(...$range) as $day) {
+            $days[] = $day->toDateString();
+        }
+
+        // Aggregate before loading attributes: a size and a colour must not double a line's quantity.
+        // Keep pickup instants here so PHP's business timezone also handles offset changes correctly.
+        $rows = $this->shippedLines($accountId, $range)
+            ->join('products as p', 'p.id', '=', 'pva.product_id')
+            ->whereNotIn('op.order_status_id', [2, 3])
+            ->where('op.quantity', '>', 0)
+            ->groupBy('pk.created_at', 'p.id', 'p.title', 'pva.id', 'pva.variation_attribute_id')
+            ->selectRaw('pk.created_at as dispatched_at, p.id as product_id, p.title as product_name,
+                pva.id as variation_id, pva.variation_attribute_id, SUM(op.quantity) as quantity')
+            ->orderBy('p.title')->orderBy('p.id')->orderBy('pva.id')
+            ->get();
+
+        $labels = DB::table('variation_attributes as va')
+            ->join('attributes as a', 'a.id', '=', 'va.attribute_id')
+            ->join('type_attributes as ta', 'ta.id', '=', 'a.types_attribute_id')
+            ->whereIn('va.variation_attribute_id', $rows->pluck('variation_attribute_id')->filter()->unique())
+            ->orderBy('ta.title')->orderBy('a.title')
+            ->get(['va.variation_attribute_id', 'ta.title as type', 'a.title as value'])
+            ->groupBy('variation_attribute_id')
+            ->map(fn ($attributes) => $attributes->map(fn ($a) => $a->type . ': ' . $a->value)->unique()->implode(' · '));
+
+        $products = [];
+        $details = [];
+        foreach ($rows as $row) {
+            $date = CarbonImmutable::parse($row->dispatched_at, 'UTC')
+                ->setTimezone(DateRangeNormalizer::BUSINESS_TIMEZONE)->toDateString();
+            $productId = (int) $row->product_id;
+            $quantity = (int) $row->quantity;
+            $products[$productId] ??= [
+                'id' => $productId,
+                'name' => $row->product_name,
+                'quantities' => array_fill_keys($days, 0),
+            ];
+            $products[$productId]['quantities'][$date] += $quantity;
+
+            $key = $date . ':' . $row->variation_id;
+            $details[$key] ??= [
+                'date' => $date,
+                'product_id' => $productId,
+                'product_name' => $row->product_name,
+                'variation_id' => (int) $row->variation_id,
+                'variation' => $labels[$row->variation_attribute_id] ?? null,
+                'quantity' => 0,
+            ];
+            $details[$key]['quantity'] += $quantity;
+        }
+
+        return [
+            'days' => $days,
+            'products' => array_values(array_map(function ($product) {
+                $product['quantities'] = array_values($product['quantities']);
+                return $product;
+            }, $products)),
+            'details' => collect($details)->sortBy([
+                ['product_name', 'asc'], ['variation', 'asc'], ['variation_id', 'asc'],
+            ])->values()->all(),
+        ];
+    }
 
     /** order lines (order_pva) of the account's orders created in the range. */
     private function orderLines(int $accountId, array $range): Builder

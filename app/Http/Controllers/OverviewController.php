@@ -77,7 +77,7 @@ class OverviewController extends Controller
 
     public function catalog(Request $request)
     {
-        return $this->buildResponse($request, 'catalog', function ($dates, $accountId) {
+        return $this->buildResponse($request, 'catalog_v2', function ($dates, $accountId) {
             return $this->getCatalogData($dates, $accountId);
         });
     }
