@@ -11,6 +11,7 @@ use App\Models\Paymentable;
 use App\Models\Supplier;
 use App\Services\PaymentLedgerService;
 use App\Support\Products\ProductFilter;
+use App\Support\DateRangeNormalizer;
 use Barryvdh\DomPDF\Facade\Pdf as FacadePdf;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Validator;
@@ -46,6 +47,14 @@ class PaymentController extends Controller
                     });
                 });
             }
+        }
+
+        [$start, $end] = DateRangeNormalizer::fromRequest($request);
+        if ($start) {
+            $query->where('payments.created_at', '>=', $start);
+        }
+        if ($end) {
+            $query->where('payments.created_at', '<=', $end);
         }
 
         $productFilters = ProductFilter::fromInput($request->query());

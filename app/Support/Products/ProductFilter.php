@@ -3,6 +3,7 @@
 namespace App\Support\Products;
 
 use App\Models\Product;
+use App\Models\ProductVariationAttribute;
 use Illuminate\Database\Eloquent\Builder;
 
 /**
@@ -168,7 +169,15 @@ final class ProductFilter
                 $offerQuery->{$method}(function (Builder $clauseQuery) use ($filter): void {
                     $clauseQuery
                         ->whereHas('products', function (Builder $productQuery) use ($filter): void {
-                            $productQuery->whereKey($filter['product_id']);
+                            $productQuery
+                                ->whereKey($filter['product_id'])
+                                ->where('products.statut', Product::STATUS_ACTIVE);
+
+                            if (! empty($filter['groups'])) {
+                                $productQuery->whereHas('activePvas', function (Builder $pvaQuery) use ($filter): void {
+                                    self::applyClauseToPva($pvaQuery, $filter);
+                                });
+                            }
                         })
                         ->orWhereHas('productVariationAttributes', function (Builder $pvaQuery) use ($filter): void {
                             self::applyClauseToPva($pvaQuery, $filter);
@@ -178,6 +187,43 @@ final class ProductFilter
         });
 
         return $query;
+    }
+
+    /** Restrict the same variation IDs for movement rows, totals and stock. */
+    public static function matchingVariationIds(array $filters): array
+    {
+        $filters = self::withoutUnrestrictedGroups($filters);
+        if (! $filters) {
+            return [];
+        }
+
+        return ProductVariationAttribute::query()
+            ->where(function (Builder $query) use ($filters) {
+                foreach ($filters as $filter) {
+                    $query->orWhere(fn (Builder $variation) => self::applyClauseToPva($variation, $filter));
+                }
+            })->pluck('id')->map(fn ($id) => (int) $id)->all();
+    }
+
+    /** Each distinct relation narrows the list. Any selected ID within a relation may match. */
+    public static function applyListFilters(Builder $query, array $input, array $relations, bool $offers = false): void
+    {
+        foreach ($relations as $key => $relation) {
+            $ids = array_filter((array) ($input[$key] ?? []), fn ($id) => filled($id) && is_scalar($id));
+            if ($ids) {
+                $query->whereHas($relation, fn (Builder $related) => $related->whereKey(array_map('intval', $ids)));
+            }
+        }
+
+        $filters = self::fromInput($input);
+        if (! $filters) {
+            $filters = self::normalize(array_map(fn ($id) => ['product_id' => $id], (array) ($input['products'] ?? [])));
+        }
+        if ($offers) {
+            self::applyToOfferRelation($query, $filters);
+        } else {
+            self::applyToPvaRelation($query, 'activePvas', $filters);
+        }
     }
 
     /** Return parent IDs after applying a direct-PVA relation filter. */
@@ -334,7 +380,8 @@ final class ProductFilter
                         return true;
                     }
 
-                    return count(array_diff($availableIds, $group['attribute_ids'])) > 0;
+                    return count(array_diff($availableIds, $group['attribute_ids'])) > 0
+                        || count(array_diff($group['attribute_ids'], $availableIds)) > 0;
                 }
             ));
 

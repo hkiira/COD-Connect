@@ -52,9 +52,7 @@ class AnalyticsController extends Controller
     private function getDateFilters(Request $request)
     {
         [$start, $end] = $this->dateRange($request);
-        $diffInDays = $start->diffInDays($end);
-        $previousEnd = $start->subMicrosecond();
-        $previousStart = $previousEnd->subDays($diffInDays);
+        [$previousStart, $previousEnd] = DateRangeNormalizer::previous($start, $end);
 
         return [
             'current_start' => $start,
@@ -67,8 +65,8 @@ class AnalyticsController extends Controller
     private function dateRange(Request $request): array
     {
         return DateRangeNormalizer::normalize(
-            $request->input('start_date', now()->subDays(30)->toDateString()),
-            $request->input('end_date', now()->toDateString()),
+            $request->input('start_date') ?: DateRangeNormalizer::today()->subDays(30)->toDateString(),
+            $request->input('end_date') ?: DateRangeNormalizer::today()->toDateString(),
             'start_date',
             'end_date',
         );
@@ -128,7 +126,7 @@ class AnalyticsController extends Controller
 
         $query = Order::join('order_statuses', 'orders.order_status_id', '=', 'order_statuses.id')
             ->select(
-                DB::raw('DATE(orders.created_at) as date'),
+                DB::raw('DATE('.DateRangeNormalizer::localSql('orders.created_at', $startDate, $endDate).') as date'),
                 DB::raw('SUM(CASE WHEN order_statuses.title = "delivered" THEN 1 ELSE 0 END) as successful'),
                 DB::raw('SUM(CASE WHEN order_statuses.title = "refused" THEN 1 ELSE 0 END) as refused')
             )

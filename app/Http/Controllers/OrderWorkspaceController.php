@@ -243,8 +243,8 @@ class OrderWorkspaceController extends Controller
         $accountId = getAccountUser()->account_id;
         try {
             [$start, $end] = DateRangeNormalizer::normalize(
-                $request->query('start_date', now()->subDays(6)->toDateString()),
-                $request->query('end_date', now()->toDateString()),
+                $request->query('start_date') ?: DateRangeNormalizer::today()->subDays(6)->toDateString(),
+                $request->query('end_date') ?: DateRangeNormalizer::today()->toDateString(),
                 'start_date',
                 'end_date',
             );
@@ -344,7 +344,7 @@ class OrderWorkspaceController extends Controller
         return response()->json([
             'statut' => 1,
             'data' => [
-                'range' => ['start' => $start->toDateString(), 'end' => $end->toDateString()],
+                'range' => ['start' => $start->setTimezone(DateRangeNormalizer::BUSINESS_TIMEZONE)->toDateString(), 'end' => $end->setTimezone(DateRangeNormalizer::BUSINESS_TIMEZONE)->toDateString()],
                 'totals' => [
                     'orders_created' => Order::where('orders.account_id', $accountId)->whereBetween('orders.created_at', [$start, $end])->count(),
                     'actions' => $sum('actions'),

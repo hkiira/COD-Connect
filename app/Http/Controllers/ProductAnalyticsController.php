@@ -363,7 +363,7 @@ class ProductAnalyticsController extends Controller
         // Period filter (default 30 days if not custom range)
         $period = $request->input('period', '30');
         $days = is_numeric($period) && (int) $period > 0 ? (int) $period : 30;
-        $startDate = $period === 'all' ? null : now()->subDays($days)->startOfDay();
+        $startDate = $period === 'all' ? null : DateRangeNormalizer::today()->subDays($days - 1)->utc();
 
         // 1. Base Orders Query
         $ordersQuery = DB::table('order_pva as op')
@@ -417,23 +417,24 @@ class ProductAnalyticsController extends Controller
         $returnRate = $shippedFinished > 0 ? round(($returnedOrders / $shippedFinished) * 100, 1) : 0;
 
         if ($isCustomRange) {
-            $calcDays = max(1, $dateFrom && $dateTo ? $dateFrom->diffInDays($dateTo) + 1 : 1);
+            $calcDays = max(1, $dateFrom && $dateTo ? DateRangeNormalizer::days($dateFrom, $dateTo) : 1);
         } else {
-            $calcDays = $startDate ? $days : max(1, now()->diffInDays($product->created_at ?: now()));
+            $calcDays = $startDate ? $days : max(1, ($product->created_at ?: now())->diffInDays(now()));
         }
         $dailyVelocity = round($totalUnitsSold / max(1, $calcDays), 2);
         $daysOfCover = $dailyVelocity > 0 && $currentRealStock > 0 ? round($currentRealStock / $dailyVelocity, 1) : null;
 
         // 2. Timeline for Chart (grouped by date)
+        $localTime = DateRangeNormalizer::localSql('o.created_at', $isCustomRange ? $dateFrom : $startDate, $dateTo);
         $timelineRaw = (clone $ordersQuery)->selectRaw("
-            DATE(o.created_at) as date,
+            DATE($localTime) as date,
             COUNT(DISTINCT o.id) as orders,
             COUNT(DISTINCT CASE WHEN o.order_status_id IN (7, 10) THEN o.id END) as delivered,
             COUNT(DISTINCT CASE WHEN o.order_status_id = 11 THEN o.id END) as returned,
             COALESCE(SUM(CASE WHEN o.order_status_id IN (7, 10) THEN op.price * op.quantity ELSE 0 END), 0) as revenue
         ")
-            ->groupBy(DB::raw('DATE(o.created_at)'))
-            ->orderBy(DB::raw('DATE(o.created_at)'), 'ASC')
+            ->groupBy('date')
+            ->orderBy('date', 'ASC')
             ->get();
 
         $timeline = $timelineRaw->map(fn ($r) => [

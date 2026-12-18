@@ -265,12 +265,7 @@ class MouvementController extends Controller
         $activeFilterPvaIds = null;
 
         if ($productFilters !== []) {
-            ProductFilter::applyToLineRelation(
-                $query,
-                'mouvementPvas',
-                'productVariationAttribute',
-                $productFilters
-            );
+            $activeFilterPvaIds = ProductFilter::matchingVariationIds($productFilters);
         } elseif (!empty($selectedProductIds)) {
             $activeFilterPvaIds = ProductVariationAttribute::whereIn('product_id', $selectedProductIds)
                 ->pluck('id')
@@ -279,7 +274,7 @@ class MouvementController extends Controller
         }
 
         if (!empty($rawVariationIds)) {
-            $accountProductIds = Product::whereIn('account_user_id', $accountUserIds)->pluck('id')->toArray();
+            $accountProductIds = Product::query()->pluck('id')->toArray();
             $directPvaIds = ProductVariationAttribute::whereIn('product_id', $accountProductIds)
                 ->whereIn('id', $rawVariationIds)
                 ->pluck('id')

@@ -28,119 +28,14 @@ class OfferController extends Controller
 {
     public static function index(Request $request)
     {
-        $searchIds = [];
-        $request = collect($request->query())->toArray();
-        $productFilters = ProductFilter::fromInput($request);
-        if ($productFilters !== []) {
-            $offerQuery = Offer::query()->where('account_id', getAccountUser()->account_id);
-            ProductFilter::applyToOfferRelation($offerQuery, $productFilters);
-            $searchIds = array_merge(
-                $searchIds,
-                $offerQuery->pluck('offers.id')->map(fn ($id) => (int) $id)->all()
-            );
-            $request['whereArray'] = [
-                'column' => 'id',
-                'values' => array_values(array_unique($searchIds)),
-            ];
-        } elseif (isset($request['products']) && array_filter($request['products'], function ($value) {
-            return $value !== null;
-        })) {
-            foreach ($request['products'] as $productId) {
-                if (Product::find($productId))
-                    $searchIds = array_merge($searchIds, Product::find($productId)->offers->pluck('id')->toArray());
-            }
-            $request['whereArray'] = ['column' => 'id', 'values' => $searchIds];
-        }
-        if (isset($request['warehouses']) && array_filter($request['warehouses'], function ($value) {
-            return $value !== null;
-        })) {
-            foreach ($request['warehouses'] as $warehouseId) {
-                if (Warehouse::find($warehouseId))
-                    $searchIds = array_merge($searchIds, Warehouse::find($warehouseId)->offers->pluck('id')->toArray());
-            }
-            $request['whereArray'] = ['column' => 'id', 'values' => $searchIds];
-        }
-        if (isset($request['categories']) && array_filter($request['categories'], function ($value) {
-            return $value !== null;
-        })) {
-            foreach ($request['categories'] as $taxonomyId) {
-                if (Taxonomy::find($taxonomyId))
-                    $searchIds = array_merge($searchIds, Taxonomy::find($taxonomyId)->offers->pluck('id')->toArray());
-            }
-            $request['whereArray'] = ['column' => 'id', 'values' => $searchIds];
-        }
-        if (isset($request['brands']) && array_filter($request['brands'], function ($value) {
-            return $value !== null;
-        })) {
-            foreach ($request['brands'] as $brandId) {
-                if (Brand::find($brandId))
-                    $searchIds = array_merge($searchIds, Brand::find($brandId)->offers->pluck('id')->toArray());
-            }
-            $request['whereArray'] = ['column' => 'id', 'values' => $searchIds];
-        }
-        if (isset($request['sources']) && array_filter($request['sources'], function ($value) {
-            return $value !== null;
-        })) {
-            foreach ($request['sources'] as $sourceId) {
-                if (Source::find($sourceId))
-                    $searchIds = array_merge($searchIds, Source::find($sourceId)->offers->pluck('id')->toArray());
-            }
-            $request['whereArray'] = ['column' => 'id', 'values' => $searchIds];
-        }
-        if (isset($request['customer_types']) && array_filter($request['customer_types'], function ($value) {
-            return $value !== null;
-        })) {
-            foreach ($request['customer_types'] as $customerTypeId) {
-                if (CustomerType::find($customerTypeId))
-                    $searchIds = array_merge($searchIds, CustomerType::find($customerTypeId)->offers->pluck('id')->toArray());
-            }
-            $request['whereArray'] = ['column' => 'id', 'values' => $searchIds];
-        }
-        if (isset($request['cities']) && array_filter($request['cities'], function ($value) {
-            return $value !== null;
-        })) {
-            foreach ($request['cities'] as $cityId) {
-                if (City::find($cityId))
-                    $searchIds = array_merge($searchIds, City::find($cityId)->offers->pluck('id')->toArray());
-            }
-            $request['whereArray'] = ['column' => 'id', 'values' => $searchIds];
-        }
-        if (isset($request['regions']) && array_filter($request['regions'], function ($value) {
-            return $value !== null;
-        })) {
-            foreach ($request['regions'] as $regionId) {
-                if (Region::find($regionId))
-                    $searchIds = array_merge($searchIds, Region::find($regionId)->offers->pluck('id')->toArray());
-            }
-            $request['whereArray'] = ['column' => 'id', 'values' => $searchIds];
-        }
-        if (isset($request['countries']) && array_filter($request['countries'], function ($value) {
-            return $value !== null;
-        })) {
-            foreach ($request['countries'] as $countryId) {
-                if (Country::find($countryId))
-                    $searchIds = array_merge($searchIds, Country::find($countryId)->offers->pluck('id')->toArray());
-            }
-            $request['whereArray'] = ['column' => 'id', 'values' => $searchIds];
-        }
-        if (isset($request['sectors']) && array_filter($request['sectors'], function ($value) {
-            return $value !== null;
-        })) {
-            foreach ($request['sectors'] as $sectorId) {
-                if (Sector::find($sectorId))
-                    $searchIds = array_merge($searchIds, Sector::find($sectorId)->offers->pluck('id')->toArray());
-            }
-            $request['whereArray'] = ['column' => 'id', 'values' => $searchIds];
-        }
-        if (isset($request['offer_types']) && array_filter($request['offer_types'], function ($value) {
-            return $value !== null;
-        })) {
-            foreach ($request['offer_types'] as $offerTypeId) {
-                if (OfferType::find($offerTypeId))
-                    $searchIds = array_merge($searchIds, OfferType::find($offerTypeId)->offers->pluck('id')->toArray());
-            }
-            $request['whereArray'] = ['column' => 'id', 'values' => $searchIds];
-        }
+        $request = $request->query();
+        $filtered = Offer::query()->where('account_id', getAccountUser()->account_id);
+        ProductFilter::applyListFilters($filtered, $request, [
+            'warehouses' => 'warehouses', 'categories' => 'taxonomies', 'brands' => 'brands',
+            'sources' => 'sources', 'customer_types' => 'customerTypes', 'cities' => 'cities',
+            'regions' => 'regions', 'countries' => 'countries', 'sectors' => 'sectors',
+            'offer_types' => 'offerType',
+        ], true);
 
         $associated[] = [
             'model' => 'App\\Models\\Image',
@@ -204,7 +99,7 @@ class OfferController extends Controller
         ];
         $model = 'App\\Models\\Offer';
         $request['inAccount'] = ['account_id', getAccountUser()->account_id];
-        $dataswithoutPvas = FilterController::searchs(new Request($request), $model, ['id', 'title'], false, $associated);
+        $dataswithoutPvas = FilterController::searchs(new Request($request), $model, ['id', 'title'], false, $associated, $filtered);
         $datas = collect($dataswithoutPvas)->map(function ($data) {
             $pvas = $data->productVariationAttributes->map(function ($pva) {
                 $product = $pva->product;

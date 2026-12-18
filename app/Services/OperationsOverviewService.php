@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Support\OverviewLabels;
 use App\Support\Orders\OrderAge;
+use App\Support\DateRangeNormalizer;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\DB;
 
@@ -58,7 +59,7 @@ class OperationsOverviewService
 
     private function days(array $range): int
     {
-        return max(1, $range[0]->diffInDays($range[1]) + 1);
+        return DateRangeNormalizer::days(...$range);
     }
 
     // endregion
@@ -499,14 +500,14 @@ class OperationsOverviewService
     private function shipmentsByDay(array $range, int $accountId, array $filters = []): array
     {
         $rows = $this->pickupsQuery($range, $accountId, $filters)
-            ->groupByRaw('DATE(pickups.created_at)')
-            ->selectRaw('DATE(pickups.created_at) as day, COUNT(*) as pickups,
+            ->groupBy('day')
+            ->selectRaw('DATE('.DateRangeNormalizer::localSql('pickups.created_at', ...$range).') as day, COUNT(*) as pickups,
                 SUM((SELECT COUNT(*) FROM orders o WHERE o.pickup_id = pickups.id AND o.deleted_at IS NULL)) as orders')
             ->get()
             ->keyBy('day');
 
         $days = [];
-        for ($day = $range[0]->copy()->startOfDay(); $day->lte($range[1]); $day->addDay()) {
+        foreach (DateRangeNormalizer::periods(...$range) as $day) {
             $row = $rows->get($day->toDateString());
             $days[] = [
                 'date'    => $day->toDateString(),
@@ -802,7 +803,7 @@ class OperationsOverviewService
         return $this->transactions($accountId, $range)
             ->whereIn('transaction_type_id', [self::TX_INCOME, self::TX_WITHDRAWAL])
             ->groupBy('month')->orderBy('month')
-            ->selectRaw("DATE_FORMAT(created_at, '%Y-%m') as month,
+            ->selectRaw("DATE_FORMAT(" . DateRangeNormalizer::localSql('created_at', ...$range) . ", '%Y-%m') as month,
                 SUM(CASE WHEN transaction_type_id = " . self::TX_INCOME . " THEN amount ELSE 0 END) as income,
                 SUM(CASE WHEN transaction_type_id = " . self::TX_WITHDRAWAL . " THEN amount ELSE 0 END) as expense")
             ->get();
@@ -925,7 +926,7 @@ class OperationsOverviewService
             ->whereIn('s.account_user_id', $this->accountUserIds($accountId))
             ->whereNull('s.deleted_at')->whereBetween('s.created_at', $range)
             ->groupBy('date')->orderBy('date')
-            ->selectRaw('DATE(s.created_at) as date, COUNT(*) as actions, COUNT(DISTINCT s.account_user_id) as users')
+            ->selectRaw('DATE('.DateRangeNormalizer::localSql('s.created_at', ...$range).') as date, COUNT(*) as actions, COUNT(DISTINCT s.account_user_id) as users')
             ->get();
     }
 

@@ -41,7 +41,7 @@ class FilterController extends Controller
             'search'=>permet de rechercher aussi dans le modéle associés si il es true
     */
 
-    public static function searchs(Request $request, $model, $columns = [], $paginate = false, $withModels = [])
+    public static function searchs(Request $request, $model, $columns = [], $paginate = false, $withModels = [], ?\Illuminate\Database\Eloquent\Builder $baseQuery = null)
     {
 
         // organiser les colonnes
@@ -97,7 +97,7 @@ class FilterController extends Controller
             }
         }
         //recherche pour récupérer l'ensemble des enregistrement
-        $objects = $model::with(collect($withObjects)->unique()->toArray())
+        $objects = ($baseQuery ?? $model::query())->with(collect($withObjects)->unique()->toArray())
             ->when(($columns && $filters['search']), function ($query) use ($columns, $filters) {
                 $query->where(function ($subQuery) use ($columns, $filters) {
                     foreach ($columns as $column) {

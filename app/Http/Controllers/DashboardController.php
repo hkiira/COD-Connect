@@ -34,8 +34,8 @@ class DashboardController extends Controller
 
     public function index(Request $request)
     {
-        $startDate = $request->query('start_date', now()->subDays(7)->toDateString());
-        $endDate = $request->query('end_date', now()->toDateString());
+        $startDate = $request->query('start_date') ?: DateRangeNormalizer::today()->subDays(6)->toDateString();
+        $endDate = $request->query('end_date') ?: DateRangeNormalizer::today()->toDateString();
         $carrier = $request->query('carrier', 'All Carriers');
 
         try {
@@ -45,9 +45,7 @@ class DashboardController extends Controller
         }
 
         // Previous period for trend calculation
-        $diffInDays = $start->diffInDays($end) + 1;
-        $prevStart = $start->copy()->subDays($diffInDays)->startOfDay();
-        $prevEnd = $start->copy()->subSeconds(1);
+        [$prevStart, $prevEnd] = DateRangeNormalizer::previous($start, $end);
 
         $accountId = getAccountUser()->account_id;
 
@@ -112,38 +110,18 @@ class DashboardController extends Controller
         };
 
         // 2. Orders Overview Chart — use aggregate SQL instead of loading all models
-        $diffInDays = $start->diffInDays($end) + 1;
-        
-        if ($diffInDays > 365) {
-            $sqlGroupExpr = "YEAR(created_at)";
-            $addFunction = 'addYear';
-            $startRange = $start->copy()->startOfYear();
-            $getKey = function ($date) { return $date->format('Y'); };
-        } elseif ($diffInDays > 90) {
-            $sqlGroupExpr = "DATE_FORMAT(created_at, '%b %y')";
-            $addFunction = 'addMonth';
-            $startRange = $start->copy()->startOfMonth();
-            $getKey = function ($date) { return $date->format('M y'); };
-        } elseif ($diffInDays > 30) {
-            $sqlGroupExpr = "CONCAT('W', LPAD(WEEK(created_at, 1), 2, '0'))";
-            $addFunction = 'addWeek';
-            $startRange = $start->copy()->startOfWeek();
-            $getKey = function ($date) {
-                return 'W' . str_pad($date->format('W'), 2, '0', STR_PAD_LEFT);
-            };
-        } else {
-            $sqlGroupExpr = "DATE_FORMAT(created_at, '%d %b')";
-            $addFunction = 'addDay';
-            $startRange = $start->copy();
-            $getKey = function ($date) { return $date->format('d M'); };
-        }
-
-        // Build ordered period keys
+        $days = DateRangeNormalizer::days($start, $end);
+        [$unit, $sqlFormat, $labelFormat] = match (true) {
+            $days > 365 => ['year', '%Y', 'Y'],
+            $days > 90 => ['month', '%b %y', 'M y'],
+            $days > 30 => ['week', 'W%v', '\\WW'],
+            default => ['day', '%d %b', 'd M'],
+        };
+        $localTime = DateRangeNormalizer::localSql('orders.created_at', $start, $end);
+        $sqlGroupExpr = "DATE_FORMAT($localTime, '$sqlFormat')";
         $periodKeys = [];
-        $current = $startRange->copy();
-        while ($current <= $end) {
-            $periodKeys[] = $getKey($current);
-            $current->{$addFunction}();
+        foreach (DateRangeNormalizer::periods($start, $end, $unit) as $period) {
+            $periodKeys[] = $period->format($labelFormat);
         }
 
         // Aggregate orders overview with a single SQL query
@@ -158,13 +136,13 @@ class DashboardController extends Controller
             SELECT 
                 {$sqlGroupExpr} as period_key,
                 COUNT(*) as all_orders,
-                SUM(CASE WHEN order_status_id IN (7, 10) THEN 1 ELSE 0 END) as shipped_orders,
-                SUM(CASE WHEN order_status_id IN (8, 11) THEN 1 ELSE 0 END) as canceled_orders,
-                SUM(CASE WHEN order_status_id IN (4, 5, 6, 9) THEN 1 ELSE 0 END) as in_transit_orders
+                SUM(CASE WHEN orders.order_status_id IN (7, 10) THEN 1 ELSE 0 END) as shipped_orders,
+                SUM(CASE WHEN orders.order_status_id IN (8, 11) THEN 1 ELSE 0 END) as canceled_orders,
+                SUM(CASE WHEN orders.order_status_id IN (4, 5, 6, 9) THEN 1 ELSE 0 END) as in_transit_orders
             FROM orders
             {$carrierJoin}
-            WHERE account_id = ?
-              AND created_at BETWEEN ? AND ?
+            WHERE orders.account_id = ? AND orders.deleted_at IS NULL
+              AND orders.created_at BETWEEN ? AND ?
               {$carrierWhere}
             GROUP BY period_key
         ", [$accountId, $start, $end]);
@@ -192,13 +170,13 @@ class DashboardController extends Controller
             SELECT 
                 {$sqlGroupExpr} as period_key,
                 COUNT(*) as total,
-                SUM(CASE WHEN order_status_id IN (7, 10) THEN 1 ELSE 0 END) as delivered,
-                SUM(CASE WHEN order_status_id IN (11, 8, 3, 2) THEN 1 ELSE 0 END) as returned,
-                SUM(CASE WHEN order_status_id IN (4, 5, 6, 9) THEN 1 ELSE 0 END) as in_transit
+                SUM(CASE WHEN orders.order_status_id IN (7, 10) THEN 1 ELSE 0 END) as delivered,
+                SUM(CASE WHEN orders.order_status_id IN (11, 8, 3, 2) THEN 1 ELSE 0 END) as returned,
+                SUM(CASE WHEN orders.order_status_id IN (4, 5, 6, 9) THEN 1 ELSE 0 END) as in_transit
             FROM orders
             {$carrierJoin}
-            WHERE account_id = ?
-              AND created_at BETWEEN ? AND ?
+            WHERE orders.account_id = ? AND orders.deleted_at IS NULL
+              AND orders.created_at BETWEEN ? AND ?
               {$carrierWhere}
             GROUP BY period_key
         ", [$accountId, $start, $end]);

@@ -21,41 +21,14 @@ class SupplierController extends Controller
 
     public static function index(Request $request, $local = 0, $columns = ['id', 'title', 'addresses', 'created_at', 'warehouses', 'statut', 'images', 'phones', 'products'], $paginate = true)
     {
-        $searchIds = [];
-        $request = collect($request->query())->toArray();
-        if (isset($request['warehouses']) && array_filter($request['warehouses'], function ($value) {
-            return $value !== null;
-        })) {
-            foreach ($request['warehouses'] as $warehouseId) {
-                if (Warehouse::find($warehouseId))
-                    $searchIds = array_merge($searchIds, Warehouse::find($warehouseId)->suppliers->pluck('id')->unique()->toArray());
-            }
-            $request['whereArray'] = ['column' => 'id', 'values' => $searchIds];
-        }
-        $productFilters = ProductFilter::fromInput($request);
-        if ($productFilters !== []) {
-            $matchingSupplierIds = ProductFilter::matchingIds(
-                Supplier::query()->where('account_id', getAccountUser()->account_id),
-                'activePvas',
-                $productFilters
-            );
-            $searchIds = array_values(array_unique(array_merge($searchIds, $matchingSupplierIds)));
-            $request['whereArray'] = ['column' => 'id', 'values' => $searchIds];
-        } elseif (isset($request['products']) && array_filter($request['products'], function ($value) {
-            return $value !== null;
-        })) {
-            foreach ($request['products'] as $productId) {
-                if (Product::find($productId))
-                    $searchIds = array_merge($searchIds, Product::find($productId)->productVariationAttributes->flatMap(function ($pva) {
-                        return $pva->suppliers->pluck('id');
-                    })->unique()->toArray());
-            }
-            $request['whereArray'] = ['column' => 'id', 'values' => $searchIds];
-        }
+        $request = $request->query();
+        $filtered = Supplier::query()->where('account_id', getAccountUser()->account_id);
+        ProductFilter::applyListFilters($filtered, $request, ['warehouses' => 'warehouses']);
+
         $filters = HelperFunctions::filterColumns($request, ['code', 'title', 'statut', 'created_at']);
         $model = 'App\\Models\\Supplier';
         $request['inAccount'] = ['account_id', getAccountUser()->account_id];
-        $datas = FilterController::searchs(new Request($request), $model, ['code', 'title', 'statut', 'created_at'], false, []);
+        $datas = FilterController::searchs(new Request($request), $model, ['code', 'title', 'statut', 'created_at'], false, [], $filtered);
         $supplierDatas = $datas->map(function ($supplier) {
             $supplierData = $supplier->only('id', 'code', 'title', 'statut', 'created_at');
             $supplierData['addresses'] = $supplier->addresses->map(function ($address) {

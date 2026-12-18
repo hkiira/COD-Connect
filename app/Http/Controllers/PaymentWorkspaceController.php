@@ -78,15 +78,19 @@ class PaymentWorkspaceController extends Controller
             $request->input('start_date'),
             $request->input('end_date'),
         );
-        $filtered = $documents->filter(function ($row) use ($request, $rangeStart, $rangeEnd) {
+        $documents = $documents->filter(function ($row) use ($rangeStart, $rangeEnd) {
+            if (! $rangeStart && ! $rangeEnd) return true;
             [$rowStart, $rowEnd] = DateRangeNormalizer::normalize(
-                $row['date_debut'] ?? null,
-                $row['date_end'] ?? null,
+                $row['date_debut'] ?? $row['date_end'] ?? $row['created_at'] ?? null,
+                $row['date_end'] ?? $row['date_debut'] ?? $row['created_at'] ?? null,
                 'date_debut',
                 'date_end',
             );
             if ($rangeStart && $rowEnd && $rowEnd->lt($rangeStart)) return false;
             if ($rangeEnd && $rowStart && $rowStart->gt($rangeEnd)) return false;
+            return true;
+        })->values();
+        $filtered = $documents->filter(function ($row) use ($request) {
             if ($request->filled('payment_type') && $row['payment_type'] !== $request->input('payment_type')) return false;
             if ($request->filled('statut') && (string) $row['statut'] !== (string) $request->input('statut')) return false;
             if ($request->filled('search')) {

@@ -197,7 +197,7 @@ class OverviewController extends Controller
     {
         return $this->getRevenueQuery($dates['current'], $accountId)
             ->select(
-                DB::raw('DATE(orders.created_at) as date'),
+                DB::raw('DATE('.DateRangeNormalizer::localSql('orders.created_at', ...$dates['current']).') as date'),
                 DB::raw('SUM(order_pva.price * order_pva.quantity) as revenue'),
                 DB::raw('COUNT(DISTINCT orders.id) as orders_count')
             )
@@ -305,7 +305,7 @@ class OverviewController extends Controller
         $accountId = getAccountUser()->account_id;
         $filterKey = $filters ? '_' . md5(json_encode($filters)) : '';
 
-        $fullCacheKey = "overview_v4_{$cacheKey}_{$accountId}_{$dates['current'][0]->toIso8601String()}_{$dates['current'][1]->toIso8601String()}{$filterKey}";
+        $fullCacheKey = "overview_v5_{$cacheKey}_{$accountId}_{$dates['current'][0]->toIso8601String()}_{$dates['current'][1]->toIso8601String()}{$filterKey}";
 
         $data = Cache::remember($fullCacheKey, self::CACHE_TTL, fn() => $dataCallback($dates, $accountId));
 
@@ -318,15 +318,13 @@ class OverviewController extends Controller
     private function getDateRanges(Request $request): array
     {
         [$startDate, $endDate] = DateRangeNormalizer::normalize(
-            $request->query('start_date', now()->subDays(29)->toDateString()),
-            $request->query('end_date', now()->toDateString()),
+            $request->query('start_date') ?: DateRangeNormalizer::today()->subDays(29)->toDateString(),
+            $request->query('end_date') ?: DateRangeNormalizer::today()->toDateString(),
             'start_date',
             'end_date',
         );
 
-        $durationInDays = $startDate->diffInDays($endDate) + 1;
-        $prevStartDate = $startDate->subDays($durationInDays);
-        $prevEndDate = $startDate->subMicrosecond();
+        [$prevStartDate, $prevEndDate] = DateRangeNormalizer::previous($startDate, $endDate);
 
         return [
             'current'  => [$startDate, $endDate],
