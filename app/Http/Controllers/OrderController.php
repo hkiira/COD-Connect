@@ -1772,6 +1772,15 @@ class OrderController extends Controller
 
     public static function update(Request $requests, $local = 0)
     {
+        // The resource route passes the `{order}` URL parameter as the second
+        // argument. This method also uses that argument as an internal mode flag
+        // (0 = HTTP update, 1/2 = internal callers), so normalize the resource
+        // route before the status-transition logic below.
+        $route = function_exists('request') ? request()->route() : null;
+        if ($route?->getName() === 'orders.update') {
+            $local = 0;
+        }
+
         $productsToActive = [];
         $afraSync = [];
         $validator = Validator::make($requests->except('_method'), [
