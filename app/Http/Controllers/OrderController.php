@@ -38,7 +38,6 @@ use App\Models\Phone;
 use App\Models\Order;
 use App\Models\Product;
 use App\Models\Account;
-use App\Models\OrderStatus;
 use App\Services\GoogleSheetsService;
 use App\Services\AfraShippingService;
 use Illuminate\Support\Facades\Validator;
@@ -2091,8 +2090,8 @@ class OrderController extends Controller
             // If enabled for this account, confirmation creates a preparation pickup. The
             // remote carrier call is dispatched only after the surrounding transaction commits.
             if ($local === 0
-                && $previousStatus !== OrderStatus::CONFIRMED
-                && (int) $order->order_status_id === OrderStatus::CONFIRMED) {
+                && $previousStatus !== OrderStatusId::CONFIRMED
+                && (int) $order->order_status_id === OrderStatusId::CONFIRMED) {
                 $actorId = (int) (getAccountUser()?->id ?? 0);
                 $pickupId = app(\App\Services\OrderConfirmationSyncService::class)->prepare($order, $actorId);
                 if ($pickupId) {
