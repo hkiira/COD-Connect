@@ -19,8 +19,9 @@ class SyncOrderConfirmationJob implements ShouldQueue
 
     public function __construct(
         public int $accountId,
-        public int $pickupId,
+        public ?int $pickupId,
         public int $actorId,
+        public ?int $orderId = null,
     ) {
         $this->onConnection('database');
         $this->onQueue('order-sync');
@@ -29,7 +30,14 @@ class SyncOrderConfirmationJob implements ShouldQueue
     public function handle(OrderConfirmationSyncService $service): void
     {
         AccountContext::run($this->accountId, function () use ($service) {
-            $service->synchronizePickup($this->accountId, $this->pickupId, $this->actorId);
+            if ($this->orderId) {
+                $service->synchronizeOrder($this->accountId, $this->orderId, $this->actorId);
+                return;
+            }
+
+            if ($this->pickupId) {
+                $service->synchronizePickup($this->accountId, $this->pickupId, $this->actorId);
+            }
         });
     }
 }

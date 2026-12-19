@@ -17,9 +17,9 @@ use Illuminate\Support\Str;
 /**
  * Configuration and fulfillment for sending a newly confirmed order to a carrier.
  *
- * The existing carrier integrations are pickup-based. To keep the normal stock and
- * logistics flow intact, an automatic confirmation creates a preparation pickup,
- * then the external call is performed after the order transaction commits.
+ * ASAP and Cathedis integrations are pickup-based. Afra can receive one order
+ * directly, so an Afra confirmation is queued without creating a pickup or
+ * changing the order's confirmed status.
  */
 class OrderConfirmationSyncService
 {
@@ -95,10 +95,91 @@ class OrderConfirmationSyncService
     }
 
     /**
-     * Called while the confirmation transaction is open. It creates the local
-     * preparation pickup and returns its id; the remote request is queued later.
+     * Resolve the target created by a confirmation. Afra is order-based and does
+     * not need a local pickup; the other supported integrations keep the normal
+     * preparation-pickup flow.
+     *
+     * @return array{order_id: ?int, pickup_id: ?int}|null
      */
+    public function prepareConfirmation(Order $order, int $actorId): ?array
+    {
+        $context = $this->confirmationContext($order);
+        if (!$context) {
+            return null;
+        }
+
+        if ($context['carrier_id'] === AfraShippingClient::carrierId()) {
+            return [
+                'order_id' => (int) $order->id,
+                'pickup_id' => null,
+            ];
+        }
+
+        $pickupId = $this->createPreparationPickup($order, $actorId, $context['carrier_id']);
+
+        return $pickupId
+            ? ['order_id' => null, 'pickup_id' => $pickupId]
+            : null;
+    }
+
+    /** Backward-compatible pickup preparation for callers that use this service directly. */
     public function prepare(Order $order, int $actorId): ?int
+    {
+        $context = $this->confirmationContext($order);
+        if (!$context || $context['carrier_id'] === AfraShippingClient::carrierId()) {
+            return null;
+        }
+
+        return $this->createPreparationPickup($order, $actorId, $context['carrier_id']);
+    }
+
+    /**
+     * Send a confirmed Afra order without attaching it to a local pickup. The
+     * order remains confirmed until the user creates a pickup later.
+     */
+    public function synchronizeOrder(int $accountId, int $orderId, int $actorId): void
+    {
+        $order = Order::whereKey($orderId)
+            ->where('account_id', $accountId)
+            ->first();
+
+        if (!$order) {
+            Log::warning('Automatic Afra synchronization skipped: order not found.', [
+                'account_id' => $accountId,
+                'order_id' => $orderId,
+            ]);
+
+            return;
+        }
+
+        if ((int) $order->order_status_id !== OrderStatus::CONFIRMED
+            || $order->pickup_id
+            || $order->shipping_code) {
+            return;
+        }
+
+        $settings = OrderSyncSetting::where('account_id', $accountId)->first();
+        if (!$settings?->enabled || (int) $settings->carrier_id !== AfraShippingClient::carrierId()) {
+            return;
+        }
+
+        $option = $this->accountCarrierOption($accountId, AfraShippingClient::carrierId());
+        if (!$option || !$option['ready']) {
+            Log::warning('Automatic Afra synchronization skipped: carrier is not ready.', [
+                'order_id' => $orderId,
+                'account_id' => $accountId,
+            ]);
+
+            return;
+        }
+
+        $client = $this->client($accountId);
+        $client->link();
+        app(AfraShippingService::class)->create($order, $actorId, $client);
+    }
+
+    /** Resolve and validate the setting while the confirmation transaction is open. */
+    private function confirmationContext(Order $order): ?array
     {
         if ((int) $order->order_status_id !== OrderStatus::CONFIRMED
             || $order->pickup_id
@@ -112,17 +193,24 @@ class OrderConfirmationSyncService
             return null;
         }
 
-        $option = $this->accountCarrierOption((int) $order->account_id, (int) $settings->carrier_id);
+        $carrierId = (int) $settings->carrier_id;
+        $option = $this->accountCarrierOption((int) $order->account_id, $carrierId);
         if (!$option || !$option['ready']) {
             Log::warning('Automatic order synchronization skipped: carrier is not ready.', [
                 'order_id' => $order->id,
                 'account_id' => $order->account_id,
-                'carrier_id' => $settings->carrier_id,
+                'carrier_id' => $carrierId,
             ]);
 
             return null;
         }
 
+        return ['carrier_id' => $carrierId];
+    }
+
+    /** Create the existing preparation pickup flow for pickup-based carriers. */
+    private function createPreparationPickup(Order $order, int $actorId, int $carrierId): ?int
+    {
         $warehouseId = $order->warehouse_id ?: Warehouse::where('account_id', $order->account_id)
             ->where('statut', 1)
             ->orderBy('id')
@@ -151,7 +239,7 @@ class OrderConfirmationSyncService
             'title' => 'Synchronisation automatique',
             'comment' => 'Créé automatiquement à la confirmation de la commande.',
             'warehouse_id' => $warehouseId,
-            'carrier_id' => $settings->carrier_id,
+            'carrier_id' => $carrierId,
             'statut' => 0,
             'account_user_id' => $accountUserId,
         ]);
@@ -236,6 +324,7 @@ class OrderConfirmationSyncService
             'supported' => $supported,
             'ready' => $ready,
             'connected' => true,
+            'direct' => (int) $link->carrier_id === AfraShippingClient::carrierId(),
             'reason' => $supported ? ($ready ? null : $this->notReadyReason($link)) : 'Intégration automatique non disponible.',
         ];
     }

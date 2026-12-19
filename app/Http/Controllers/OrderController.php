@@ -2093,11 +2093,14 @@ class OrderController extends Controller
                 && $previousStatus !== OrderStatusId::CONFIRMED
                 && (int) $order->order_status_id === OrderStatusId::CONFIRMED) {
                 $actorId = (int) (getAccountUser()?->id ?? 0);
-                $pickupId = app(\App\Services\OrderConfirmationSyncService::class)->prepare($order, $actorId);
-                if ($pickupId) {
+                $syncTarget = app(\App\Services\OrderConfirmationSyncService::class)
+                    ->prepareConfirmation($order, $actorId);
+                if ($syncTarget) {
                     $accountId = (int) $order->account_id;
-                    $afterCommit[] = function () use ($accountId, $pickupId, $actorId) {
-                        \App\Jobs\SyncOrderConfirmationJob::dispatch($accountId, $pickupId, $actorId);
+                    $pickupId = $syncTarget['pickup_id'];
+                    $orderId = $syncTarget['order_id'];
+                    $afterCommit[] = function () use ($accountId, $pickupId, $actorId, $orderId) {
+                        \App\Jobs\SyncOrderConfirmationJob::dispatch($accountId, $pickupId, $actorId, $orderId);
                     };
                 }
             }
