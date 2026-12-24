@@ -1412,7 +1412,41 @@ class OrderController extends Controller
         $data = [];
         $orderQuery = Order::where('account_id', getAccountUser()->account_id);
         OrderListFilters::applyVisibility($orderQuery);
-        $order = $orderQuery->find($id);
+        $with = [];
+        if (isset($request['orderInfo'])) {
+            $with = [
+                'parentOrder.orderStatus',
+                'parentOrder.pickup',
+                'parentOrder.shipment.shipmentType',
+                'parentOrder.addresses',
+                'parentOrder.phones.phoneTypes',
+                'childOrders.orderStatus',
+                'childOrders.pickup',
+                'childOrders.shipment.shipmentType',
+                'customer.addresses.city',
+                'customer.phones.phoneTypes',
+                'warehouse',
+                'paymentType',
+                'paymentMethod',
+                'pickup.carrier',
+                'shipment.shipmentType',
+                'brandSource.source',
+                'brandSource.brand',
+                'orderStatus',
+                'addresses',
+                'city',
+                'phones.phoneTypes',
+                'assignee.user',
+                'claimer.user',
+                'afraOperation',
+                'woocommerceOrderLink.store',
+                'review.answers.question',
+            ];
+        }
+        if (isset($request['products']['active'])) {
+            $with[] = 'activeOrderPvas';
+        }
+        $order = $orderQuery->with($with)->find($id);
         if (!$order)
             return response()->json([
                 'statut' => 0,
@@ -1423,7 +1457,7 @@ class OrderController extends Controller
 
             // Parent order logic
             if ($order->order_id) {
-                $parentOrder = Order::with(['orderStatus', 'pickup', 'shipment.shipmentType'])->find($order->order_id);
+                $parentOrder = $order->parentOrder;
                 if ($parentOrder) {
                     $data['orderInfo']['parent_order'] = $parentOrder->only('id', 'code', 'type', 'pickup_id', 'shipment_id');
                     $data['orderInfo']['parent_order']['status'] = $parentOrder->orderStatus ? $parentOrder->orderStatus->only('id', 'title') : null;
@@ -1442,7 +1476,7 @@ class OrderController extends Controller
             }
 
             // Child orders logic
-            $childOrders = Order::with(['orderStatus', 'pickup', 'shipment.shipmentType'])->where('order_id', $order->id)->get();
+            $childOrders = $order->childOrders;
             $data['orderInfo']['child_orders'] = $childOrders->map(function ($child) {
                 $childData = $child->only('id', 'code', 'type', 'pickup_id', 'shipment_id');
                 $childData['status'] = $child->orderStatus ? $child->orderStatus->only('id', 'title') : null;
@@ -1510,8 +1544,7 @@ class OrderController extends Controller
 
             $data['orderInfo']['pickup'] = $order->pickup ? $order->pickup->only('id', 'code', 'title', 'carrier_id') : null;
             $data['orderInfo']['carrier'] = $order->pickup?->carrier?->only('id', 'title');
-            $afraOperation = AfraShippingService::isAfraOrder($order)
-                ? \App\Models\AfraOrderOperation::where('order_id', $order->id)->first() : null;
+            $afraOperation = AfraShippingService::isAfraOrder($order) ? $order->afraOperation : null;
             $data['orderInfo']['afra_return_state'] = (int) $order->order_status_id === AfraShippingService::RETURN_STATUS
                 ? $afraOperation?->return_state : null;
             // failed / uncertain → the order page offers "Renvoyer à Afra"
@@ -1522,7 +1555,6 @@ class OrderController extends Controller
             $data['orderInfo']['is_afra'] = (bool) $afraOperation || AfraShippingService::isAfraOrder($order);
 
             // workspace fields; unanswered calls are counted from the history (the "no answer" reasons)
-            $order->load('assignee.user', 'claimer.user', 'afraOperation', 'woocommerceOrderLink.store');
             $data['orderInfo'] = array_merge($data['orderInfo'], self::workspaceFields($order));
             $data['orderInfo']['attempts'] = (int) Order::whereKey($order->id)->selectRaw(OrderReasons::attemptsSql() . ' as attempts')->value('attempts');
             $data['orderInfo']['woocommerce'] = self::formatWooCommerce($order);
@@ -1558,7 +1590,7 @@ class OrderController extends Controller
                     : []);
 
             // Format reviews and review score
-            $review = \App\Models\Review::where('order_id', $order->id)->with('answers.question')->first();
+            $review = $order->review;
             $reviewsList = [];
             $starAnswers = [];
             if ($review && $review->answers) {
@@ -1586,22 +1618,51 @@ class OrderController extends Controller
         if (isset($request['products']['active'])) {
             // Récupérer les produits du fournisseur avec leurs attributs de variation et types d'attributs
             $filters = HelperFunctions::filterColumns($request['products']['active'], ['title', 'addresse', 'phone', 'products']);
-            $orderProducts = Order::find($id);
             $orderDataProducts = [];
             // what each line can still give back (return / exchange dialog)
-            $returnLines = ReturnRules::lines($orderProducts);
-            $orderPvasList = in_array((int) $orderProducts->order_status_id, [2, 3], true)
-                ? ($orderProducts->inactiveOrderPvas->isNotEmpty()
-                    ? ($orderProducts->activeOrderPvas->isNotEmpty()
-                        ? $orderProducts->inactiveOrderPvas->concat($orderProducts->activeOrderPvas)
-                        : $orderProducts->inactiveOrderPvas)
-                    : ($orderProducts->activeOrderPvas->isNotEmpty() ? $orderProducts->activeOrderPvas : $orderProducts->orderPvas))
-                : $orderProducts->activeOrderPvas;
+            $returnLines = ReturnRules::lines($order);
+            if (in_array((int) $order->order_status_id, [2, 3], true)) {
+                $order->loadMissing('inactiveOrderPvas');
+                if ($order->inactiveOrderPvas->isNotEmpty()) {
+                    $orderPvasList = $order->activeOrderPvas->isNotEmpty()
+                        ? $order->inactiveOrderPvas->concat($order->activeOrderPvas)
+                        : $order->inactiveOrderPvas;
+                } elseif ($order->activeOrderPvas->isNotEmpty()) {
+                    $orderPvasList = $order->activeOrderPvas;
+                } else {
+                    $order->loadMissing('orderPvas');
+                    $orderPvasList = $order->orderPvas;
+                }
+            } else {
+                $orderPvasList = $order->activeOrderPvas;
+            }
+
+            $orderPvasList->loadMissing([
+                'orderStatus',
+                'offerableVariation.childOfferableVariations.offerable.offer',
+                'productVariationAttribute.product.principalImage',
+                'productVariationAttribute.product.productType',
+                'productVariationAttribute.variationAttribute.childVariationAttributes.attribute.typeAttribute',
+                'productVariationAttribute.product.productVariationAttributes.variationAttribute.childVariationAttributes.attribute.typeAttribute',
+            ]);
 
             $pvaIds = $orderPvasList->pluck('product_variation_attribute_id')->filter()->unique()->values()->all();
-            $pvaStocks = self::pvaStockAndTrouble($pvaIds, $orderProducts->account_id);
+            $pvaStocks = self::pvaStockAndTrouble($pvaIds, $order->account_id);
 
-            $orderPvasList->map(function ($orderPva) use (&$orderDataProducts, $returnLines, $pvaStocks) {
+            $orderPvaIds = $orderPvasList->pluck('id')->filter()->unique()->values()->all();
+            $offersByOrderPvaId = !empty($orderPvaIds)
+                ? \App\Models\Offer::select(['id', 'title'])
+                    ->whereIn('id', $orderPvaIds)
+                    ->where('account_id', $order->account_id)
+                    ->where('statut', 1)
+                    ->get()
+                    ->groupBy('id')
+                    ->map(fn ($group) => $group->values()->toArray())
+                    ->all()
+                : [];
+            $productAttributesCache = [];
+
+            $orderPvasList->map(function ($orderPva) use (&$orderDataProducts, &$productAttributesCache, $returnLines, $pvaStocks, $offersByOrderPvaId) {
                 // Créer un tableau avec les données de base du produit
                 if (!$orderPva->productVariationAttribute || !$orderPva->productVariationAttribute->product) {
                     return;
@@ -1653,7 +1714,7 @@ class OrderController extends Controller
                     "arriving_stock" => $pvaStockInfo['arriving_stock'],
                     "incoming_stock" => $pvaStockInfo['incoming_stock'],
                 ];
-                $orderDataProducts[$orderPva->id]['productVariations'][$orderPva->id]['offers'] = FilterController::filterselect(new Request(), 'offers', $orderPva->id)['data'];
+                $orderDataProducts[$orderPva->id]['productVariations'][$orderPva->id]['offers'] = $offersByOrderPvaId[$orderPva->id] ?? [];
                 $orderDataProducts[$orderPva->id]['productVariations'][$orderPva->id]['selectedOffer'] = null;
                 if ($orderPva->offer_variation_id && $orderPva->offerableVariation && $orderPva->offerableVariation->childOfferableVariations->first())
                     $orderDataProducts[$orderPva->id]['productVariations'][$orderPva->id]['selectedOffer'] = [
@@ -1672,19 +1733,26 @@ class OrderController extends Controller
                     }
                 })->filter() : collect();
                 // Récupérer les variations d'attributs pour chaque produit
-                $orderDataProducts[$orderPva->id]['attributes'] = $product?->productVariationAttributes ? $product->productVariationAttributes->flatMap(function ($productVariationAttribute) {
-                    return $productVariationAttribute->variationAttribute?->childVariationAttributes ? $productVariationAttribute->variationAttribute->childVariationAttributes->map(function ($childVariationAttribute) {
-                        // Vérifier si l'attribut a un type
-                        if ($childVariationAttribute->attribute && $childVariationAttribute->attribute->typeAttribute) {
-                            // Retourner les données formatées pour chaque attribut de variation
-                            return [
-                                "id" => $childVariationAttribute->attribute->id,
-                                "attribute_type" => $childVariationAttribute->attribute->typeAttribute->title,
-                                "title" => $childVariationAttribute->attribute->title
-                            ];
-                        }
-                    }) : [];
-                })->unique()->values() : collect();
+                if ($product) {
+                    if (!array_key_exists($product->id, $productAttributesCache)) {
+                        $productAttributesCache[$product->id] = $product->productVariationAttributes ? $product->productVariationAttributes->flatMap(function ($productVariationAttribute) {
+                            return $productVariationAttribute->variationAttribute?->childVariationAttributes ? $productVariationAttribute->variationAttribute->childVariationAttributes->map(function ($childVariationAttribute) {
+                                // Vérifier si l'attribut a un type
+                                if ($childVariationAttribute->attribute && $childVariationAttribute->attribute->typeAttribute) {
+                                    // Retourner les données formatées pour chaque attribut de variation
+                                    return [
+                                        "id" => $childVariationAttribute->attribute->id,
+                                        "attribute_type" => $childVariationAttribute->attribute->typeAttribute->title,
+                                        "title" => $childVariationAttribute->attribute->title
+                                    ];
+                                }
+                            }) : [];
+                        })->unique()->values() : collect();
+                    }
+                    $orderDataProducts[$orderPva->id]['attributes'] = $productAttributesCache[$product->id];
+                } else {
+                    $orderDataProducts[$orderPva->id]['attributes'] = collect();
+                }
             });
             $productDatas = collect($orderDataProducts)->map(function ($orderDataProduct) {
                 $orderDataProduct["productVariations"] = collect($orderDataProduct["productVariations"])->values();
@@ -1696,7 +1764,14 @@ class OrderController extends Controller
         if (isset($request['comments']['active'])) {
             $model = 'App\\Models\\OrderComment';
             $request['comments']['active']['where'] = ['column' => 'order_id', 'value' => $order->id];
-            $comments = FilterController::searchs(new Request($request['comments']['active']), $model, ['id', 'title'], false)->map(function ($activeComment) {
+            $comments = FilterController::searchs(
+                new Request($request['comments']['active']),
+                $model,
+                ['id', 'title'],
+                false,
+                [],
+                \App\Models\OrderComment::with(['comment', 'accountUser.user.images'])
+            )->map(function ($activeComment) {
                 return [
                     "id" => $activeComment->id,
                     "title" => $activeComment->comment?->title ?? 'AfraDelivery',

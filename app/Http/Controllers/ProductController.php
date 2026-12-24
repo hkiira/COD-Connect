@@ -38,7 +38,13 @@ class ProductController extends Controller
 
     public static function index(Request $request, $local = 0, $columns = ['id', 'title', 'reference', 'price', 'image', 'suppliers', 'images', 'product_type', 'offers', 'depot_attributes'], $offerController = false, $paginate = false)
     {
-        $searchIds = [];
+        $filteredProductIds = null;
+        $intersectProductIds = function (array $ids) use (&$filteredProductIds): void {
+            $normalized = array_values(array_unique(array_filter($ids, fn ($id) => $id !== null && $id !== '')));
+            $filteredProductIds = $filteredProductIds === null
+                ? $normalized
+                : array_values(array_intersect($filteredProductIds, $normalized));
+        };
         $account = getAccountUser()->account_id;
         $request = collect($request->query())->toArray();
 
@@ -63,7 +69,7 @@ class ProductController extends Controller
                 $pbsProductIds = \App\Models\ProductBrandSource::whereIn('brand_source_id', $brandSourceIds)->pluck('product_id')->toArray();
                 $dataProduct = array_merge($dataProduct, $pbsProductIds);
             }
-            $request['whereArray'] = ['column' => 'id', 'values' => array_unique($dataProduct)];
+            $intersectProductIds($dataProduct);
         }
 
         if (
@@ -78,7 +84,7 @@ class ProductController extends Controller
             $searchIds = $suppliers->flatMap(function ($supplier) {
                 return $supplier->productVariationAttributes->pluck('product_id');
             })->unique()->toArray();
-            $request['whereArray'] = ['column' => 'id', 'values' => $searchIds];
+            $intersectProductIds($searchIds);
         }
 
         if (
@@ -96,7 +102,7 @@ class ProductController extends Controller
                     $offer->products->pluck('id')->toArray()
                 );
             })->unique()->toArray();
-            $request['whereArray'] = ['column' => 'id', 'values' => $searchIds];
+            $intersectProductIds($searchIds);
         }
 
         if (
@@ -110,10 +116,10 @@ class ProductController extends Controller
             $attributes = Attribute::whereIn('id', $attributeIds)->with('variationAttributes.parentVariationAttribute.productVariationAttributes')->get();
             $searchIds = $attributes->flatMap(function ($attribute) {
                 return $attribute->variationAttributes->flatMap(function ($variationAttribute) {
-                    return $variationAttribute->parentVariationAttribute->productVariationAttributes->pluck('product_id');
+                    return $variationAttribute->parentVariationAttribute?->productVariationAttributes?->pluck('product_id') ?? [];
                 });
             })->unique()->toArray();
-            $request['whereArray'] = ['column' => 'id', 'values' => $searchIds];
+            $intersectProductIds($searchIds);
         }
 
         if (
@@ -128,7 +134,7 @@ class ProductController extends Controller
             $searchIds = $taxonomies->flatMap(function ($taxonomy) {
                 return $taxonomy->taxonomyProducts->pluck('accountProduct.product_id');
             })->unique()->toArray();
-            $request['whereArray'] = ['column' => 'id', 'values' => $searchIds];
+            $intersectProductIds($searchIds);
         }
 
         if (
@@ -143,7 +149,7 @@ class ProductController extends Controller
             $searchIds = $warehouses->flatMap(function ($warehouse) {
                 return $warehouse->productVariationAttributes->pluck('product_id');
             })->unique()->toArray();
-            $request['whereArray'] = ['column' => 'id', 'values' => $searchIds];
+            $intersectProductIds($searchIds);
         }
         $request['inAccountUser'] = ['account_user_id', $account];
         if (isset($request['status']) && $request['status'] !== 'all') {
@@ -172,21 +178,7 @@ class ProductController extends Controller
         $paginationPerPage = $request['pagination']['per_page'] ?? 10;
         $sorts = $request['sort'] ?? [['column' => 'created_at', 'order' => 'DESC']];
 
-        $productsQuery = Product::with([
-            'productType',
-            'accountProducts.taxonomies',
-            'activePvas.suppliers',
-            'activePvas.warehousePvas.warehouse',
-            'activePvas.variationAttribute.childVariationAttributes.attribute',
-            'activePvas.activeWarehouses',
-            'activePvas.activeSuppliers',
-            'activePvas.images',
-            'price',
-            'principalImage',
-            'images',
-            'offers.brands',
-            'brandSources.brand',
-        ]);
+        $productsQuery = Product::query();
 
         if ($search !== null && $search !== '') {
             // $columns also names the keys of the answer (price, images, depot_attributes...): search the real columns only
@@ -237,6 +229,10 @@ class ProductController extends Controller
             }
         }
 
+        if ($filteredProductIds !== null) {
+            $productsQuery->whereIn('id', $filteredProductIds);
+        }
+
         if (isset($request['whereArray'])) {
             $productsQuery->whereIn($request['whereArray']['column'], $request['whereArray']['values']);
         }
@@ -280,14 +276,32 @@ class ProductController extends Controller
             $productsQuery->orderBy($sortColumn, $sortOrder);
         }
 
-        $productsCollection = $productsQuery->get();
-        $totalRows = $productsCollection->count();
-        $perPage = ($paginationPerPage == null || $paginationPerPage == 0) ? 10 : (int) $paginationPerPage;
-        $currentPage = ($paginationCurrentPage == null) ? 1 : ((int) $paginationCurrentPage + 1);
+        $totalRows = (clone $productsQuery)->count();
+        $perPage = ($paginationPerPage == null || (int) $paginationPerPage <= 0) ? 10 : min((int) $paginationPerPage, 200);
+        $currentPage = ($paginationCurrentPage == null) ? 1 : max(1, (int) $paginationCurrentPage + 1);
+
+        $pageProducts = $productsQuery
+            ->with([
+                'productType',
+                'accountProducts.taxonomies',
+                'activePvas.suppliers',
+                'activePvas.warehousePvas.warehouse',
+                'activePvas.variationAttribute.childVariationAttributes.attribute',
+                'activePvas.activeWarehouses',
+                'activePvas.activeSuppliers',
+                'activePvas.images',
+                'price',
+                'principalImage',
+                'images',
+                'offers.brands',
+                'brandSources.brand',
+            ])
+            ->forPage($currentPage, $perPage)
+            ->get();
 
         $products = [
             'statut' => 1,
-            'data' => $productsCollection->forPage($currentPage, $perPage)->values(),
+            'data' => $pageProducts,
             'meta' => [
                 'total' => $totalRows,
                 'per_page' => $perPage,
@@ -320,8 +334,8 @@ class ProductController extends Controller
                 'id' => $product->id,
                 'title' => $product->title,
                 'statut' => $product->statut,
-                'price' => $product->price->first()->price,
-                'image' => collect($product->principalImage->only('id', 'photo', 'photo_dir')),
+                'price' => $product->price?->first()?->price ?? ($product->getRawOriginal('sellingprice') ?? $product->getRawOriginal('price') ?? 0),
+                'image' => $product->principalImage ? collect($product->principalImage->only('id', 'photo', 'photo_dir')) : collect(),
                 'reference' => $product->reference,
                 'created_at' => $product->created_at,
                 'depot_attributes' => $product->activePvas->map(function ($pva) use ($orderPvas, $supplierOrderPvas, $warehousePvas) {
@@ -364,7 +378,7 @@ class ProductController extends Controller
                     return $pva->activeSuppliers;
                 })->unique('title')->values(),
                 'images' => $product->images,
-                'product_type' => $product->productType->only('id', 'code', 'title'),
+                'product_type' => $product->productType ? $product->productType->only('id', 'code', 'title') : null,
                 'offers' => $product->offers,
                 'brands' => $product->brandSources ? $product->brandSources->map(function ($bs) {
                     return $bs->brand ? ['id' => $bs->brand->id, 'title' => $bs->brand->title ?? $bs->brand->name ?? ''] : null;

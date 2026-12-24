@@ -258,7 +258,9 @@ class OrderImportService
 
         $data['defaults_overrides'] = $overrides;
         $this->saveNormalized($row, $data);
-        $this->validateBatch($batch);
+        $this->validateRow($batch, $row);
+        $this->markDuplicateForRow($batch, $row);
+        $this->refreshBatchStatus($batch);
 
         return $row->fresh(['product', 'variation.variationAttribute.childVariationAttributes.attribute', 'city']);
     }
@@ -818,6 +820,71 @@ class OrderImportService
         $row->errors = $errors;
         $row->status = $errors === [] ? OrderImportRow::STATUS_READY : OrderImportRow::STATUS_ERROR;
         $row->save();
+    }
+
+    private function markDuplicateForRow(OrderImportBatch $batch, OrderImportRow $row): void
+    {
+        if ($row->status === OrderImportRow::STATUS_CREATED) {
+            return;
+        }
+
+        $accountId = (int) $batch->account_id;
+        $data = $row->normalized_data ?? [];
+        $externalId = trim((string) ($row->external_id ?? ''));
+        $phone = trim((string) ($data['phone'] ?? ''));
+        $duplicateReasons = [];
+
+        if ($externalId !== '') {
+            $duplicateExternal = OrderImportRow::query()
+                ->where('batch_id', '!=', $batch->id)
+                ->where('external_id', $externalId)
+                ->whereHas('batch', fn ($query) => $query->where('account_id', $accountId))
+                ->exists()
+                || OrderImportRow::query()
+                    ->where('batch_id', $batch->id)
+                    ->where('row_number', '<', $row->row_number)
+                    ->where('status', '!=', OrderImportRow::STATUS_CREATED)
+                    ->where('external_id', $externalId)
+                    ->exists();
+
+            if ($duplicateExternal) {
+                $duplicateReasons[] = ['field' => 'external_id', 'code' => 'duplicate_external_id', 'message' => 'This TikTok lead ID was already imported.'];
+            }
+        }
+
+        if ($phone !== '') {
+            $duplicatePhone = DB::table('orders')
+                ->join('customers', 'customers.id', '=', 'orders.customer_id')
+                ->join('phoneables', function ($join) {
+                    $join->on('phoneables.phoneable_id', '=', 'customers.id')
+                        ->where('phoneables.phoneable_type', '=', Customer::class);
+                })
+                ->join('phones', 'phones.id', '=', 'phoneables.phone_id')
+                ->where('orders.account_id', $accountId)
+                ->whereNull('orders.deleted_at')
+                ->whereNull('customers.deleted_at')
+                ->whereNull('phones.deleted_at')
+                ->where('phones.title', $phone)
+                ->exists()
+                || OrderImportRow::query()
+                    ->where('batch_id', $batch->id)
+                    ->where('row_number', '<', $row->row_number)
+                    ->where('status', '!=', OrderImportRow::STATUS_CREATED)
+                    ->where('normalized_data->phone', $phone)
+                    ->exists();
+
+            if ($duplicatePhone) {
+                $duplicateReasons[] = ['field' => 'phone', 'code' => 'duplicate_phone', 'message' => 'An order already exists for this phone number.'];
+            }
+        }
+
+        if ($duplicateReasons !== []) {
+            $row->errors = array_merge((array) ($row->errors ?? []), $duplicateReasons);
+            if ($row->status === OrderImportRow::STATUS_READY) {
+                $row->status = OrderImportRow::STATUS_DUPLICATE;
+            }
+            $row->save();
+        }
     }
 
     /** @param \Illuminate\Support\Collection<int, OrderImportRow> $rows */
