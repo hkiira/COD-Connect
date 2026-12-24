@@ -14,6 +14,292 @@ use Spatie\Permission\PermissionRegistrar;
 
 class AccessPermissionService
 {
+    private const REQUEST_CACHE_KEY = '_access_permission_snapshots';
+
+    /** @var array<string, bool> */
+    private static array $schemaCache = [];
+
+    /** @var array<string, array<string, mixed>>|null */
+    private ?array $catalogByName = null;
+
+    public function hasTable(string $table): bool
+    {
+        $key = DB::getDefaultConnection() . ':table:' . $table;
+        if (!array_key_exists($key, self::$schemaCache)) {
+            self::$schemaCache[$key] = Schema::hasTable($table);
+        }
+
+        return self::$schemaCache[$key];
+    }
+
+    public function hasColumn(string $table, string $column): bool
+    {
+        $key = DB::getDefaultConnection() . ':col:' . $table . '.' . $column;
+        if (!array_key_exists($key, self::$schemaCache)) {
+            self::$schemaCache[$key] = Schema::hasColumn($table, $column);
+        }
+
+        return self::$schemaCache[$key];
+    }
+
+    public static function clearSchemaCache(): void
+    {
+        self::$schemaCache = [];
+    }
+
+    public function forgetRequestCache(?AccountUser $accountUser = null): void
+    {
+        if (function_exists('forgetAccountUserCache')) {
+            forgetAccountUserCache();
+        }
+
+        if (!app()->bound('request')) {
+            return;
+        }
+
+        $req = request();
+        if (!$req instanceof \Illuminate\Http\Request) {
+            return;
+        }
+
+        if ($accountUser === null) {
+            $req->attributes->remove(self::REQUEST_CACHE_KEY);
+            return;
+        }
+
+        $prefix = $accountUser->id . ':';
+        $cache = $req->attributes->get(self::REQUEST_CACHE_KEY, []);
+        if (!is_array($cache)) {
+            return;
+        }
+
+        foreach (array_keys($cache) as $key) {
+            if (str_starts_with((string) $key, $prefix)) {
+                unset($cache[$key]);
+            }
+        }
+        $req->attributes->set(self::REQUEST_CACHE_KEY, $cache);
+    }
+
+    /**
+     * Resolve roles, effective permissions, denials, admin flag, and optionally
+     * data visibility scopes for one membership in a single pass, cached on the
+     * current HTTP request attributes.
+     *
+     * @return array{
+     *   role_names: array<int, string>,
+     *   permission_names: array<int, string>,
+     *   denied_permission_names: array<int, string>,
+     *   is_admin: bool,
+     *   scopes: array<int, array<string, mixed>>,
+     *   scopes_loaded: bool
+     * }
+     */
+    private function resolveSnapshot(AccountUser $accountUser, bool $includeScopes = false): array
+    {
+        $req = (app()->bound('request') && request() instanceof \Illuminate\Http\Request) ? request() : null;
+        $cacheKey = $accountUser->id . ':' . $accountUser->account_id . ':' . $accountUser->statut . ':' . (int) ($accountUser->access_version ?? 1);
+        $cache = $req ? $req->attributes->get(self::REQUEST_CACHE_KEY, []) : [];
+        if (!is_array($cache)) {
+            $cache = [];
+        }
+
+        if (isset($cache[$cacheKey])) {
+            $entry = $cache[$cacheKey];
+            if (!$includeScopes || !empty($entry['scopes_loaded'])) {
+                return $entry;
+            }
+
+            $entry['scopes'] = $this->loadScopesFor($accountUser);
+            $entry['scopes_loaded'] = true;
+            $cache[$cacheKey] = $entry;
+            $req->attributes->set(self::REQUEST_CACHE_KEY, $cache);
+            return $entry;
+        }
+
+        if ((int) $accountUser->statut !== 1) {
+            $entry = [
+                'role_names' => [],
+                'permission_names' => [],
+                'denied_permission_names' => [],
+                'is_admin' => false,
+                'scopes' => [],
+                'scopes_loaded' => true,
+            ];
+            if ($req) {
+                $cache[$cacheKey] = $entry;
+                $req->attributes->set(self::REQUEST_CACHE_KEY, $cache);
+            }
+            return $entry;
+        }
+
+        $permissionTable = config('permission.table_names.permissions', 'permissions');
+        $roleTable = config('permission.table_names.roles', 'roles');
+        $rolePermissionTable = config('permission.table_names.role_has_permissions', 'role_has_permissions');
+        $modelRoleTable = config('permission.table_names.model_has_roles', 'model_has_roles');
+        $modelPermissionTable = config('permission.table_names.model_has_permissions', 'model_has_permissions');
+        $hasAccessProfile = $this->hasColumn($roleTable, 'access_profile');
+        $hasAutoSync = $this->hasColumn($roleTable, 'auto_sync_permissions');
+        $adminRoleNames = ['admin', 'administrateur', 'adminss', 'super-admin', 'super admin', 'owner'];
+        $adminProfiles = ['admin', 'super_admin'];
+
+        $roleColumns = [$roleTable . '.id', $roleTable . '.name'];
+        if ($hasAccessProfile) {
+            $roleColumns[] = $roleTable . '.access_profile';
+        }
+        if ($hasAutoSync) {
+            $roleColumns[] = $roleTable . '.auto_sync_permissions';
+        }
+
+        // 1. Single JOIN query replaces 4 separate roles / model_has_roles queries
+        $roleRecords = DB::table($modelRoleTable)
+            ->join($roleTable, $roleTable . '.id', '=', $modelRoleTable . '.role_id')
+            ->where(function ($query) use ($modelRoleTable, $roleTable, $accountUser, $hasAutoSync, $hasAccessProfile, $adminRoleNames, $adminProfiles) {
+                $query->where(function ($nested) use ($modelRoleTable, $accountUser) {
+                    $nested->where($modelRoleTable . '.model_type', AccountUser::class)
+                        ->where($modelRoleTable . '.model_id', $accountUser->id);
+                })->orWhere(function ($nested) use ($modelRoleTable, $roleTable, $accountUser, $hasAutoSync, $hasAccessProfile, $adminRoleNames, $adminProfiles) {
+                    $nested->where($modelRoleTable . '.model_type', Account::class)
+                        ->where($modelRoleTable . '.model_id', $accountUser->account_id)
+                        ->where(function ($role) use ($roleTable, $hasAutoSync, $hasAccessProfile, $adminRoleNames, $adminProfiles) {
+                            if ($hasAutoSync) {
+                                $role->where($roleTable . '.auto_sync_permissions', 1);
+                            }
+                            $role->where(function ($names) use ($roleTable, $hasAccessProfile, $adminRoleNames, $adminProfiles) {
+                                $names->whereIn(DB::raw('LOWER(' . $roleTable . '.name)'), $adminRoleNames);
+                                if ($hasAccessProfile) {
+                                    $names->orWhereIn($roleTable . '.access_profile', $adminProfiles);
+                                }
+                            });
+                        });
+                });
+            })
+            ->where($roleTable . '.guard_name', 'api')
+            ->where(fn ($query) => $query->whereNull($roleTable . '.statut')->orWhere($roleTable . '.statut', 1))
+            ->get($roleColumns)
+            ->unique('id')
+            ->values();
+
+        $roleIds = $roleRecords->pluck('id')->map(fn ($id) => (int) $id)->all();
+        $roleNames = $roleRecords->pluck('name')->filter()->unique()->values()->all();
+        $automaticRoles = $roleRecords->filter(
+            fn ($role) => !$hasAutoSync || (bool) ($role->auto_sync_permissions ?? false)
+        );
+        $roleProfiles = $hasAccessProfile
+            ? $automaticRoles->pluck('access_profile')->filter()->map(fn ($profile) => (string) $profile)->all()
+            : [];
+
+        $isAdmin = $automaticRoles->contains(function ($role) use ($hasAccessProfile, $adminRoleNames, $adminProfiles) {
+            $normalizedName = $this->normalize((string) $role->name);
+            return in_array($normalizedName, $adminRoleNames, true)
+                || ($hasAccessProfile && in_array((string) ($role->access_profile ?? ''), $adminProfiles, true));
+        });
+
+        // 2. All active API permissions (1 query)
+        $activePermissions = DB::table($permissionTable)
+            ->where('guard_name', 'api')
+            ->where(fn ($query) => $query->whereNull($permissionTable . '.statut')->orWhere($permissionTable . '.statut', 1))
+            ->pluck('name', 'id');
+
+        // 3. Skip role_has_permissions and model_has_permissions when admin (all active granted)
+        if ($isAdmin) {
+            $grants = $activePermissions->values();
+        } else {
+            $rolePermissionNames = $roleIds !== [] && $activePermissions->isNotEmpty()
+                ? DB::table($rolePermissionTable)
+                    ->whereIn('role_id', $roleIds)
+                    ->whereIn('permission_id', $activePermissions->keys())
+                    ->pluck('permission_id')
+                    ->map(fn ($id) => $activePermissions->get($id))
+                    ->filter()
+                    ->values()
+                : collect();
+
+            $profilesConfig = $this->profiles();
+            $profilePermissionNames = $automaticRoles
+                ->map(fn ($role) => $hasAccessProfile && $role->access_profile
+                    ? (string) $role->access_profile
+                    : $this->profileKeyForName((string) $role->name))
+                ->merge($roleProfiles)
+                ->filter()
+                ->unique()
+                ->flatMap(function (string $profileKey) use ($activePermissions, $profilesConfig) {
+                    $configured = $profilesConfig[$profileKey]['permissions'] ?? [];
+                    return in_array('*', $configured, true) ? $activePermissions->values() : $configured;
+                });
+
+            $directPermissionNames = DB::table($modelPermissionTable)
+                ->join($permissionTable, $permissionTable . '.id', '=', $modelPermissionTable . '.permission_id')
+                ->where($modelPermissionTable . '.model_type', AccountUser::class)
+                ->where($modelPermissionTable . '.model_id', $accountUser->id)
+                ->where($permissionTable . '.guard_name', 'api')
+                ->where(fn ($query) => $query->whereNull($permissionTable . '.statut')->orWhere($permissionTable . '.statut', 1))
+                ->pluck($permissionTable . '.name');
+
+            $grants = $rolePermissionNames->merge($profilePermissionNames)->merge($directPermissionNames);
+        }
+
+        // 4. Combined allow + deny overrides (1 query)
+        $allows = [];
+        $denies = [];
+        if ($this->hasTable('access_permission_overrides')) {
+            $now = now();
+            $overrideRows = DB::table('access_permission_overrides as override')
+                ->join($permissionTable, $permissionTable . '.id', '=', 'override.permission_id')
+                ->where('override.account_user_id', $accountUser->id)
+                ->whereIn('override.effect', ['allow', 'deny'])
+                ->where(fn ($query) => $query->whereNull('override.starts_at')->orWhere('override.starts_at', '<=', $now))
+                ->where(fn ($query) => $query->whereNull('override.ends_at')->orWhere('override.ends_at', '>=', $now))
+                ->get(['override.effect', $permissionTable . '.name']);
+
+            foreach ($overrideRows as $row) {
+                if ($row->effect === 'allow') {
+                    $allows[] = (string) $row->name;
+                } elseif ($row->effect === 'deny') {
+                    $denies[] = (string) $row->name;
+                }
+            }
+        }
+
+        $deniedNames = array_values(array_unique(array_filter($denies)));
+        $permissionNames = $grants->merge($allows)->diff($deniedNames)->filter()->unique()->values()->all();
+
+        // 5. Optional scopes (1 query)
+        $scopes = $includeScopes ? $this->loadScopesFor($accountUser) : [];
+
+        $entry = [
+            'role_names' => $roleNames,
+            'permission_names' => $permissionNames,
+            'denied_permission_names' => $deniedNames,
+            'is_admin' => $isAdmin,
+            'scopes' => $scopes,
+            'scopes_loaded' => $includeScopes,
+        ];
+
+        if ($req) {
+            $cache[$cacheKey] = $entry;
+            $req->attributes->set(self::REQUEST_CACHE_KEY, $cache);
+        }
+
+        return $entry;
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    private function loadScopesFor(AccountUser $accountUser): array
+    {
+        if (!$this->hasTable('access_user_scopes')) {
+            return [];
+        }
+
+        return DB::table('access_user_scopes')
+            ->where('account_user_id', $accountUser->id)
+            ->get(['module', 'scope_type', 'scope_value'])
+            ->map(function ($scope) {
+                $scope->scope_value = is_string($scope->scope_value) ? json_decode($scope->scope_value, true) : $scope->scope_value;
+                return (array) $scope;
+            })->values()->all();
+    }
+
     /**
      * Return the permissions that are effective for one account membership.
      *
@@ -23,121 +309,7 @@ class AccessPermissionService
      */
     public function permissionNamesFor(AccountUser $accountUser): array
     {
-        if ((int) $accountUser->statut !== 1) {
-            return [];
-        }
-
-        $permissionTable = config('permission.table_names.permissions', 'permissions');
-        $roleTable = config('permission.table_names.roles', 'roles');
-        $rolePermissionTable = config('permission.table_names.role_has_permissions', 'role_has_permissions');
-        $modelRoleTable = config('permission.table_names.model_has_roles', 'model_has_roles');
-        $modelPermissionTable = config('permission.table_names.model_has_permissions', 'model_has_permissions');
-        $hasAccessProfile = Schema::hasColumn($roleTable, 'access_profile');
-        $hasAutoSync = Schema::hasColumn($roleTable, 'auto_sync_permissions');
-
-        $roleIds = DB::table($modelRoleTable)
-            ->join($roleTable, $roleTable . '.id', '=', $modelRoleTable . '.role_id')
-            ->where(function ($query) use ($modelRoleTable, $roleTable, $accountUser, $hasAutoSync) {
-                // A role can be assigned directly to this membership or to
-                // the account itself. Account-level assignments are inherited
-                // only for the account's administrator profile; other roles
-                // are ownership markers and must be assigned per membership.
-                $query->where(function ($nested) use ($modelRoleTable, $accountUser) {
-                    $nested->where($modelRoleTable . '.model_type', AccountUser::class)
-                        ->where($modelRoleTable . '.model_id', $accountUser->id);
-                })->orWhere(function ($nested) use ($modelRoleTable, $roleTable, $accountUser, $hasAutoSync) {
-                    $nested->where($modelRoleTable . '.model_type', Account::class)
-                        ->where($modelRoleTable . '.model_id', $accountUser->account_id)
-                        ->where(function ($role) use ($roleTable, $hasAutoSync) {
-                            if ($hasAutoSync) {
-                                $role->where($roleTable . '.auto_sync_permissions', 1);
-                            }
-                            $role->where(function ($names) use ($roleTable) {
-                                $names->whereIn($roleTable . '.access_profile', ['admin', 'super_admin'])
-                                    ->orWhereIn(DB::raw('LOWER(' . $roleTable . '.name)'), ['admin', 'administrateur', 'adminss', 'super-admin', 'super admin', 'owner']);
-                            });
-                        });
-                });
-            })
-            ->where($roleTable . '.guard_name', 'api')
-            ->where(fn ($query) => $query->whereNull($roleTable . '.statut')->orWhere($roleTable . '.statut', 1))
-            ->pluck($modelRoleTable . '.role_id');
-
-        $roleColumns = ['id', 'name'];
-        if ($hasAccessProfile) {
-            $roleColumns[] = 'access_profile';
-        }
-        if ($hasAutoSync) {
-            $roleColumns[] = 'auto_sync_permissions';
-        }
-        $roleRecords = DB::table($roleTable)->whereIn('id', $roleIds)->get($roleColumns);
-        $roleNames = $roleRecords
-            ->pluck('name')
-            ->map(fn ($name) => $this->normalize((string) $name))
-            ->all();
-        $automaticRoles = $roleRecords->filter(
-            fn ($role) => !$hasAutoSync || (bool) ($role->auto_sync_permissions ?? false)
-        );
-        $roleProfiles = $hasAccessProfile
-            ? $automaticRoles->pluck('access_profile')->filter()->map(fn ($profile) => (string) $profile)->all()
-            : [];
-
-        $isAdmin = $automaticRoles->contains(function ($role) use ($hasAccessProfile) {
-            $normalizedName = $this->normalize((string) $role->name);
-            return in_array($normalizedName, [
-                'admin', 'administrateur', 'adminss', 'super admin', 'super-admin', 'owner',
-            ], true) || ($hasAccessProfile && in_array((string) ($role->access_profile ?? ''), ['admin', 'super_admin'], true));
-        });
-
-        $activePermissions = DB::table($permissionTable)
-            ->where('guard_name', 'api')
-            ->where(fn ($query) => $query->whereNull($permissionTable . '.statut')->orWhere($permissionTable . '.statut', 1))
-            ->pluck('name', 'id');
-
-        $rolePermissionNames = DB::table($rolePermissionTable)
-            ->whereIn('role_id', $roleIds)
-            ->whereIn('permission_id', $activePermissions->keys())
-            ->pluck('permission_id')
-            ->map(fn ($id) => $activePermissions->get($id))
-            ->filter()
-            ->values();
-
-        $profilePermissionNames = $automaticRoles
-            ->map(fn ($role) => $hasAccessProfile && $role->access_profile
-                ? (string) $role->access_profile
-                : $this->profileKeyForName((string) $role->name))
-            ->merge($roleProfiles)
-            ->filter()
-            ->unique()
-            ->flatMap(function (string $profileKey) use ($activePermissions) {
-                $configured = $this->profiles()[$profileKey]['permissions'] ?? [];
-                return in_array('*', $configured, true) ? $activePermissions->values() : $configured;
-            });
-
-        $directPermissionNames = DB::table($modelPermissionTable)
-            ->join($permissionTable, $permissionTable . '.id', '=', $modelPermissionTable . '.permission_id')
-            ->where($modelPermissionTable . '.model_type', AccountUser::class)
-            ->where($modelPermissionTable . '.model_id', $accountUser->id)
-            ->where($permissionTable . '.guard_name', 'api')
-            ->where(fn ($query) => $query->whereNull($permissionTable . '.statut')->orWhere($permissionTable . '.statut', 1))
-            ->pluck($permissionTable . '.name');
-
-        $grants = $isAdmin
-            ? $activePermissions->values()
-            : $rolePermissionNames->merge($profilePermissionNames)->merge($directPermissionNames);
-        $denies = collect($this->deniedPermissionNamesFor($accountUser));
-
-        return $grants->merge(
-            Schema::hasTable('access_permission_overrides')
-                ? DB::table('access_permission_overrides as override')
-                    ->join($permissionTable, $permissionTable . '.id', '=', 'override.permission_id')
-                    ->where('override.account_user_id', $accountUser->id)
-                    ->where('override.effect', 'allow')
-                    ->where(fn ($query) => $query->whereNull('override.starts_at')->orWhere('override.starts_at', '<=', now()))
-                    ->where(fn ($query) => $query->whereNull('override.ends_at')->orWhere('override.ends_at', '>=', now()))
-                    ->pluck($permissionTable . '.name')
-                : collect()
-        )->diff($denies)->filter()->unique()->values()->all();
+        return $this->resolveSnapshot($accountUser, false)['permission_names'];
     }
 
     public function can(AccountUser $accountUser, string $permission): bool
@@ -145,38 +317,26 @@ class AccessPermissionService
         return in_array($permission, $this->permissionNamesFor($accountUser), true);
     }
 
-    public function isAdmin(AccountUser $accountUser): bool
+    /** @param array<int, string> $permissions */
+    public function canAny(AccountUser $accountUser, array $permissions): bool
     {
-        if ((int) $accountUser->statut !== 1) {
+        if ($permissions === []) {
             return false;
         }
 
-        $query = DB::table('model_has_roles as model_role')
-            ->join('roles', 'roles.id', '=', 'model_role.role_id')
-            ->where(function ($query) use ($accountUser) {
-                $query->where(function ($nested) use ($accountUser) {
-                    $nested->where('model_role.model_type', AccountUser::class)
-                        ->where('model_role.model_id', $accountUser->id);
-                })->orWhere(function ($nested) use ($accountUser) {
-                    $nested->where('model_role.model_type', Account::class)
-                        ->where('model_role.model_id', $accountUser->account_id)
-                        ->where(function ($role) {
-                            $role->whereIn('roles.access_profile', ['admin', 'super_admin'])
-                                ->orWhereIn(DB::raw('LOWER(roles.name)'), ['admin', 'administrateur', 'adminss', 'super-admin', 'super admin', 'owner']);
-                        });
-                });
-            })
-            ->where('roles.guard_name', 'api')
-            ->where(fn ($query) => $query->whereNull('roles.statut')->orWhere('roles.statut', 1))
-            ->where(function ($query) {
-                $query->whereIn(DB::raw('LOWER(roles.name)'), ['admin', 'administrateur', 'adminss', 'super-admin', 'super admin', 'owner'])
-                    ->orWhereIn('roles.access_profile', ['admin', 'super_admin']);
-            });
-        if (Schema::hasColumn('roles', 'auto_sync_permissions')) {
-            $query->where('roles.auto_sync_permissions', 1);
+        $effective = $this->permissionNamesFor($accountUser);
+        foreach ($permissions as $permission) {
+            if (in_array($permission, $effective, true)) {
+                return true;
+            }
         }
 
-        return $query->exists();
+        return false;
+    }
+
+    public function isAdmin(AccountUser $accountUser): bool
+    {
+        return $this->resolveSnapshot($accountUser, false)['is_admin'];
     }
 
     /**
@@ -227,9 +387,9 @@ class AccessPermissionService
         $rolePermissionTable = config('permission.table_names.role_has_permissions', 'role_has_permissions');
         $modelRoleTable = config('permission.table_names.model_has_roles', 'model_has_roles');
         $modelPermissionTable = config('permission.table_names.model_has_permissions', 'model_has_permissions');
-        $hasAccessProfile = Schema::hasColumn($roleTable, 'access_profile');
-        $hasAutoSync = Schema::hasColumn($roleTable, 'auto_sync_permissions');
-        $hasOverrides = Schema::hasTable('access_permission_overrides');
+        $hasAccessProfile = $this->hasColumn($roleTable, 'access_profile');
+        $hasAutoSync = $this->hasColumn($roleTable, 'auto_sync_permissions');
+        $hasOverrides = $this->hasTable('access_permission_overrides');
 
         // 1. All active API permissions (1 query)
         $activePermissions = DB::table($permissionTable)
@@ -435,28 +595,21 @@ class AccessPermissionService
 
     public function effectiveAccess(AccountUser $accountUser): array
     {
-        $names = $this->permissionNamesFor($accountUser);
+        $snapshot = $this->resolveSnapshot($accountUser, true);
+        $names = $snapshot['permission_names'];
         $permissions = collect($names)->map(fn ($name) => $this->metadata($name))->map(function ($meta, $index) use ($names) {
             return ['name' => $names[$index], ...$meta];
         })->values()->all();
-        $scopes = Schema::hasTable('access_user_scopes')
-            ? DB::table('access_user_scopes')->where('account_user_id', $accountUser->id)
-                ->get(['module', 'scope_type', 'scope_value'])
-                ->map(function ($scope) {
-                    $scope->scope_value = is_string($scope->scope_value) ? json_decode($scope->scope_value, true) : $scope->scope_value;
-                    return (array) $scope;
-                })->values()->all()
-            : [];
 
         return [
             'account_id' => (int) $accountUser->account_id,
             'account_user_id' => (int) $accountUser->id,
-            'role_names' => $this->roleNamesFor($accountUser),
+            'role_names' => $snapshot['role_names'],
             'permissions' => $permissions,
             'permission_names' => $names,
-            'denied_permission_names' => $this->deniedPermissionNamesFor($accountUser),
-            'scopes' => $scopes,
-            'is_admin' => $this->isAdmin($accountUser),
+            'denied_permission_names' => $snapshot['denied_permission_names'],
+            'scopes' => $snapshot['scopes'],
+            'is_admin' => $snapshot['is_admin'],
             'access_version' => (int) ($accountUser->access_version ?? 1),
         ];
     }
@@ -464,79 +617,35 @@ class AccessPermissionService
     /** @return array<int, string> */
     public function roleNamesFor(AccountUser $accountUser): array
     {
-        $hasAutoSync = Schema::hasColumn('roles', 'auto_sync_permissions');
-        return DB::table('model_has_roles as model_role')
-            ->join('roles', 'roles.id', '=', 'model_role.role_id')
-            ->where(function ($query) use ($accountUser, $hasAutoSync) {
-                $query->where(function ($nested) use ($accountUser) {
-                    $nested->where('model_role.model_type', AccountUser::class)
-                        ->where('model_role.model_id', $accountUser->id);
-                })->orWhere(function ($nested) use ($accountUser, $hasAutoSync) {
-                    $nested->where('model_role.model_type', Account::class)
-                        ->where('model_role.model_id', $accountUser->account_id)
-                        ->where(function ($role) use ($hasAutoSync) {
-                            if ($hasAutoSync) {
-                                $role->where('roles.auto_sync_permissions', 1);
-                            }
-                            $role->where(function ($names) {
-                                $names->whereIn('roles.access_profile', ['admin', 'super_admin'])
-                                    ->orWhereIn(DB::raw('LOWER(roles.name)'), ['admin', 'administrateur', 'adminss', 'super-admin', 'super admin', 'owner']);
-                            });
-                        });
-                });
-            })
-            ->where('roles.guard_name', 'api')
-            ->where(fn ($query) => $query->whereNull('roles.statut')->orWhere('roles.statut', 1))
-            ->pluck('roles.name')
-            ->filter()
-            ->unique()
-            ->values()
-            ->all();
+        return $this->resolveSnapshot($accountUser, false)['role_names'];
     }
 
     /** @return array<int, string> */
     public function deniedPermissionNamesFor(AccountUser $accountUser): array
     {
-        if (!Schema::hasTable('access_permission_overrides')) {
-            return [];
-        }
-
-        $permissionTable = config('permission.table_names.permissions', 'permissions');
-        return DB::table('access_permission_overrides as override')
-            ->join($permissionTable, $permissionTable . '.id', '=', 'override.permission_id')
-            ->where('override.account_user_id', $accountUser->id)
-            ->where('override.effect', 'deny')
-            ->where(fn ($query) => $query->whereNull('override.starts_at')->orWhere('override.starts_at', '<=', now()))
-            ->where(fn ($query) => $query->whereNull('override.ends_at')->orWhere('override.ends_at', '>=', now()))
-            ->pluck($permissionTable . '.name')
-            ->filter()
-            ->unique()
-            ->values()
-            ->all();
+        return $this->resolveSnapshot($accountUser, false)['denied_permission_names'];
     }
 
     /** Return the configured data-visibility rule for a module. */
     public function scopeFor(AccountUser $accountUser, string $module): array
     {
-        if (!Schema::hasTable('access_user_scopes')) {
+        if (!$this->hasTable('access_user_scopes')) {
             return ['module' => $module, 'scope_type' => 'account', 'scope_value' => []];
         }
 
-        $scope = DB::table('access_user_scopes')
-            ->where('account_user_id', $accountUser->id)
-            ->where('module', $module)
-            ->first(['module', 'scope_type', 'scope_value']);
-
-        if (!$scope) {
-            return ['module' => $module, 'scope_type' => 'account', 'scope_value' => []];
+        $scopes = $this->resolveSnapshot($accountUser, true)['scopes'];
+        foreach ($scopes as $scope) {
+            if (($scope['module'] ?? null) === $module) {
+                $value = $scope['scope_value'] ?? [];
+                return [
+                    'module' => $scope['module'],
+                    'scope_type' => $scope['scope_type'],
+                    'scope_value' => is_array($value) ? $value : [],
+                ];
+            }
         }
 
-        $value = is_string($scope->scope_value) ? json_decode($scope->scope_value, true) : $scope->scope_value;
-        return [
-            'module' => $scope->module,
-            'scope_type' => $scope->scope_type,
-            'scope_value' => is_array($value) ? $value : [],
-        ];
+        return ['module' => $module, 'scope_type' => 'account', 'scope_value' => []];
     }
 
     /**
@@ -570,25 +679,34 @@ class AccessPermissionService
         return DB::table('warehouses')->where('account_id', $accountUser->account_id)->pluck('id')->map(fn ($id) => (int) $id)->all();
     }
 
-    public function routePermission(string $path, string $method): ?string
+    /** @return array<int, string> */
+    public function routePermissions(string $path, string $method): array
     {
         $path = ltrim($path, '/');
         $path = Str::startsWith($path, 'api/') ? Str::after($path, 'api/') : $path;
+        $method = strtoupper($method);
         foreach (config('access_control.route_permissions', []) as $pattern => $rules) {
             if (! Str::is($pattern, $path)) {
                 continue;
             }
 
             // Several prefixes intentionally overlap (for example `dashboard*`
-            // and `dashboards*`).  A matching prefix without a rule for the
+            // and `dashboards*`). A matching prefix without a rule for the
             // current verb must not shadow a more specific matching prefix.
             $permission = $rules[$method] ?? $rules['*'] ?? null;
             if ($permission !== null) {
-                return $permission;
+                return is_array($permission)
+                    ? array_values(array_filter($permission, fn ($item) => is_string($item) && $item !== ''))
+                    : [$permission];
             }
         }
 
-        return null;
+        return [];
+    }
+
+    public function routePermission(string $path, string $method): ?string
+    {
+        return $this->routePermissions($path, $method)[0] ?? null;
     }
 
     public function catalog(): array
@@ -662,7 +780,7 @@ class AccessPermissionService
 
     public function profileKeyForRole(Role $role): ?string
     {
-        if (Schema::hasColumn('roles', 'auto_sync_permissions') && !(bool) $role->auto_sync_permissions) {
+        if ($this->hasColumn('roles', 'auto_sync_permissions') && !(bool) $role->auto_sync_permissions) {
             return null;
         }
 
@@ -732,7 +850,7 @@ class AccessPermissionService
      */
     public function defaultRoleTemplates(): Collection
     {
-        if (!Schema::hasColumn('roles', 'template_key')) {
+        if (!$this->hasColumn('roles', 'template_key')) {
             return collect();
         }
 
@@ -750,7 +868,7 @@ class AccessPermissionService
      */
     public function ensureRoleTemplates(): int
     {
-        if (!Schema::hasColumn('roles', 'template_key')) {
+        if (!$this->hasColumn('roles', 'template_key')) {
             return 0;
         }
 
@@ -951,7 +1069,15 @@ class AccessPermissionService
 
     public function metadata(string $name): array
     {
-        $definition = collect($this->catalog())->firstWhere('name', $name);
+        if ($this->catalogByName === null) {
+            $this->catalogByName = [];
+            foreach ($this->catalog() as $definition) {
+                if (isset($definition['name'])) {
+                    $this->catalogByName[$definition['name']] = $definition;
+                }
+            }
+        }
+        $definition = $this->catalogByName[$name] ?? null;
         return [
             'label' => $definition['label'] ?? $name,
             'module' => $definition['module'] ?? Str::before($name, '.') ?: 'general',
@@ -1004,7 +1130,7 @@ class AccessPermissionService
             ->map(fn ($id) => (int) $id)
             ->all();
 
-        $templates = Schema::hasColumn('roles', 'template_key')
+        $templates = $this->hasColumn('roles', 'template_key')
             ? Role::whereNotNull('template_key')
                 ->where('guard_name', 'api')
                 ->where(fn ($query) => $query->whereNull('statut')->orWhere('statut', 1))

@@ -28,28 +28,52 @@ if (!function_exists('formatPhoneNumber')) {
     }
 }
 
+if (!function_exists('forgetAccountUserCache')) {
+    function forgetAccountUserCache(): void
+    {
+        if (app()->bound('request')) {
+            $req = request();
+            if ($req instanceof \Illuminate\Http\Request) {
+                $req->attributes->remove('_cached_account_user');
+            }
+        }
+    }
+}
+
 function getAccountUser()
 {
     $user = Auth::user() ?? (Auth::guard('api')->check() ? Auth::guard('api')->user() : null);
     $pinnedAccountId = class_exists(\App\Support\AccountContext::class) ? \App\Support\AccountContext::id() : null;
 
-    if ($user) {
-        if ($pinnedAccountId) {
-            $pinnedAu = $user->accountUsers()->where('account_id', $pinnedAccountId)->first();
-            if ($pinnedAu) {
-                return $pinnedAu;
-            }
-        }
-        $au = $user->accountUsers()->first();
-        if ($au) {
-            return $au;
+    $req = (app()->bound('request') && request() instanceof \Illuminate\Http\Request) ? request() : null;
+    $cacheKey = null;
+    if ($req) {
+        $connection = class_exists(\Illuminate\Support\Facades\DB::class) ? \Illuminate\Support\Facades\DB::getDefaultConnection() : 'default';
+        $cacheKey = ($user ? (string) $user->getAuthIdentifier() : 'guest') . ':' . ($pinnedAccountId ?? 'none') . ':' . $connection;
+        $cached = $req->attributes->get('_cached_account_user');
+        if (is_array($cached) && ($cached['key'] ?? null) === $cacheKey) {
+            return $cached['value'];
         }
     }
 
-    if ($pinnedAccountId) {
-        return \App\Models\AccountUser::where('account_id', $pinnedAccountId)->where('statut', 1)->first()
+    $result = null;
+    if ($user) {
+        if ($pinnedAccountId) {
+            $result = $user->accountUsers()->where('account_id', $pinnedAccountId)->first();
+        }
+        if (!$result) {
+            $result = $user->accountUsers()->first();
+        }
+    }
+
+    if (!$result && $pinnedAccountId) {
+        $result = \App\Models\AccountUser::where('account_id', $pinnedAccountId)->where('statut', 1)->first()
             ?? \App\Models\AccountUser::where('account_id', $pinnedAccountId)->first();
     }
 
-    return null;
+    if ($req && $cacheKey !== null) {
+        $req->attributes->set('_cached_account_user', ['key' => $cacheKey, 'value' => $result]);
+    }
+
+    return $result;
 }

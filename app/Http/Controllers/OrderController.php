@@ -781,6 +781,7 @@ class OrderController extends Controller
                 'to_confirm' => $queueCount('confirmation.new') + $queueCount('confirmation.callbacks_due'),
                 'stuck' => $queueCount('tracking.stuck'),
                 'unpaid' => $queueCount('recovery.unpaid'),
+                'waiting_reviews' => OrderListFilters::query(['has_reviews' => false])->where('order_status_id', 7)->count(),
             ]
         ]);
     }

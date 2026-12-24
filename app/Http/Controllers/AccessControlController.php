@@ -100,13 +100,13 @@ class AccessControlController extends Controller
             ];
         })->values();
 
-        $users = AccountUser::query()
+        $accountUsers = AccountUser::query()
             ->where('account_id', $accountId)
             ->with('user:id,code,name,firstname,lastname,email,cin,statut,created_at')
             ->orderByDesc('statut')
             ->orderBy('id')
-            ->get()
-            ->map(fn (AccountUser $accountUser) => $this->userPayload($accountUser, $rolePermissionIds));
+            ->get();
+        $users = $this->batchUserPayloads($accountId, $accountUsers, $roles, $permissions);
 
         $usedRoleIds = $users->flatMap(fn ($user) => collect($user['role_ids']))->unique()->values();
 
@@ -471,7 +471,7 @@ class AccessControlController extends Controller
             abort(403, 'You cannot grant a permission you do not possess.');
         }
 
-        abort_unless(Schema::hasTable('access_permission_overrides'), 503, 'Access override storage is not available.');
+        abort_unless($this->accessPermissions->hasTable('access_permission_overrides'), 503, 'Access override storage is not available.');
         DB::table('access_permission_overrides')->updateOrInsert(
             ['account_user_id' => $target->id, 'permission_id' => $permission->id],
             [
@@ -496,7 +496,7 @@ class AccessControlController extends Controller
         $actor = $this->actor();
         $this->ensurePermission($actor, 'permissions.manage');
         $target = $this->accountUser($accountUserId);
-        abort_unless(Schema::hasTable('access_permission_overrides'), 503, 'Access override storage is not available.');
+        abort_unless($this->accessPermissions->hasTable('access_permission_overrides'), 503, 'Access override storage is not available.');
         DB::table('access_permission_overrides')->where('account_user_id', $target->id)->where('permission_id', $permissionId)->delete();
         $this->bumpAccessVersion($target);
         $this->audit($actor, 'permission.override.deleted', 'AccountUser', $target->id, ['permission_id' => $permissionId], null);
@@ -514,7 +514,7 @@ class AccessControlController extends Controller
             'scope_type' => ['required', Rule::in(['account', 'assigned', 'warehouses', 'self'])],
             'scope_value' => ['nullable', 'array'],
         ]);
-        abort_unless(Schema::hasTable('access_user_scopes'), 503, 'Access scope storage is not available.');
+        abort_unless($this->accessPermissions->hasTable('access_user_scopes'), 503, 'Access scope storage is not available.');
         DB::table('access_user_scopes')->updateOrInsert(
             ['account_user_id' => $target->id, 'module' => $data['module']],
             [
@@ -550,7 +550,7 @@ class AccessControlController extends Controller
             'token' => ['required', 'string', 'size:64'],
             'password' => ['required', 'string', 'min:8', 'confirmed'],
         ]);
-        abort_unless(Schema::hasTable('user_activation_tokens'), 422, 'Activation is not available.');
+        abort_unless($this->accessPermissions->hasTable('user_activation_tokens'), 422, 'Activation is not available.');
         $activation = DB::table('user_activation_tokens')
             ->where('token_hash', hash('sha256', $data['token']))
             ->whereNull('used_at')
@@ -573,7 +573,7 @@ class AccessControlController extends Controller
     {
         $actor = $this->actor();
         $this->ensurePermission($actor, 'users.view');
-        abort_unless(Schema::hasTable('access_audit_logs'), 503, 'Access audit storage is not available.');
+        abort_unless($this->accessPermissions->hasTable('access_audit_logs'), 503, 'Access audit storage is not available.');
         $logs = DB::table('access_audit_logs')->where('account_id', $actor->account_id)->latest('id')->paginate(min($request->integer('per_page', 50), 100));
 
         return response()->json(['statut' => 1, 'data' => $logs]);
@@ -600,43 +600,59 @@ class AccessControlController extends Controller
 
     private function bumpAccessVersion(AccountUser $accountUser): void
     {
-        if ($accountUser->getConnection()->getSchemaBuilder()->hasColumn('account_user', 'access_version')) {
+        if ($this->accessPermissions->hasColumn('account_user', 'access_version')) {
             $accountUser->increment('access_version');
         }
+        $this->accessPermissions->forgetRequestCache($accountUser);
     }
 
     private function bumpRoleUsers(Role $role): void
     {
-        DB::table('model_has_roles')
-            ->where('model_type', AccountUser::class)
-            ->where('role_id', $role->id)
-            ->pluck('model_id')
-            ->each(function ($id) {
-                if ($user = AccountUser::find($id)) {
-                    $this->bumpAccessVersion($user);
-                }
-            });
+        if ($this->accessPermissions->hasColumn('account_user', 'access_version')) {
+            $directUserIds = DB::table('model_has_roles')
+                ->where('model_type', AccountUser::class)
+                ->where('role_id', $role->id)
+                ->pluck('model_id')
+                ->map(fn ($id) => (int) $id)
+                ->unique()
+                ->values()
+                ->all();
 
-        // Roles attached to an Account are inherited by every active
-        // membership in that tenant, so invalidate their access snapshots as
-        // well when the role matrix changes.
-        DB::table('model_has_roles')
-            ->where('model_type', Account::class)
-            ->where('role_id', $role->id)
-            ->pluck('model_id')
-            ->each(function ($accountId) {
-                AccountUser::where('account_id', $accountId)->get()->each(fn (AccountUser $user) => $this->bumpAccessVersion($user));
-            });
+            if ($directUserIds !== []) {
+                AccountUser::whereIn('id', $directUserIds)->increment('access_version');
+            }
+
+            // Roles attached to an Account are inherited by every active
+            // membership in that tenant, so invalidate their access snapshots as
+            // well when the role matrix changes.
+            $accountIds = DB::table('model_has_roles')
+                ->where('model_type', Account::class)
+                ->where('role_id', $role->id)
+                ->pluck('model_id')
+                ->map(fn ($id) => (int) $id)
+                ->unique()
+                ->values()
+                ->all();
+
+            if ($accountIds !== []) {
+                AccountUser::whereIn('account_id', $accountIds)->increment('access_version');
+            }
+        }
+
+        $this->accessPermissions->forgetRequestCache();
     }
 
     private function bumpAccountAccessVersions(int $accountId): void
     {
-        AccountUser::where('account_id', $accountId)->get()->each(fn (AccountUser $user) => $this->bumpAccessVersion($user));
+        if ($this->accessPermissions->hasColumn('account_user', 'access_version')) {
+            AccountUser::where('account_id', $accountId)->increment('access_version');
+        }
+        $this->accessPermissions->forgetRequestCache();
     }
 
     private function audit(AccountUser $actor, string $action, ?string $subjectType, ?int $subjectId, ?array $before, ?array $after, ?string $reason = null): void
     {
-        if (! Schema::hasTable('access_audit_logs')) {
+        if (! $this->accessPermissions->hasTable('access_audit_logs')) {
             return;
         }
 
@@ -689,7 +705,7 @@ class AccessControlController extends Controller
             ->map(fn ($id) => (int) $id)
             ->all();
 
-        $templates = Schema::hasColumn('roles', 'template_key')
+        $templates = $this->accessPermissions->hasColumn('roles', 'template_key')
             ? Role::whereNotNull('template_key')
                 ->where('guard_name', 'api')
                 ->where(fn ($query) => $query->whereNull('statut')->orWhere('statut', 1))
@@ -770,7 +786,7 @@ class AccessControlController extends Controller
     /** @return array{url:string,expires_at:\Carbon\CarbonInterface} */
     private function createActivationToken(AccountUser $actor, AccountUser $target): array
     {
-        abort_unless(Schema::hasTable('user_activation_tokens'), 503, 'Activation storage is not available.');
+        abort_unless($this->accessPermissions->hasTable('user_activation_tokens'), 503, 'Activation storage is not available.');
 
         DB::table('user_activation_tokens')->where('account_user_id', $target->id)->whereNull('used_at')->update(['used_at' => now()]);
         $plainToken = Str::random(64);
@@ -875,6 +891,181 @@ class AccessControlController extends Controller
         ];
     }
 
+    private function batchUserPayloads(
+        int $accountId,
+        \Illuminate\Support\Collection $accountUsers,
+        \Illuminate\Support\Collection $roles,
+        \Illuminate\Support\Collection $permissions
+    ): \Illuminate\Support\Collection {
+        if ($accountUsers->isEmpty()) {
+            return collect();
+        }
+
+        $auIds = $accountUsers->pluck('id')->map(fn ($id) => (int) $id)->values()->all();
+
+        // 1. Direct roles for all account users (1 query)
+        $directRoleIdsByAu = DB::table('model_has_roles')
+            ->where('model_type', AccountUser::class)
+            ->whereIn('model_id', $auIds)
+            ->get(['model_id', 'role_id'])
+            ->groupBy('model_id')
+            ->map(fn ($rows) => $rows->pluck('role_id')->map(fn ($id) => (int) $id)->values()->all());
+
+        // 2. Inherited account-level admin roles (1 query shared across all users)
+        $inheritedQuery = DB::table('model_has_roles as inherited_role')
+            ->join('roles as inherited', 'inherited.id', '=', 'inherited_role.role_id')
+            ->where('inherited_role.model_type', Account::class)
+            ->where('inherited_role.model_id', $accountId)
+            ->where(function ($query) {
+                $query->whereIn('inherited.access_profile', ['admin', 'super_admin'])
+                    ->orWhereIn(DB::raw('LOWER(inherited.name)'), ['admin', 'administrateur', 'adminss', 'super-admin', 'super admin', 'owner']);
+            });
+        if ($this->accessPermissions->hasColumn('roles', 'auto_sync_permissions')) {
+            $inheritedQuery->where('inherited.auto_sync_permissions', 1);
+        }
+        $inheritedRoleIds = $inheritedQuery->pluck('inherited_role.role_id')->map(fn ($id) => (int) $id)->values()->all();
+
+        // 3. Direct permissions for all account users (1 query)
+        $directPermIdsByAu = DB::table('model_has_permissions')
+            ->where('model_type', AccountUser::class)
+            ->whereIn('model_id', $auIds)
+            ->get(['model_id', 'permission_id'])
+            ->groupBy('model_id')
+            ->map(fn ($rows) => $rows->pluck('permission_id')->map(fn ($id) => (int) $id)->values()->all());
+
+        // 4. Effective permissions in constant O(1) queries
+        $batchAccess = $this->accessPermissions->batchAccessForAccountUsers($accountId, $accountUsers);
+
+        // 5. Scopes for all account users (1 query)
+        $scopesByAu = $this->accessPermissions->hasTable('access_user_scopes')
+            ? DB::table('access_user_scopes')
+                ->whereIn('account_user_id', $auIds)
+                ->get(['account_user_id', 'module', 'scope_type', 'scope_value'])
+                ->groupBy('account_user_id')
+                ->map(fn ($rows) => $rows->map(function ($scope) {
+                    $value = is_string($scope->scope_value) ? json_decode($scope->scope_value, true) : $scope->scope_value;
+                    return [
+                        'module' => $scope->module,
+                        'scope_type' => $scope->scope_type,
+                        'scope_value' => $value,
+                    ];
+                })->values()->all())
+            : collect();
+
+        // 6. Overrides for all account users (1 query)
+        $overridesByAu = $this->accessPermissions->hasTable('access_permission_overrides')
+            ? DB::table('access_permission_overrides as override')
+                ->join('permissions', 'permissions.id', '=', 'override.permission_id')
+                ->whereIn('override.account_user_id', $auIds)
+                ->orderBy('override.id')
+                ->get([
+                    'override.account_user_id',
+                    'override.permission_id',
+                    'override.effect',
+                    'override.reason',
+                    'override.starts_at',
+                    'override.ends_at',
+                    'permissions.name as permission_name',
+                ])
+                ->groupBy('account_user_id')
+                ->map(fn ($rows) => $rows->map(function ($override) {
+                    $item = (array) $override;
+                    unset($item['account_user_id']);
+                    return $item;
+                })->values()->all())
+            : collect();
+
+        // Reuse already-loaded roles & permissions maps, fetching any missing IDs/names in 1 batch max
+        $rolesById = $roles->keyBy('id');
+        $permsById = $permissions->keyBy('id');
+        $permIdByName = $permissions->pluck('id', 'name');
+
+        $allReferencedRoleIds = collect($directRoleIdsByAu->all())->flatten()->merge($inheritedRoleIds)->unique()->values();
+        $missingRoleIds = $allReferencedRoleIds->diff($rolesById->keys())->values()->all();
+        if ($missingRoleIds !== []) {
+            Role::whereIn('id', $missingRoleIds)->get(['id', 'name'])->each(fn (Role $r) => $rolesById->put($r->id, $r));
+        }
+
+        $allDirectPermIds = collect($directPermIdsByAu->all())->flatten()->unique()->values();
+        $missingPermIds = $allDirectPermIds->diff($permsById->keys())->values()->all();
+        if ($missingPermIds !== []) {
+            Permission::whereIn('id', $missingPermIds)->get(['id', 'name'])->each(function (Permission $p) use ($permsById, $permIdByName) {
+                $permsById->put($p->id, $p);
+                $permIdByName->put($p->name, $p->id);
+            });
+        }
+
+        $allEffectiveNames = collect($batchAccess['permissions'])->flatten()->unique()->values();
+        $missingPermNames = $allEffectiveNames->diff($permIdByName->keys())->values()->all();
+        if ($missingPermNames !== []) {
+            Permission::whereIn('name', $missingPermNames)->get(['id', 'name'])->each(fn (Permission $p) => $permIdByName->put($p->name, $p->id));
+        }
+
+        return $accountUsers->map(function (AccountUser $accountUser) use (
+            $directRoleIdsByAu,
+            $inheritedRoleIds,
+            $directPermIdsByAu,
+            $batchAccess,
+            $scopesByAu,
+            $overridesByAu,
+            $rolesById,
+            $permsById,
+            $permIdByName
+        ) {
+            $auId = (int) $accountUser->id;
+            $roleIds = collect($directRoleIdsByAu->get($auId, []))
+                ->merge($inheritedRoleIds)
+                ->unique()
+                ->values();
+            $directPermissionIds = collect($directPermIdsByAu->get($auId, []))->values();
+
+            $userRoles = $roleIds
+                ->map(fn ($id) => $rolesById->get($id))
+                ->filter()
+                ->map(fn ($role) => ['id' => (int) $role->id, 'name' => $role->name])
+                ->values();
+
+            $directPermissions = $directPermissionIds
+                ->map(fn ($id) => $permsById->get($id))
+                ->filter()
+                ->map(fn ($perm) => ['id' => (int) $perm->id, 'name' => $perm->name])
+                ->values();
+
+            $effectiveNames = collect($batchAccess['permissions'][$auId] ?? []);
+            $effectivePermissionIds = $effectiveNames
+                ->map(fn ($name) => $permIdByName->get($name))
+                ->filter()
+                ->map(fn ($id) => (int) $id)
+                ->values();
+            $effectivePermissions = $effectiveNames->map(fn ($name) => [
+                'name' => $name,
+                'label' => $this->accessPermissions->metadata($name)['label'],
+            ])->values();
+
+            return [
+                'id' => $auId,
+                'user_id' => (int) $accountUser->user_id,
+                'name' => $accountUser->user?->name ?: trim(($accountUser->user?->firstname ?? '') . ' ' . ($accountUser->user?->lastname ?? '')),
+                'firstname' => $accountUser->user?->firstname,
+                'lastname' => $accountUser->user?->lastname,
+                'email' => $accountUser->user?->email,
+                'cin' => $accountUser->user?->cin,
+                'statut' => (int) $accountUser->statut,
+                'roles' => $userRoles,
+                'role_ids' => $roleIds->all(),
+                'direct_permissions' => $directPermissions,
+                'direct_permission_ids' => $directPermissionIds->all(),
+                'effective_permissions' => $effectivePermissions,
+                'effective_permission_ids' => $effectivePermissionIds->all(),
+                'effective_permission_names' => $effectiveNames->all(),
+                'scopes' => $scopesByAu->get($auId, []),
+                'overrides' => $overridesByAu->get($auId, []),
+                'access_version' => (int) ($accountUser->access_version ?? 1),
+                'created_at' => $accountUser->user?->created_at,
+            ];
+        })->values();
+    }
+
     private function userPayload(AccountUser $accountUser, \Illuminate\Support\Collection $rolePermissionIds): array
     {
         $roleIds = DB::table('model_has_roles')->where('model_type', AccountUser::class)->where('model_id', $accountUser->id)->pluck('role_id')->map(fn ($id) => (int) $id)->values();
@@ -886,7 +1077,7 @@ class AccessControlController extends Controller
                 $query->whereIn('inherited.access_profile', ['admin', 'super_admin'])
                     ->orWhereIn(DB::raw('LOWER(inherited.name)'), ['admin', 'administrateur', 'adminss', 'super-admin', 'super admin', 'owner']);
             });
-        if (Schema::hasColumn('roles', 'auto_sync_permissions')) {
+        if ($this->accessPermissions->hasColumn('roles', 'auto_sync_permissions')) {
             $inheritedRoleIds->where('inherited.auto_sync_permissions', 1);
         }
         $inheritedRoleIds = $inheritedRoleIds->pluck('inherited_role.role_id')
@@ -903,7 +1094,7 @@ class AccessControlController extends Controller
             'name' => $name,
             'label' => $this->accessPermissions->metadata($name)['label'],
         ])->values();
-        $overrides = Schema::hasTable('access_permission_overrides')
+        $overrides = $this->accessPermissions->hasTable('access_permission_overrides')
             ? DB::table('access_permission_overrides as override')
                 ->join('permissions', 'permissions.id', '=', 'override.permission_id')
                 ->where('override.account_user_id', $accountUser->id)
