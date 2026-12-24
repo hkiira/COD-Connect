@@ -24,13 +24,15 @@ class UserController extends Controller
 
         $request = $request->toArray();
         $searchUsers = [];
+        $hasRelationFilter = false;
         $account = getAccountUser()->account_id;
         if (isset($request['roles']) && array_filter($request['roles'], function ($value) {
             return $value !== null;
         })) {
+            $hasRelationFilter = true;
             $roles = Role::whereIn('id', $request['roles'])->get();
-            $searchUsers = array_merge($searchUsers, $roles->flatMap(function ($role) {
-                return $role->accountUsers->map(function ($accountUser) {
+            $searchUsers = array_merge($searchUsers, $roles->flatMap(function ($role) use ($account) {
+                return $role->accountUsers->where('account_id', $account)->map(function ($accountUser) {
                     return $accountUser->user->id ?? null;
                 });
             })->filter()->values()->toArray());
@@ -38,9 +40,10 @@ class UserController extends Controller
         if (isset($request['permissions']) && array_filter($request['permissions'], function ($value) {
             return $value !== null;
         })) {
+            $hasRelationFilter = true;
             $permission = Permission::whereIn('id', $request['permissions'])->get();
-            $searchUsers = array_merge($searchUsers, $permission->flatMap(function ($permission) {
-                return $permission->accountUsers->map(function ($accountUser) {
+            $searchUsers = array_merge($searchUsers, $permission->flatMap(function ($permission) use ($account) {
+                return $permission->accountUsers->where('account_id', $account)->map(function ($accountUser) {
                     return $accountUser->user->id ?? null;
                 });
             })->filter()->values()->toArray());
@@ -48,9 +51,10 @@ class UserController extends Controller
         if (isset($request['warehouses']) && array_filter($request['warehouses'], function ($value) {
             return $value !== null;
         })) {
-            $warehouses = Warehouse::whereIn('id', $request['warehouses'])->get();
-            $searchUsers = array_merge($searchUsers, $warehouses->flatMap(function ($warehouse) {
-                return $warehouse->accountUsers->map(function ($accountUser) {
+            $hasRelationFilter = true;
+            $warehouses = Warehouse::where('account_id', $account)->whereIn('id', $request['warehouses'])->get();
+            $searchUsers = array_merge($searchUsers, $warehouses->flatMap(function ($warehouse) use ($account) {
+                return $warehouse->accountUsers->where('account_id', $account)->map(function ($accountUser) {
                     return $accountUser->user->id ?? null;
                 });
             })->filter()->values()->toArray());
@@ -59,13 +63,15 @@ class UserController extends Controller
         $model = 'App\\Models\\User';
 
         $request['whereIn'][0] = ['table' => 'accounts', 'column' => 'account_id', 'value' => $account];
-        if ($searchUsers)
-            $request['whereArray'] = ['column' => 'id', 'values' => $searchUsers];
+        if ($hasRelationFilter) {
+            $request['whereArray'] = ['column' => 'id', 'values' => array_values(array_unique($searchUsers))];
+        }
         $users = FilterController::searchs(new Request($request), $model, ['id', 'code', 'name', 'statut', 'firstname', 'lastname', 'email', 'cin', 'created_at'], false, []);
-        $users = $users->map(function ($user) {
+        $users = $users->map(function ($user) use ($account) {
+            $accountUser = $user->accountUsers->where('account_id', $account)->first();
             $userData = $user->only('id', 'code', 'name', 'statut', 'firstname', 'lastname', 'email', 'cin', 'created_at');
             $userData['images'] = $user->images->sortBy(['created_at', 'DESC']);
-            $userData['id'] = $user->accountUsers->where('account_id', getAccountUser()->account_id)->first()->id;
+            $userData['id'] = $accountUser?->id;
             $userData['addresses'] = $user->addresses->map(function ($address) {
                 $city = $address->city ? $address->city->title : "";
                 $region = $address->city ? $address->city->region ? $address->city->region->title : "" : "";
@@ -85,14 +91,16 @@ class UserController extends Controller
                     'phoneTypes' => $phone->phoneTypes,
                 ];
             });
-            $userData['warehouses'] = $user->accountUsers->first()->activeWarehouses->map(function ($activeWarehouse) {
-                return [
-                    'id' => $activeWarehouse->id,
-                    'title' => $activeWarehouse->title,
-                ];
-            });
-            $userData['permissions'] = $user->accountUsers->first()->permissions;
-            $userData['roles'] = $user->accountUsers->first()->roles;
+            $userData['warehouses'] = $accountUser
+                ? $accountUser->activeWarehouses->map(function ($activeWarehouse) {
+                    return [
+                        'id' => $activeWarehouse->id,
+                        'title' => $activeWarehouse->title,
+                    ];
+                })
+                : collect();
+            $userData['permissions'] = $accountUser ? $accountUser->permissions : collect();
+            $userData['roles'] = $accountUser ? $accountUser->roles : collect();
             return $userData;
         });
         $dataPagination = HelperFunctions::getPagination($users, $filters['pagination']['per_page'], $filters['pagination']['current_page']);
@@ -337,36 +345,61 @@ class UserController extends Controller
     {
         $phoneableType = "App\Models\User";
         $validator = Validator::make($requests->except('_method'), [
-            '*.id' => 'required|integer',
+            '*.id' => [
+                'required',
+                'integer',
+                function ($attribute, $value, $fail) {
+                    if (!$this->findAccountUser($value)) {
+                        $fail('not exist');
+                    }
+                },
+            ],
             '*.name' => [ // Validate title field
                 'max:255', // Title should not exceed 255 characters
                 function ($attribute, $value, $fail) use ($requests) { // Custom validation rule
                     // Call the function to rename removed records
                     RestoreController::renameRemovedRecords('user', 'name', $value);
-                    $index = str_replace(['*', '.name'], '', $attribute);
+                    $index = explode('.', $attribute)[0];
                     $accountUserId = $requests->input("{$index}.id");
-                    $accountUser = $this->accountUser($accountUserId);
+                    $accountUser = $this->findAccountUser($accountUserId);
                     $userId = $accountUser ? $accountUser->user_id : null;
                     $nameModel = User::where('name', $value)->orderBy('created_at', 'desc')->first();
                     if ($nameModel && $userId !== null && $userId != $nameModel->id) {
                         $fail("exist");
                     }
-                    // Optionally, handle the case where $userId is null (e.g., log or fail validation)
                 },
             ],
+            '*.email' => [
+                'sometimes',
+                'required',
+                'email',
+                function ($attribute, $value, $fail) use ($requests) {
+                    $rowIndex = explode('.', $attribute)[0];
+                    $accountUser = $this->findAccountUser($requests->input("{$rowIndex}.id"));
+                    $currentUserId = $accountUser?->user_id;
+                    $exists = User::where('email', $value)
+                        ->when($currentUserId !== null, fn ($q) => $q->where('id', '!=', $currentUserId))
+                        ->exists();
+                    if ($exists) {
+                        $fail('exist');
+                    }
+                },
+            ],
+            '*.password' => 'nullable|string|min:8|confirmed',
             '*.phones.*.title' => [
                 'string',
                 function ($attribute, $value, $fail) use ($phoneableType, $requests) {
-                    $index = str_replace(['*', '.title'], '', $attribute);
-                    $phoneable_id = $requests->input("{$index}.id"); // Get ID from request
+                    $rowIndex = explode('.', $attribute)[0];
+                    $accountUser = $this->findAccountUser($requests->input("{$rowIndex}.id"));
+                    $currentUserId = $accountUser?->user_id;
                     $account = getAccountUser()->account_id;
                     $phone = \App\Models\Phone::where(['title' => $value, 'account_id' => $account])->first();
                     if ($phone) {
-                        $isUnique = \App\Models\Phoneable::where('phone_id', $phone->id)
+                        $takenByOther = \App\Models\Phoneable::where('phone_id', $phone->id)
                             ->where('phoneable_type', $phoneableType)
-                            ->where('phoneable_id', $phoneable_id)
-                            ->first();
-                        if ($isUnique) {
+                            ->when($currentUserId !== null, fn ($q) => $q->where('phoneable_id', '!=', $currentUserId))
+                            ->exists();
+                        if ($takenByOther) {
                             $fail("A phone '$value' number already taken.");
                         }
                     }
@@ -419,14 +452,17 @@ class UserController extends Controller
             return response()->json([
                 'statut' => 0,
                 'data' => $validator->errors(),
-            ]);
+            ], 422);
         };
         $users = collect($requests->except("_method"))->map(function ($request) {
             $request["account_id"] = getAccountUser()->account_id;
-            $user_only = collect($request)->only('id', 'name', 'firstname', 'lastname', 'cin', 'birthday', 'statut');
-            $accountUser = $this->accountUser($user_only['id']);
-            $user = User::find($accountUser->user_id);
-            $user->update($user_only->all());
+            $accountUser = $this->accountUser($request['id']);
+            $user = User::findOrFail($accountUser->user_id);
+            $user_only = collect($request)->only('name', 'firstname', 'lastname', 'email', 'cin', 'birthday', 'statut')->all();
+            if (!empty($request['password'])) {
+                $user_only['password'] = Hash::make($request['password']);
+            }
+            $user->update($user_only);
             if (isset($request['phones'])) {
                 $request_phone = new Request($request['phones']);
                 PhoneController::store($request_phone, $local = 1, $user);
@@ -523,6 +559,18 @@ class UserController extends Controller
             'statut' => 1,
             'data' => $user,
         ]);
+    }
+
+    private function findAccountUser(int|string|null $id): ?AccountUser
+    {
+        if ($id === null || $id === '') {
+            return null;
+        }
+
+        return AccountUser::where('account_id', getAccountUser()->account_id)
+            ->where(fn ($query) => $query->whereKey($id)->orWhere('user_id', $id))
+            ->with('user')
+            ->first();
     }
 
     private function accountUser(int|string $id): AccountUser

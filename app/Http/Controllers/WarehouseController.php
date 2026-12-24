@@ -285,7 +285,9 @@ class WarehouseController extends Controller
             if(isset($request['suppliers'])){
                 foreach ($request['suppliers'] as $key => $supplierId) {
                     $supplier=Supplier::find($supplierId);
-                    $warehouse->warehouses()->attach($supplier,['statut'=>1,'created_at'=>now(),'updated_at'=>now()]);
+                    if ($supplier) {
+                        $warehouse->suppliers()->attach($supplier,['statut'=>1,'created_at'=>now(),'updated_at'=>now()]);
+                    }
                 }
             }
             if(isset($request['productVariations'])){
@@ -335,12 +337,12 @@ class WarehouseController extends Controller
     {
         $request = collect($request->query())->toArray();
         $data=[];
-        $warehouse = Warehouse::find($id);
+        $warehouse = Warehouse::where('account_id', getAccountUser()->account_id)->find($id);
         if(!$warehouse)
             return response()->json([
                 'statut'=>0,
                 'data'=> 'not exist'
-            ]);
+            ], 404);
         if (isset($request['warehouseInfo'])){
             $data["warehouseInfo"]['data']=collect($warehouse)->except('account_users');
             $data['warehouseInfo']['data']['principalImage']=$warehouse->images;
@@ -349,7 +351,9 @@ class WarehouseController extends Controller
         if (isset($request['products']['active'])){ 
             // Récupérer les produits du fournisseur avec leurs attributs de variation et types d'attributs
             $filters = HelperFunctions::filterColumns($request['products']['active'], ['title', 'addresse', 'phone', 'products']);
-            $warehouseProducts = Warehouse::with(['activePvas.product','activePvas.variationAttribute.childVariationAttributes.attribute.typeAttribute'])->find($id);
+            $warehouseProducts = Warehouse::where('account_id', getAccountUser()->account_id)
+                ->with(['activePvas.product','activePvas.variationAttribute.childVariationAttributes.attribute.typeAttribute'])
+                ->find($id);
             // Mapper les données des produits pour les formater correctement
             $productDatas = $warehouseProducts->activePvas->map(function ($productVariationAttribute) {
                 // Créer un tableau avec les données de base du produit
@@ -398,11 +402,16 @@ class WarehouseController extends Controller
         if (isset($request['products']['inactive'])){ 
              // Récupérer les produits du fournisseur avec leurs attributs de variation et types d'attributs
              $filters = HelperFunctions::filterColumns($request['products']['inactive'], ['title', 'addresse', 'phone', 'products']);
-             $warehouseProducts = ProductVariationAttribute::with(['product', 'variationAttribute.childVariationAttributes.attribute.typeAttribute'])->whereDoesntHave('warehouses', function ($query) use ($warehouse) {
-                $query->where('warehouse_pva.warehouse_id', $warehouse->id);
-            })->get();
+             $warehouseProducts = ProductVariationAttribute::with(['product', 'variationAttribute.childVariationAttributes.attribute.typeAttribute'])
+                ->where('account_id', getAccountUser()->account_id)
+                ->whereDoesntHave('warehouses', function ($query) use ($warehouse) {
+                    $query->where('warehouse_pva.warehouse_id', $warehouse->id);
+                })->get();
              // Mapper les données des produits pour les formater correctement
              $productDatas = $warehouseProducts->map(function ($productVariationAttribute) {
+                 if (!$productVariationAttribute->product) {
+                     return null;
+                 }
                  // Créer un tableau avec les données de base du produit
                  $pvaData = [
                     "id" => $productVariationAttribute->id,
@@ -469,7 +478,7 @@ class WarehouseController extends Controller
             $account=getAccountUser()->account_id;
             $model = 'App\\Models\\User';
             $accountUsers=$warehouse->accountUsers->pluck('user_id');
-            $request['users']['inactive']['whereArray']=['column'=>'id','values'=>$accountUsers];
+            $request['users']['inactive']['whereNotArray']=['column'=>'id','values'=>$accountUsers->toArray()];
             $request['users']['inactive']['whereIn'][]=['table'=>'accounts','column'=>'account_id','value'=>$account];
             $data['users']['inactive'] = FilterController::searchs(new Request($request['users']['inactive']),$model,['id','firstname'], true,[['model'=>'App\\Models\\Image','title'=>'images','search'=>false]]);
         }
@@ -478,7 +487,7 @@ class WarehouseController extends Controller
             $account=getAccountUser()->account_id;
             $model = 'App\\Models\\User';
             $accountUsers=$warehouse->accountUsers->pluck('user_id');
-            $request['users']['active']['whereNotArray']=['column'=>'id','values'=>$accountUsers->toArray()];
+            $request['users']['active']['whereArray']=['column'=>'id','values'=>$accountUsers->toArray()];
             $request['users']['active']['whereIn'][]=['table'=>'accounts','column'=>'account_id','value'=>$account];
             $data['users']['active'] = FilterController::searchs(new Request($request['users']['active']),$model,['id','firstname'], true,[['model'=>'App\\Models\\Image','title'=>'images','search'=>false]]);
         }
@@ -493,7 +502,14 @@ class WarehouseController extends Controller
     {
         $phoneableType="App\Models\Warehouse";
         $validator = Validator::make($requests->except('_method'), [
-            '*.id' => 'exists:warehouses,id|max:255',
+            '*.id' => [
+                'required',
+                function ($attribute, $value, $fail) {
+                    if (!Warehouse::where('id', $value)->where('account_id', getAccountUser()->account_id)->exists()) {
+                        $fail('not exist');
+                    }
+                },
+            ],
             '*.title' => [ // Validate title field
                 'required', // Title is required
                 'max:255', // Title should not exceed 255 characters
@@ -538,12 +554,13 @@ class WarehouseController extends Controller
             return response()->json([
                 'statut' => 0,
                 'data' => $validator->errors(),
-            ]);       
+            ], 422);       
         };
         $warehouses = collect($requests->except("_method"))->map(function ($request) {
-            $request["account_id"]=getAccountUser()->account_id;
-            $warehouse_only=collect($request)->only('id','title','statut');
-            $warehouse=Warehouse::find($warehouse_only['id']);
+            $accountId = getAccountUser()->account_id;
+            $request["account_id"] = $accountId;
+            $warehouse_only = collect($request)->only('title', 'statut');
+            $warehouse = Warehouse::where('account_id', $accountId)->findOrFail($request['id']);
             $warehouse->update($warehouse_only->all());
             
             if(isset($request['usersToInactive'])){
@@ -619,7 +636,13 @@ class WarehouseController extends Controller
 
     public function destroy($id)
     {
-        $Warehouse = Warehouse::find($id);
+        $Warehouse = Warehouse::where('account_id', getAccountUser()->account_id)->find($id);
+        if (!$Warehouse) {
+            return response()->json([
+                'statut' => 0,
+                'data' => 'not exist',
+            ], 404);
+        }
         $Warehouse->delete();
         return response()->json([
             'statut' => 1,

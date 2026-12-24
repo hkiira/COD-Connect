@@ -17,6 +17,13 @@ use Illuminate\Support\Facades\Validator;
 
 class ShipmentController extends Controller
 {
+    private function accountShipmentsQuery()
+    {
+        $accountUserIds = AccountUser::where('account_id', getAccountUser()->account_id)->pluck('id')->toArray();
+
+        return Shipment::whereIn('account_user_id', $accountUserIds);
+    }
+
     public function index(Request $request)
     {
         // Clean, Eloquent-based index for Shipments, similar to OrderController
@@ -410,7 +417,7 @@ class ShipmentController extends Controller
         $request = collect($request->query())->toArray();
                 
         $data = [];
-        $shipment = Shipment::with(['warehouse', 'carrier', 'accountUser.user'])->find($id);
+        $shipment = $this->accountShipmentsQuery()->with(['warehouse', 'carrier', 'accountUser.user'])->find($id);
         if (!$shipment)
             return response()->json([
                 'statut' => 0,
@@ -959,14 +966,16 @@ class ShipmentController extends Controller
         };
 
         $shipments = collect($requests->except('_method'))->map(function ($request) {
-            $shipment_only = collect($request)->only('id', 'warehouse_id', 'carrier_id', 'title', 'comment', 'statut');
-            $shipment = Shipment::find($shipment_only['id']);
+            $shipment_only = collect($request)->only('warehouse_id', 'carrier_id', 'title', 'comment', 'statut');
+            $shipment = $this->accountShipmentsQuery()->findOrFail($request['id']);
+            $shipment->update($shipment_only->all());
             $shipmentChild = $shipment->childShipments->first();
 
             // --- Handle type 1 (delivery) shipment order changes ---
-            if ($shipmentChild->statut == 1 && $shipment->shipment_type_id == 1) {
+            if ($shipmentChild && $shipmentChild->statut == 1 && $shipment->shipment_type_id == 1) {
                 $carrierTotal = 0;
                 $total = 0;
+                $transactionData = [];
                 
                 if(isset($request['ordersToActive'])){
                     // one call for the whole list: validateShip already loops over every order
@@ -1018,11 +1027,13 @@ class ShipmentController extends Controller
                             "transaction_type_id" => 1,
                             "transaction_id" => $shipment->id
                         ];
-                TransactionController::store(new Request($transactionData));
+                if (!empty($transactionData)) {
+                    TransactionController::store(new Request($transactionData));
+                }
             }
 
             // --- Handle type 2 (return) shipment: sync mouvement stock like PickupController ---
-            if ($shipment->shipment_type_id == 2 && (isset($request['ordersToInactive']) || isset($request['ordersToActive']) || isset($request['warehouse_id']))) {
+            if ($shipmentChild && $shipment->shipment_type_id == 2 && (isset($request['ordersToInactive']) || isset($request['ordersToActive']) || isset($request['warehouse_id']))) {
 
                 // Remove inactive orders from shipment child.
                 if (!empty($request['ordersToInactive'])) {
@@ -1038,7 +1049,14 @@ class ShipmentController extends Controller
                 app(\App\Services\StockMovementService::class)->syncReturnShipmentMovement($shipmentChild, (int) ($request['warehouse_id'] ?? $shipment->warehouse_id));
             }
 
-            $shipment = Shipment::with('childShipments.orders')->find($shipment->id);
+            if ($shipmentChild) {
+                $childUpdates = collect($request)->only('warehouse_id', 'carrier_id', 'statut')->all();
+                if (!empty($childUpdates)) {
+                    $shipmentChild->update($childUpdates);
+                }
+            }
+
+            $shipment = $this->accountShipmentsQuery()->with('childShipments.orders')->find($shipment->id);
             return $shipment;
         });
         return response()->json([
@@ -1049,7 +1067,7 @@ class ShipmentController extends Controller
 
     public function printShipment($id)
     {
-        $shipment = Shipment::with([
+        $shipment = $this->accountShipmentsQuery()->with([
             'carrier',
             'transactions.transactionType',
             'childShipments.orders.customer',
@@ -1121,7 +1139,7 @@ class ShipmentController extends Controller
 
     public function printShipmentPdf($id)
     {
-        $shipment = Shipment::with([
+        $shipment = $this->accountShipmentsQuery()->with([
             'carrier',
             'transactions.transactionType',
             'childShipments.orders.customer',
@@ -1266,7 +1284,7 @@ class ShipmentController extends Controller
 
     public function downloadDocument($id)
     {
-        $shipment = Shipment::where('id', $id)->first();
+        $shipment = $this->accountShipmentsQuery()->where('id', $id)->first();
         if (!$shipment) {
             return response()->json([
                 'statut' => 0,
@@ -1290,7 +1308,7 @@ class ShipmentController extends Controller
 
     public function destroy($id)
     {
-        $shipment = Shipment::with('childShipments')->find($id);
+        $shipment = $this->accountShipmentsQuery()->with('childShipments')->find($id);
         if (!$shipment) {
             return response()->json([
                 'statut' => 0,

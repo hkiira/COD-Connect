@@ -31,14 +31,45 @@ class TaxonomyController extends Controller
     }
     public static function index(Request $request)
     {
-        $model = 'App\\Models\\Taxonomy';
+        $queryParams = collect($request->query())->toArray();
+        $filters = HelperFunctions::filterColumns($queryParams, ['id', 'code', 'title', 'description']);
         $accountUsers = AccountUser::where('account_id', getAccountUser()->account_id)->pluck('id')->toArray();
-        $categories = $model::whereNull('taxonomy_id')->with(['images', 'childTaxonomies'])->where('type_taxonomy_id', 1)->whereIn('account_user_id', $accountUsers)->get();
+
+        $query = Taxonomy::whereNull('taxonomy_id')
+            ->with(['images', 'childTaxonomies'])
+            ->where('type_taxonomy_id', 1)
+            ->whereIn('account_user_id', $accountUsers);
+
+        if (!empty($filters['search'])) {
+            $search = $filters['search'];
+            $query->where(function ($subQuery) use ($search) {
+                $subQuery->where('title', 'like', "%{$search}%")
+                    ->orWhere('code', 'like', "%{$search}%")
+                    ->orWhere('description', 'like', "%{$search}%");
+            });
+        }
+
+        if (isset($queryParams['statut']) && $queryParams['statut'] !== '') {
+            $query->where('statut', (int) $queryParams['statut']);
+        }
+
+        $allowedSortColumns = ['id', 'code', 'title', 'statut', 'created_at', 'updated_at'];
+        $sortColumn = $filters['sort'][0]['column'] ?? 'created_at';
+        if (!in_array($sortColumn, $allowedSortColumns, true)) {
+            $sortColumn = 'created_at';
+        }
+        $sortOrder = strtolower((string) ($filters['sort'][0]['order'] ?? 'desc'));
+        if (!in_array($sortOrder, ['asc', 'desc'], true)) {
+            $sortOrder = 'desc';
+        }
+        $query->orderBy($sortColumn, $sortOrder);
+
+        $categories = $query->get();
         $formattedCategories = [];
         foreach ($categories as $category) {
             $formattedCategories[] = TaxonomyController::formatTaxonomy($category);
         }
-        $datas =  HelperFunctions::getPagination(collect($formattedCategories), $request['pagination']['per_page'], $request['pagination']['current_page']);
+        $datas = HelperFunctions::getPagination(collect($formattedCategories), $filters['pagination']['per_page'], $filters['pagination']['current_page']);
         return $datas;
     }
     public function create(Request $request) {}

@@ -26,7 +26,19 @@ class RoleController extends Controller
         if (!empty($filters['search'])) {
             $roleQuery->where('name', 'like', "%{$filters['search']}%");
         }
-        $roleQuery->orderBy($filters['sort'][0]['column'], $filters['sort'][0]['order']);
+        if (isset($request['statut']) && $request['statut'] !== '') {
+            $roleQuery->where('statut', (int) $request['statut']);
+        }
+        $allowedSortColumns = ['id', 'name', 'statut', 'created_at', 'updated_at'];
+        $sortColumn = $filters['sort'][0]['column'] ?? 'created_at';
+        if (!in_array($sortColumn, $allowedSortColumns, true)) {
+            $sortColumn = 'created_at';
+        }
+        $sortOrder = strtolower((string) ($filters['sort'][0]['order'] ?? 'desc'));
+        if (!in_array($sortOrder, ['asc', 'desc'], true)) {
+            $sortOrder = 'desc';
+        }
+        $roleQuery->orderBy($sortColumn, $sortOrder);
         $roles = $roleQuery->get();
         
         $dataPagination =  HelperFunctions::getPagination(collect($roles), $filters['pagination']['per_page'], $filters['pagination']['current_page']);

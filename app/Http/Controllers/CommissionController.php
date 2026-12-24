@@ -14,6 +14,13 @@ use Carbon\Carbon;
 
 class CommissionController extends Controller
 {
+    private function accountCompensationQuery()
+    {
+        $accountUserIds = AccountUser::where('account_id', getAccountUser()->account_id)->pluck('id')->toArray();
+
+        return AccountCompensation::whereIn('account_user_id', $accountUserIds);
+    }
+
     public static function index(Request $request)
     {
         $request = collect($request->query())->toArray();
@@ -68,7 +75,7 @@ class CommissionController extends Controller
             $commissions['countries'] = $data->countries->map(function ($country) {
                 return $country->only('id', 'title');
             });
-            $commissions['regions'] = $data->cities->map(function ($region) {
+            $commissions['regions'] = $data->regions->map(function ($region) {
                 return $region->only('id', 'title');
             });
             $commissions['cities'] = $data->cities->map(function ($city) {
@@ -394,12 +401,12 @@ class CommissionController extends Controller
     public function edit(Request $request, $id)
     {
         $request = collect($request->query())->toArray();
-        $commission = AccountCompensation::find($id);
+        $commission = $this->accountCompensationQuery()->find($id);
         if (!$commission)
             return response()->json([
                 'statut' => 0,
                 'data' => 'not exist'
-            ]);
+            ], 404);
         $commissionBrands = $commission->activeBrands->pluck('id')->toArray();
         $commissionSources = $commission->activeSources->pluck('id')->toArray();
         $commissionCustomerTypes = $commission->activeCustomerTypes->pluck('id')->toArray();
@@ -607,7 +614,8 @@ class CommissionController extends Controller
             foreach ($categories as $category) {
                 $formattedCategories[] = TaxonomyController::formatTaxonomy($category);
             }
-            $data['categories']['inactive'] =  HelperFunctions::getPagination(collect($formattedCategories), $request['categories']['inactive']['pagination']['per_page'], $request['categories']['inactive']['pagination']['current_page']);
+            $categoryFilters = HelperFunctions::filterColumns($request['categories']['inactive'], ['id', 'code', 'title']);
+            $data['categories']['inactive'] = HelperFunctions::getPagination(collect($formattedCategories), $categoryFilters['pagination']['per_page'], $categoryFilters['pagination']['current_page']);
         }
         if (isset($request['categories']['active'])) {
             $model = 'App\\Models\\Taxonomy';
@@ -617,7 +625,8 @@ class CommissionController extends Controller
             foreach ($categories as $category) {
                 $formattedCategories[] = TaxonomyController::formatTaxonomy($category);
             }
-            $data['categories']['active'] =  HelperFunctions::getPagination(collect($formattedCategories), $request['categories']['active']['pagination']['per_page'], $request['categories']['inactive']['pagination']['current_page']);
+            $categoryFilters = HelperFunctions::filterColumns($request['categories']['active'], ['id', 'code', 'title']);
+            $data['categories']['active'] = HelperFunctions::getPagination(collect($formattedCategories), $categoryFilters['pagination']['per_page'], $categoryFilters['pagination']['current_page']);
         }
         return response()->json([
             'statut' => 1,
@@ -628,7 +637,15 @@ class CommissionController extends Controller
     public function update(Request $requests, $id)
     {
         $validator = Validator::make($requests->except('_method'), [
-            '*.id' => 'required|exists:compensations,id',
+            '*.id' => [
+                'required',
+                'exists:account_compensation,id',
+                function ($attribute, $value, $fail) {
+                    if (!$this->accountCompensationQuery()->where('id', $value)->exists()) {
+                        $fail('not exist');
+                    }
+                },
+            ],
             '*.statut' => 'required|int',
             '*.end_date' => [
                 'date',
@@ -675,12 +692,12 @@ class CommissionController extends Controller
             return response()->json([
                 'statut' => 0,
                 'data' => $validator->errors(),
-            ]);
+            ], 422);
         };
         $commissions = collect($requests->except('_method'))->map(function ($request) {
             $request['account_user_id'] = getAccountUser()->id;
             $commission_only = collect($request)->only('title', 'statut', 'end_date');
-            $commission = AccountCompensation::find($request['id']);
+            $commission = $this->accountCompensationQuery()->findOrFail($request['id']);
             $commission->update($commission_only->all());
             if (isset($request['end_date'])) {
                 foreach ($commission->defaultCompensations as $defaultCompensation) {
@@ -991,7 +1008,7 @@ class CommissionController extends Controller
                 }
             }
 
-            $commission = AccountCompensation::find($commission->id);
+            $commission = $this->accountCompensationQuery()->find($commission->id);
 
             return $commission;
         });
@@ -1006,7 +1023,13 @@ class CommissionController extends Controller
 
     public function destroy($id)
     {
-        $commission = AccountCompensation::find($id);
+        $commission = $this->accountCompensationQuery()->find($id);
+        if (!$commission) {
+            return response()->json([
+                'statut' => 0,
+                'data' => 'not exist',
+            ], 404);
+        }
         $commission->delete();
         return response()->json([
             'statut' => 1,

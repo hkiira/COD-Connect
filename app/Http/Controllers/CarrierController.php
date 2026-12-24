@@ -54,14 +54,14 @@ class CarrierController extends Controller
             'search' => true,
         ];
         $associated[] = [
-            'model' => 'App\\Models\\Images',
+            'model' => 'App\\Models\\Image',
             'title' => 'images',
             'search' => false,
         ];
         $datas = FilterController::searchs(new Request($request), $model, ['id', 'title'], true, $associated);
         $datas['data'] = collect($datas['data'])->map(function ($data) {
             $carrier = collect($data)->except(['cities', 'addresses', 'phones']);
-            $carrier['image'] = ($data->images) ? $data->images->first : [];
+            $carrier['image'] = ($data->images && $data->images->isNotEmpty()) ? $data->images->first() : null;
             $carrier['addresses'] = collect($data->activeAddresses ?? $data->addresses ?? [])->map(function ($addresse) {
                 return ["id" => $addresse->id, "title" => $addresse->title];
             });
@@ -134,8 +134,12 @@ class CarrierController extends Controller
             '*.phones.*.phoneTypes.*' => 'required|exists:phone_types,id',
             '*.addresses.*.title' => 'max:255',
             '*.addresses.*.city_id' => 'exists:cities,id|max:255',
-            '*.email' => 'string',
-            '*.trackinglink' => 'string',
+            '*.email' => 'nullable|string',
+            '*.trackinglink' => 'nullable|string',
+            '*.comment' => 'nullable|string',
+            '*.username' => 'nullable|string',
+            '*.password' => 'nullable|string',
+            '*.token' => 'nullable|string',
             '*.autocode' => 'required|int',
             '*.statut' => 'required',
             '*.newPrincipalImage' => 'image|mimes:jpeg,png,jpg,gif,svg|max:2048',
@@ -238,13 +242,15 @@ class CarrierController extends Controller
         $params = collect($request->query())->toArray();
         $data   = [];
 
-        $carrier = Carrier::with(['images', 'addresses.city', 'activePhones.phoneTypes', 'defaultCarriers.city'])->find($id);
+        $carrier = Carrier::where('account_id', getAccountUser()->account_id)
+            ->with(['images', 'addresses.city', 'activePhones.phoneTypes', 'defaultCarriers.city'])
+            ->find($id);
 
         if (!$carrier) {
             return response()->json([
                 'statut' => 0,
                 'data'   => 'not exist',
-            ]);
+            ], 404);
         }
 
         if (isset($params['carrierInfo'])) {
@@ -325,7 +331,14 @@ class CarrierController extends Controller
     {
         $phoneableType = "App\Models\Carrier";
         $validator = Validator::make($requests->except('_method'), [
-            '*.id' => 'exists:carriers,id|max:255',
+            '*.id' => [
+                'required',
+                function ($attribute, $value, $fail) {
+                    if (!Carrier::where('id', $value)->where('account_id', getAccountUser()->account_id)->exists()) {
+                        $fail('not exist');
+                    }
+                },
+            ],
             '*.title' => [ // Validate title field
                 'max:255', // Title should not exceed 255 characters
                 function ($attribute, $value, $fail) use ($requests) { // Custom validation rule
@@ -347,8 +360,13 @@ class CarrierController extends Controller
             '*.phones.*.phone_type_id' => 'exists:phone_types,id|max:255',
             '*.addresses.*.title' => 'max:255',
             '*.addresses.*.city_id' => 'exists:cities,id|max:255',
+            '*.email' => 'nullable|string',
+            '*.trackinglink' => 'nullable|string',
+            '*.username' => 'nullable|string',
+            '*.password' => 'nullable|string',
+            '*.token' => 'nullable|string',
             '*.autocode' => 'required|int',
-            '*.comment' => 'string',
+            '*.comment' => 'nullable|string',
             '*.statut' => 'required',
             '*.newPrincipalImage' => 'image|mimes:jpeg,png,jpg,gif,svg|max:2048',
             '*.principalImage' => [ // Validate title field
@@ -373,13 +391,33 @@ class CarrierController extends Controller
             return response()->json([
                 'statut' => 0,
                 'data' => $validator->errors(),
-            ]);
+            ], 422);
         }
         $carriers = collect($requests->except("_method"))->map(function ($request) {
-            $request["account_id"] = getAccountUser()->account_id;
-            $carrier_only = collect($request)->only('id', 'title', 'statut');
-            $carrier = Carrier::find($carrier_only['id']);
+            $accountId = getAccountUser()->account_id;
+            $request["account_id"] = $accountId;
+            $carrier_only = collect($request)->only('title', 'email', 'trackinglink', 'autocode', 'comment', 'statut');
+            $carrier = Carrier::where('account_id', $accountId)->findOrFail($request['id']);
             $carrier->update($carrier_only->all());
+            $accountCarrierData = [];
+            if (array_key_exists('autocode', $request)) {
+                $accountCarrierData['autocode'] = $request['autocode'];
+            }
+            if (array_key_exists('username', $request)) {
+                $accountCarrierData['username'] = $request['username'];
+            }
+            if (!empty($request['password'])) {
+                $accountCarrierData['password'] = $request['password'];
+            }
+            if (!empty($request['token'])) {
+                $accountCarrierData['token'] = $request['token'];
+            }
+            if (!empty($accountCarrierData)) {
+                AccountCarrier::updateOrCreate(
+                    ['carrier_id' => $carrier->id, 'account_id' => $accountId],
+                    array_merge(['statut' => 1], $accountCarrierData)
+                );
+            }
             if (isset($request['phones'])) {
                 foreach ($carrier->activePhones as $phone) {
                     $phone->carriers()->syncWithoutDetaching([
@@ -446,11 +484,17 @@ class CarrierController extends Controller
 
     public function destroy($id)
     {
-        $carrier_b =  carrier::find($id);
-        $carrier = carrier::find($id)->delete();
+        $carrier = Carrier::where('account_id', getAccountUser()->account_id)->find($id);
+        if (!$carrier) {
+            return response()->json([
+                'statut' => 0,
+                'data' => 'not exist',
+            ], 404);
+        }
+        $carrier->delete();
         return response()->json([
             'statut' => 1,
-            'carrier' => $carrier_b,
+            'carrier' => $carrier,
         ]);
     }
     public function availableForCity($cityId)

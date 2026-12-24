@@ -590,7 +590,7 @@ class OfferController extends Controller
     public function print($id)
     {
         // Fetch the offer data from the database
-        $offer = Offer::findOrFail($id);
+        $offer = Offer::where('account_id', getAccountUser()->account_id)->findOrFail($id);
 
         // Load the PDF view and pass the offer data
         $pdf = PDF::loadView('pdf.offer', compact('offer'));
@@ -607,12 +607,14 @@ class OfferController extends Controller
     public function edit(Request $request, $id)
     {
         $request = collect($request->query())->toArray();
-        $offer = Offer::with('OfferType')->find($id);
+        $offer = Offer::with('OfferType')
+            ->where('account_id', getAccountUser()->account_id)
+            ->find($id);
         if (!$offer)
             return response()->json([
                 'statut' => 0,
                 'data' => 'not exist'
-            ]);
+            ], 404);
         $offerBrands = $offer->brands->pluck('id')->toArray();
         $offerSources = $offer->sources->pluck('id')->toArray();
         $offerCustomerTypes = $offer->customerTypes->pluck('id')->toArray();
@@ -745,7 +747,9 @@ class OfferController extends Controller
             // Récupérer les produits du fournisseur avec leurs attributs de variation et types d'attributs
             $filters = HelperFunctions::filterColumns($request['products']['active'], ['title', 'addresse', 'phone', 'products']);
             $productIds = Product::where('reference', 'like', "%{$filters['search']}%")->orWhere('title', 'like', "%{$filters['search']}%")->get()->pluck('id')->toArray();
-            $offerProducts = Offer::with(['products', 'productVariationAttributes.product', 'productVariationAttributes.variationAttribute.childVariationAttributes.attribute.typeAttribute'])->find($id);
+            $offerProducts = Offer::where('account_id', getAccountUser()->account_id)
+                ->with(['products', 'productVariationAttributes.product', 'productVariationAttributes.variationAttribute.childVariationAttributes.attribute.typeAttribute'])
+                ->find($id);
             $products = $offerProducts->products->map(function ($product) use ($productIds) {
                 if (in_array($product->id, $productIds)) {
                     $productData["id"] = $product->id;
@@ -766,9 +770,11 @@ class OfferController extends Controller
             // Récupérer les produits du fournisseur avec leurs attributs de variation et types d'attributs
             $filters = HelperFunctions::filterColumns($request['products']['inactive'], ['title', 'addresse', 'phone', 'products']);
             $productIds = Product::where('reference', 'like', "%{$filters['search']}%")->orWhere('title', 'like', "%{$filters['search']}%")->get()->pluck('id')->toArray();
-            $offerProducts = ProductVariationAttribute::with(['product', 'variationAttribute.childVariationAttributes.attribute.typeAttribute'])->whereDoesntHave('offers', function ($query) use ($offer) {
-                $query->where('offerable_id', $offer->id);
-            })->whereIn('product_id', $productIds)->get();
+            $offerProducts = ProductVariationAttribute::with(['product', 'variationAttribute.childVariationAttributes.attribute.typeAttribute'])
+                ->where('account_id', getAccountUser()->account_id)
+                ->whereDoesntHave('offers', function ($query) use ($offer) {
+                    $query->where('offerable_id', $offer->id);
+                })->whereIn('product_id', $productIds)->get();
             // Mapper les données des produits pour les formater correctement
             $productDatas = $offerProducts->map(function ($productVariationAttribute) {
                 // Créer un tableau avec les données de base du produit
@@ -839,7 +845,34 @@ class OfferController extends Controller
     public function update(Request $requests, $id)
     {
         $validator = Validator::make($requests->except('_method'), [
-            '*.id' => 'required|exists:offers,id',
+            '*.id' => [
+                'required',
+                function ($attribute, $value, $fail) {
+                    if (!Offer::where('id', $value)->where('account_id', getAccountUser()->account_id)->exists()) {
+                        $fail('not exist');
+                    }
+                },
+            ],
+            '*.title' => [
+                'sometimes',
+                'required',
+                'max:255',
+                function ($attribute, $value, $fail) use ($requests) {
+                    $index = explode('.', $attribute)[0];
+                    $offerId = $requests->input("{$index}.id");
+                    $exists = Offer::where('title', $value)
+                        ->where('account_id', getAccountUser()->account_id)
+                        ->where('id', '!=', $offerId)
+                        ->exists();
+                    if ($exists) {
+                        $fail('exist');
+                    }
+                },
+            ],
+            '*.price' => 'sometimes|required|numeric',
+            '*.shipping_price' => 'sometimes|required|numeric',
+            '*.discount' => 'sometimes|required|numeric',
+            '*.offer_type_id' => 'sometimes|required|exists:offer_types,id',
             '*.statut' => 'required|int',
             '*.started' => 'date',
             '*.expired' => 'date',
@@ -887,11 +920,11 @@ class OfferController extends Controller
             return response()->json([
                 'statut' => 0,
                 'data' => $validator->errors(),
-            ]);
+            ], 422);
         };
         $offers = collect($requests->except('_method'))->map(function ($request) {
-            $offer_only = collect($request)->only('statut', 'started', 'expired');
-            $offer = Offer::find($request['id']);
+            $offer_only = collect($request)->only('title', 'price', 'shipping_price', 'discount', 'offer_type_id', 'statut', 'started', 'expired');
+            $offer = Offer::where('account_id', getAccountUser()->account_id)->findOrFail($request['id']);
             $offer->update($offer_only->all());
 
             if (isset($request['warehousesToInactive'])) {
@@ -1055,7 +1088,7 @@ class OfferController extends Controller
                 ];
                 ImageController::store(new Request([$imageData]), $offer);
             }
-            $offer = Offer::find($offer->id);
+            $offer = Offer::where('account_id', getAccountUser()->account_id)->find($offer->id);
 
             return $offer;
         });
@@ -1070,7 +1103,13 @@ class OfferController extends Controller
 
     public function destroy($id)
     {
-        $Offer = Offer::find($id);
+        $Offer = Offer::where('account_id', getAccountUser()->account_id)->find($id);
+        if (!$Offer) {
+            return response()->json([
+                'statut' => 0,
+                'data' => 'not exist',
+            ], 404);
+        }
         $Offer->delete();
         return response()->json([
             'statut' => 1,

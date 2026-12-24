@@ -12,6 +12,13 @@ use Carbon\Carbon;
 
 class SalaryController extends Controller
 {
+    private function accountCompensationQuery()
+    {
+        $accountUserIds = AccountUser::where('account_id', getAccountUser()->account_id)->pluck('id')->toArray();
+
+        return AccountCompensation::whereIn('account_user_id', $accountUserIds);
+    }
+
     public static function index(Request $request)
     {
         $request = collect($request->query())->toArray();
@@ -79,7 +86,14 @@ class SalaryController extends Controller
             '*.roles.*.id' => 'exists:roles,id|max:255',
             '*.roles.*.amount' => 'numeric',
             '*.roles.*.effective_date' => 'date',
-            '*.users.*.id' => 'exists:account_user,id|max:255',
+            '*.users.*.id' => [
+                'exists:account_user,id',
+                function ($attribute, $value, $fail) {
+                    if (!AccountUser::where('id', $value)->where('account_id', getAccountUser()->account_id)->exists()) {
+                        $fail('not exist');
+                    }
+                },
+            ],
             '*.users.*.amount' => 'numeric',
             '*.users.*.effective_date' => 'date',
         ]);
@@ -125,7 +139,7 @@ class SalaryController extends Controller
                 }
             }
 
-            $compensation = AccountCompensation::find($compensation->id)->with('roles', 'accountUsers.user');
+            $compensation = AccountCompensation::with('roles', 'accountUsers.user')->find($compensation->id);
 
             return $compensation;
         });
@@ -144,12 +158,12 @@ class SalaryController extends Controller
     public function edit(Request $request, $id)
     {
         $request = collect($request->query())->toArray();
-        $salary = AccountCompensation::find($id);
+        $salary = $this->accountCompensationQuery()->find($id);
         if (!$salary)
             return response()->json([
                 'statut' => 0,
                 'data' => 'not exist'
-            ]);
+            ], 404);
         $salaryData = $salary;
         $data = [];
         if (isset($request['salaryInfo'])) {
@@ -216,29 +230,51 @@ class SalaryController extends Controller
     public function update(Request $requests, $id)
     {
         $validator = Validator::make($requests->except('_method'), [
-            '*.id' => 'required|exists:account_compensation,id',
+            '*.id' => [
+                'required',
+                'exists:account_compensation,id',
+                function ($attribute, $value, $fail) {
+                    if (!$this->accountCompensationQuery()->where('id', $value)->exists()) {
+                        $fail('not exist');
+                    }
+                },
+            ],
             '*.amount' => 'required|numeric',
             '*.statut' => 'int',
             '*.effective_date' => 'date',
             '*.rolesToActive.*.id' => 'exists:roles,id|max:255',
             '*.rolesToActive.*.amount' => 'numeric',
             '*.rolesToActive.*.effective_date' => 'date',
-            '*.usersToActive.*.id' => 'exists:account_user,id|max:255',
+            '*.usersToActive.*.id' => [
+                'exists:account_user,id',
+                function ($attribute, $value, $fail) {
+                    if (!AccountUser::where('id', $value)->where('account_id', getAccountUser()->account_id)->exists()) {
+                        $fail('not exist');
+                    }
+                },
+            ],
             '*.usersToActive.*.amount' => 'numeric',
             '*.usersToActive.*.effective_date' => 'date',
             '*.rolesToInactive.*' => 'exists:roles,id|max:255',
-            '*.usersToInactive.*' => 'exists:users,id|max:255',
+            '*.usersToInactive.*' => [
+                'exists:account_user,id',
+                function ($attribute, $value, $fail) {
+                    if (!AccountUser::where('id', $value)->where('account_id', getAccountUser()->account_id)->exists()) {
+                        $fail('not exist');
+                    }
+                },
+            ],
         ]);
         if ($validator->fails()) {
             return response()->json([
                 'statut' => 0,
                 'data' => $validator->errors(),
-            ]);
+            ], 422);
         }
         $compensations = collect($requests->except('_method'))->map(function ($request) {
             $request['account_user_id'] = getAccountUser()->id;
             $compensation_only = collect($request)->only('statut');
-            $compensation = AccountCompensation::find($request['id']);
+            $compensation = $this->accountCompensationQuery()->findOrFail($request['id']);
             $oldereffectiveDate = Carbon::parse($compensation->defaultSalary->first()->effective_date);
             $neweffectiveDate = Carbon::parse($request['effective_date']);
             if (($oldereffectiveDate != $neweffectiveDate) || ($compensation->defaultSalary->first()->amount != $request['amount'])) {
@@ -294,7 +330,7 @@ class SalaryController extends Controller
                         $isExist->update(['statut' => 0]);
                 }
             }
-            $compensation = AccountCompensation::find($compensation->id);
+            $compensation = $this->accountCompensationQuery()->find($compensation->id);
             return $compensation;
         });
 
@@ -308,7 +344,13 @@ class SalaryController extends Controller
 
     public function destroy($id)
     {
-        $compensation = AccountCompensation::find($id);
+        $compensation = $this->accountCompensationQuery()->find($id);
+        if (!$compensation) {
+            return response()->json([
+                'statut' => 0,
+                'data' => 'not exist',
+            ], 404);
+        }
         $compensation->delete();
         return response()->json([
             'statut' => 1,
