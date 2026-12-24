@@ -1172,5 +1172,77 @@ class OrderNotificationSystemTest extends TestCase
             "Expected batched notification dispatch to use <= 30 queries, used {$queriesWith20MoreUsers}"
         );
     }
+
+    public function test_expo_push_service_reads_config_services_and_sends_bearer_token(): void
+    {
+        $this->assertSame('https://exp.host/--/api/v2/push/send', config('services.expo_push.url'));
+        $this->assertArrayHasKey('access_token', config('services.expo_push', []));
+
+        config([
+            'services.expo_push.url' => 'https://expo-custom.example.test/push',
+            'services.expo_push.access_token' => 'secret-expo-token-123',
+        ]);
+
+        Http::fake([
+            'https://expo-custom.example.test/push' => Http::response([
+                'data' => [['status' => 'ok']],
+            ], 200),
+        ]);
+
+        $summary = app(\App\Services\Notifications\ExpoPushService::class)->sendBatch([[
+            'to' => 'ExponentPushToken[cfg-test-1]',
+            'title' => 'Alert',
+            'body' => 'Body',
+        ]]);
+
+        $this->assertSame(['sent' => 1, 'deactivated' => 0, 'failed' => 0], $summary);
+        Http::assertSent(function ($request) {
+            return $request->url() === 'https://expo-custom.example.test/push'
+                && $request->hasHeader('Authorization', 'Bearer secret-expo-token-123');
+        });
+    }
+
+    public function test_legacy_app_alert_senders_exclude_inactive_users_and_enforce_permissions(): void
+    {
+        // Account user with only orders.view (NO integrations.manage)
+        $ordersOnlyAu = $this->makeAccountUserWithPermissions(['workspace.view', 'orders.view']);
+        // Account user with integrations.manage
+        $integrationsAu = $this->makeAccountUserWithPermissions(['workspace.view', 'integrations.manage']);
+        // Inactive linked user despite active account_user
+        $inactiveAu = $this->makeAccountUserWithPermissions(['workspace.view', 'orders.view', 'integrations.manage']);
+        $inactiveAu->user()->update(['statut' => 0]);
+
+        $store = \App\Models\WooCommerce\Store::create([
+            'account_id' => $this->accountId,
+            'name' => 'Alert Scope Store',
+            'base_url' => 'https://alert-scope.example.test/wp-json/wc/v3',
+            'consumer_key' => 'ck_alert',
+            'consumer_secret' => 'cs_alert',
+            'is_active' => true,
+        ]);
+
+        // 1. WooCommerce SyncAlerts requires integrations.manage and excludes inactive users
+        $alerts = app(\App\Services\WooCommerce\SyncAlerts::class);
+        $alerts->ordersWaitingForProducts($store, [99001]);
+
+        $this->assertSame(1, $integrationsAu->notifications()->where('data->category', 'WooCommerce')->count());
+        $this->assertSame(0, $ordersOnlyAu->notifications()->where('data->category', 'WooCommerce')->count());
+        $this->assertSame(0, $inactiveAu->notifications()->where('data->category', 'WooCommerce')->count());
+
+        // 2. AfraShippingService::alert linking to /dashboard/order/{id} requires orders.view
+        $afra = app(\App\Services\AfraShippingService::class);
+        $afra->alert($this->accountId, 'Afra order', 'Check order', '/dashboard/order/12345');
+
+        $this->assertSame(1, $ordersOnlyAu->notifications()->where('data->category', 'Afra')->count());
+        $this->assertSame(0, $integrationsAu->notifications()->where('data->category', 'Afra')->count());
+        $this->assertSame(0, $inactiveAu->notifications()->where('data->category', 'Afra')->count());
+
+        // 3. AfraShippingService::alert linking to carrier settings requires integrations.manage
+        $afra->alert($this->accountId, 'Afra settings', 'Check Afra', '/dashboard/carrier/26/afra');
+
+        $this->assertSame(1, $integrationsAu->notifications()->where('data->title', 'Afra settings')->count());
+        $this->assertSame(0, $ordersOnlyAu->notifications()->where('data->title', 'Afra settings')->count());
+        $this->assertSame(0, $inactiveAu->notifications()->where('data->title', 'Afra settings')->count());
+    }
 }
 

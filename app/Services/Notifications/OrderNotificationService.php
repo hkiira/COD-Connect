@@ -761,4 +761,66 @@ class OrderNotificationService
             default => 'info',
         };
     }
+
+    /**
+     * Resolves active recipients for legacy operational AppAlert senders:
+     * - Always excludes inactive (`users.statut = 0`) and soft-deleted `User` accounts when `users` exists.
+     * - Filters by effective permissions (admin or any of `$anyPermissions`) in O(1) queries when RBAC tables exist.
+     * - Falls back gracefully to active `AccountUser` rows on minimal SQLite schemas (e.g. unit/feature tests without RBAC tables).
+     *
+     * @param  string[]  $anyPermissions
+     * @return Collection<int, AccountUser>
+     */
+    public static function eligibleAlertRecipients(int $accountId, array $anyPermissions = []): Collection
+    {
+        $query = AccountUser::query()
+            ->where('account_id', $accountId)
+            ->where('statut', 1);
+
+        try {
+            if (Schema::hasTable('users')) {
+                $query->whereHas('user', function ($q) {
+                    $q->whereNull('deleted_at')
+                        ->where(fn ($u) => $u->whereNull('statut')->orWhere('statut', 1));
+                });
+            }
+        } catch (\Throwable) {
+            // Minimal schema without users table
+        }
+
+        $users = $query->get();
+        if ($users->isEmpty() || $anyPermissions === []) {
+            return $users;
+        }
+
+        try {
+            $hasRbac = Schema::hasTable(config('permission.table_names.roles', 'roles'))
+                && Schema::hasTable(config('permission.table_names.permissions', 'permissions'))
+                && Schema::hasTable(config('permission.table_names.model_has_roles', 'model_has_roles'));
+        } catch (\Throwable) {
+            $hasRbac = false;
+        }
+
+        if (! $hasRbac) {
+            return $users;
+        }
+
+        $access = app(AccessPermissionService::class)->batchAccessForAccountUsers($accountId, $users);
+
+        return $users->filter(function (AccountUser $au) use ($access, $anyPermissions) {
+            $id = (int) $au->id;
+            if ($access['admins'][$id] ?? false) {
+                return true;
+            }
+
+            $perms = $access['permissions'][$id] ?? [];
+            foreach ($anyPermissions as $perm) {
+                if (in_array($perm, $perms, true)) {
+                    return true;
+                }
+            }
+
+            return false;
+        })->values();
+    }
 }

@@ -81,4 +81,9 @@ return [
         'timeout' => (int) env('AFRA_TIMEOUT', 60),
     ],
 
+    'expo_push' => [
+        'url' => env('EXPO_PUSH_URL', 'https://exp.host/--/api/v2/push/send'),
+        'access_token' => env('EXPO_PUSH_ACCESS_TOKEN'),
+    ],
+
 ];

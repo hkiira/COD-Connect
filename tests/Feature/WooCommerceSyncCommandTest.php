@@ -96,11 +96,14 @@ class WooCommerceSyncCommandTest extends TestCase
         $this->assertNull(DB::table('woocommerce_stores')->where('id', $this->storeId)->value('last_error'));
     }
 
-    /** @return array<int, array<string, mixed>> the bell notifications one active user of the store's account got, in order */
+    /** @return array<int, array<string, mixed>> the bell notifications an eligible integrations.manage user of the store's account got, in order */
     private function alerts(): array
     {
-        $accountId = DB::table('woocommerce_stores')->where('id', $this->storeId)->value('account_id');
-        $recipient = AccountUser::where('account_id', $accountId)->where('statut', 1)->firstOrFail();
+        $accountId = (int) DB::table('woocommerce_stores')->where('id', $this->storeId)->value('account_id');
+        $recipient = \App\Services\Notifications\OrderNotificationService::eligibleAlertRecipients(
+            $accountId,
+            ['integrations.manage']
+        )->firstOrFail();
 
         return Notification::sent($recipient, AppAlert::class)->map(fn (AppAlert $alert) => $alert->toArray($recipient))->values()->all();
     }

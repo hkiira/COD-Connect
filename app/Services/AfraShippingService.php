@@ -869,10 +869,19 @@ class AfraShippingService
         ]);
     }
 
-    /** Bell notification to every active user of the account. */
+    /** Bell notification to eligible active users of the account (permission-matched to the link). */
     public function alert(int $accountId, string $title, string $message, ?string $link = null): void
     {
-        $users = AccountUser::where('account_id', $accountId)->where('statut', 1)->get();
+        $permissions = str_starts_with((string) $link, '/dashboard/order/')
+            ? ['orders.view']
+            : ['integrations.manage'];
+        $users = \App\Services\Notifications\OrderNotificationService::eligibleAlertRecipients(
+            $accountId,
+            $permissions
+        );
+        if ($users->isEmpty()) {
+            return;
+        }
         Notification::send($users, new AppAlert($title, $message, $link, 'Afra', 'delivery'));
     }
 

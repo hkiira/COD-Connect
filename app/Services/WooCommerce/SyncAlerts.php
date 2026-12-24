@@ -126,7 +126,13 @@ class SyncAlerts
 
     private function send(Store $store, string $title, string $message, string $link): void
     {
-        $users = AccountUser::where('account_id', $store->account_id)->where('statut', 1)->get();
+        $users = \App\Services\Notifications\OrderNotificationService::eligibleAlertRecipients(
+            (int) $store->account_id,
+            ['integrations.manage']
+        );
+        if ($users->isEmpty()) {
+            return;
+        }
 
         Notification::send($users, new AppAlert($title, $message, $link, self::CATEGORY, 'order'));
     }

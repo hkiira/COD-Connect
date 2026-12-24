@@ -208,7 +208,13 @@ class WooCommerceWebhookController extends Controller
 
     private function notifyUnmatched(Store $store, int $wcOrderId, int $unmatchedCount): void
     {
-        $users = AccountUser::where('account_id', $store->account_id)->where('statut', 1)->get();
+        $users = \App\Services\Notifications\OrderNotificationService::eligibleAlertRecipients(
+            (int) $store->account_id,
+            ['integrations.manage']
+        );
+        if ($users->isEmpty()) {
+            return;
+        }
         $title = "⚠️ Commande #{$wcOrderId} sur {$store->name}";
         $message = "En attente de liaison: {$unmatchedCount} article(s) non associé(s) dans CodConnect.";
         $link = "/dashboard/woocommerce/products?store={$store->id}";

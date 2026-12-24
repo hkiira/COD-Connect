@@ -122,9 +122,21 @@ class WooCommerceWebhookTest extends TestCase
             'wc_order_id' => 7701,
         ]);
 
-        // Verify database notification was created
-        $user = AccountUser::where('account_id', $this->accountId)->first();
-        $this->assertNotNull($user->notifications()->where('data->category', 'WooCommerce')->first());
+        // Verify database notification was created for eligible admin/integrations.manage users only
+        $eligible = \App\Services\Notifications\OrderNotificationService::eligibleAlertRecipients(
+            $this->accountId,
+            ['integrations.manage']
+        );
+        $this->assertNotEmpty($eligible);
+        $this->assertNotNull($eligible->first()->notifications()->where('data->category', 'WooCommerce')->first());
+
+        $ineligible = AccountUser::where('account_id', $this->accountId)
+            ->where('statut', 1)
+            ->whereNotIn('id', $eligible->pluck('id'))
+            ->first();
+        if ($ineligible) {
+            $this->assertNull($ineligible->notifications()->where('data->category', 'WooCommerce')->first());
+        }
     }
 
     public function test_successfully_imports_matched_order_and_creates_notification(): void
