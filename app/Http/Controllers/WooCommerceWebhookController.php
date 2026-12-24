@@ -173,17 +173,26 @@ class WooCommerceWebhookController extends Controller
                 ], 422);
             }
 
-            // All items matched -> import the order
-            $service = new OrderService($store);
-            $results = $service->import([['wc_order_id' => $wcOrderId]]);
-            $result = $results[0] ?? null;
+            // All items matched -> import the order inside an external notification context
+            $result = \App\Services\Notifications\OrderNotificationContext::asExternal(function () use ($store, $wcOrderId) {
+                $service = new OrderService($store);
+                $results = $service->import([['wc_order_id' => $wcOrderId]]);
+                $item = $results[0] ?? null;
+
+                if ($item && ($item['success'] ?? false) && ! empty($item['system_order_id'])) {
+                    \App\Services\Notifications\OrderNotificationContext::recordExternalOrderCreated(
+                        orderId: (int) $item['system_order_id'],
+                        accountId: (int) $store->account_id,
+                        sourceKey: 'woocommerce',
+                        sourceLabel: $store->name ?: 'WooCommerce',
+                    );
+                }
+
+                return $item;
+            }, 'woocommerce');
 
             if ($result && ($result['success'] ?? false)) {
-                $customerName = trim(($wcOrder['billing']['first_name'] ?? '') . ' ' . ($wcOrder['billing']['last_name'] ?? '')) ?: 'Client';
-                $total = ($wcOrder['total'] ?? '0') . ' ' . ($wcOrder['currency'] ?? 'MAD');
                 $systemOrderId = $result['system_order_id'] ?? null;
-
-                $this->notifySuccess($store, $wcOrderId, $customerName, $total, $systemOrderId);
 
                 return response()->json([
                     'statut' => 1,
@@ -195,16 +204,6 @@ class WooCommerceWebhookController extends Controller
             $errorMsg = $result['message'] ?? 'Import failed.';
             return response()->json(['statut' => 0, 'message' => $errorMsg], 422);
         });
-    }
-
-    private function notifySuccess(Store $store, int $wcOrderId, string $customerName, string $total, ?int $systemOrderId): void
-    {
-        $users = AccountUser::where('account_id', $store->account_id)->where('statut', 1)->get();
-        $title = "Nouvelle commande #{$wcOrderId} - {$store->name}";
-        $message = "Commande de {$customerName} ({$total}) importée avec succès.";
-        $link = "/dashboard/wc-orders/{$wcOrderId}";
-
-        Notification::send($users, new AppAlert($title, $message, $link, 'WooCommerce', 'order'));
     }
 
     private function notifyUnmatched(Store $store, int $wcOrderId, int $unmatchedCount): void

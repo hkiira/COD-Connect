@@ -420,7 +420,10 @@ class AsapDeliveryController extends Controller implements FromCollection, WithH
             ];
         }
         if ($data) {
-            return OrderController::update(new Request($data), $local = 2);
+            return \App\Services\Notifications\OrderNotificationContext::asExternal(
+                fn () => OrderController::update(new Request($data), $local = 2),
+                'asap'
+            );
         }
 
     }
@@ -435,43 +438,44 @@ class AsapDeliveryController extends Controller implements FromCollection, WithH
 
         $totalOrders = $ordersQuery->count();
 
-        $ordersQuery->chunkById(50, function ($orders) use (&$updatedCount, $sessionId) {
-            $orderData = $orders->map(function ($order) use (&$updatedCount, $sessionId) {
-                try {
-                    $asapHistory = $this->getOrder($order->code, $sessionId);
-                    if ($asapHistory) {
-                        // Update the order with ASAP order ID and shipping code
-                        $updatedCount++;
+        \App\Services\Notifications\OrderNotificationContext::asExternal(function () use ($ordersQuery, &$updatedCount, $sessionId) {
+            $ordersQuery->chunkById(50, function ($orders) use (&$updatedCount, $sessionId) {
+                $orderData = $orders->map(function ($order) use (&$updatedCount, $sessionId) {
+                    try {
+                        $asapHistory = $this->getOrder($order->code, $sessionId);
+                        if ($asapHistory) {
+                            // Update the order with ASAP order ID and shipping code
+                            $updatedCount++;
 
-                        return [
-                            "id" => $order->id,
-                            'meta' => $asapHistory[0]['id'] ?: $order->meta,
-                            'shipping_code' => $asapHistory[0]['asap_code'],
-                            'order_status_id' => 4,
-                            "comment" => [
-                                "id" => "82",
-                                "title" => "Ajout du code : " . $asapHistory[0]['asap_code']
-                            ]
-                        ];
-                    } else {
-                        return [
-                            "id" => $order->id,
-                            'sync' => $order->sync + 1,
-                        ];
+                            return [
+                                "id" => $order->id,
+                                'meta' => $asapHistory[0]['id'] ?: $order->meta,
+                                'shipping_code' => $asapHistory[0]['asap_code'],
+                                'order_status_id' => 4,
+                                "comment" => [
+                                    "id" => "82",
+                                    "title" => "Ajout du code : " . $asapHistory[0]['asap_code']
+                                ]
+                            ];
+                        } else {
+                            return [
+                                "id" => $order->id,
+                                'sync' => $order->sync + 1,
+                            ];
+                        }
+                    } catch (\Throwable $e) {
+                        \Illuminate\Support\Facades\Log::error("Failed to sync order {$order->code}: " . $e->getMessage(), [
+                            'exception' => $e
+                        ]);
+                        return null;
                     }
-                } catch (\Throwable $e) {
-                    \Illuminate\Support\Facades\Log::error("Failed to sync order {$order->code}: " . $e->getMessage(), [
-                        'exception' => $e
-                    ]);
-                    return null;
+                })->filter()->values();
+
+                if ($orderData->isNotEmpty()) {
+                    OrderController::update(new Request($orderData->toArray()), $local = 2);
                 }
-            })->filter()->values();
-
-            if ($orderData->isNotEmpty()) {
-                OrderController::update(new Request($orderData->toArray()), $local = 2);
-            }
-        });
-
+            });
+        }, 'asap');
 
         return [
             'success' => true,
@@ -1224,6 +1228,7 @@ class AsapDeliveryController extends Controller implements FromCollection, WithH
         $sessionId = $this->login();
 
         // 4. Query orders belonging to the authenticated user's account in status 6 (In Transit) and matching carrier pickups
+        \App\Services\Notifications\OrderNotificationContext::asExternal(function () use ($pickups, &$deliveredCount, &$canceledCount, &$totalProcessed, $limit, $sessionId) {
         Order::where('account_id', getAccountUser()->account_id)
             ->whereIn('order_status_id', [6]) // Status 6 indicates 'In Transit'
             ->whereIn('pickup_id', $pickups)   // Filter by ASAP carrier pickups
@@ -1421,6 +1426,7 @@ class AsapDeliveryController extends Controller implements FromCollection, WithH
                 }
 
             });
+        }, 'asap');
 
         // 9. Return execution sync summary statistics
         return [

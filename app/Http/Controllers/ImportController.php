@@ -501,10 +501,25 @@ class ImportController extends Controller
             }
         }
         if ($orderDatas) {
+            $accountId = (int) (getAccountUser()?->account_id ?? 0);
             $storeResponse = OrderController::store(new Request($orderDatas));
             $storePayload = method_exists($storeResponse, 'getData') ? $storeResponse->getData(true) : [];
             if (($storePayload['statut'] ?? 0) != 1) {
                 return $storeResponse;
+            }
+
+            $createdIds = is_array($storePayload['data'] ?? null) ? $storePayload['data'] : [];
+            if ($accountId > 0 && $createdIds !== []) {
+                \App\Services\Notifications\OrderNotificationContext::asExternal(function () use ($createdIds, $accountId) {
+                    foreach ($createdIds as $createdId) {
+                        \App\Services\Notifications\OrderNotificationContext::recordExternalOrderCreated(
+                            orderId: (int) $createdId,
+                            accountId: $accountId,
+                            sourceKey: 'woocommerce',
+                            sourceLabel: 'WooCommerce',
+                        );
+                    }
+                }, 'woocommerce');
             }
 
             foreach ($orderToChangeStatus as $key => $orderToChange) {

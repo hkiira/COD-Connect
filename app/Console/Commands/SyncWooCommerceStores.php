@@ -102,12 +102,26 @@ class SyncWooCommerceStores extends Command
 
             $alerts->ordersWaitingForProducts($store, array_values($waiting));
 
-            $count = 0;
-            foreach (array_chunk(array_values($ready), self::BATCH) as $batch) {
-                $results = $service->import($batch);
-                $alerts->importFailed($store, $results);
-                $count += collect($results)->where('success', true)->count();
-            }
+            $count = \App\Services\Notifications\OrderNotificationContext::asExternal(function () use ($ready, $service, $alerts, $store) {
+                $importedCount = 0;
+                foreach (array_chunk(array_values($ready), self::BATCH) as $batch) {
+                    $results = $service->import($batch);
+                    $alerts->importFailed($store, $results);
+                    foreach ($results as $result) {
+                        if (($result['success'] ?? false) && ! empty($result['system_order_id'])) {
+                            $importedCount++;
+                            \App\Services\Notifications\OrderNotificationContext::recordExternalOrderCreated(
+                                orderId: (int) $result['system_order_id'],
+                                accountId: (int) $store->account_id,
+                                sourceKey: 'woocommerce',
+                                sourceLabel: $store->name ?: 'WooCommerce',
+                            );
+                        }
+                    }
+                }
+
+                return $importedCount;
+            }, 'woocommerce');
 
             return $count;
         });

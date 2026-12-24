@@ -25,5 +25,7 @@ class AppServiceProvider extends ServiceProvider
     {
         // a status change of an order that came from WooCommerce is pushed back to the store
         \App\Models\Order::observe(\App\Observers\OrderObserver::class);
+        // major status changes notify eligible recipients according to role/permission & preferences
+        \App\Models\Order::observe(\App\Observers\OrderNotificationObserver::class);
     }
 }

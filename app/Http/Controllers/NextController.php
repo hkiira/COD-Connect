@@ -185,20 +185,31 @@ class NextController extends Controller
             'products' => $productsPayload,
         ];
 
-        // Call the static OrderController store method
-        $storeResponse = OrderController::store(new Request([$orderPayload]), $isImport = 0);
-        $responseData = $storeResponse->getData(true);
+        // Call the static OrderController store method inside external notification context
+        return \App\Services\Notifications\OrderNotificationContext::asExternal(function () use ($orderPayload, $accountId) {
+            $storeResponse = OrderController::store(new Request([$orderPayload]), $isImport = 0);
+            $responseData = $storeResponse->getData(true);
 
-        if (isset($responseData['statut']) && $responseData['statut'] == 1) {
-            $orderId = is_array($responseData['data']) ? ($responseData['data'][0] ?? null) : $responseData['data'];
-            return response()->json(['id' => $orderId]);
-        } else {
+            if (isset($responseData['statut']) && $responseData['statut'] == 1) {
+                $orderId = is_array($responseData['data']) ? ($responseData['data'][0] ?? null) : $responseData['data'];
+                if ($orderId && $accountId) {
+                    \App\Services\Notifications\OrderNotificationContext::recordExternalOrderCreated(
+                        orderId: (int) $orderId,
+                        accountId: (int) $accountId,
+                        sourceKey: 'storefront',
+                        sourceLabel: 'storefront',
+                    );
+                }
+
+                return response()->json(['id' => $orderId]);
+            }
+
             return response()->json([
                 'statut' => 0,
                 'message' => 'Failed to create order',
-                'errors' => $responseData['data'] ?? null
+                'errors' => $responseData['data'] ?? null,
             ], 422);
-        }
+        }, 'storefront');
     }
 
     /**
@@ -1881,8 +1892,11 @@ class NextController extends Controller
                 unset($updatePayload['productsToActive']);
                 unset($updatePayload['productsToUpdate']);
 
-                // Call the static OrderController update method for non-product fields
-                $updateResponse = OrderController::update(new Request([$updatePayload]), $local = 0);
+                // Call the static OrderController update method for non-product fields inside external notification context
+                $updateResponse = \App\Services\Notifications\OrderNotificationContext::asExternal(
+                    fn () => OrderController::update(new Request([$updatePayload]), $local = 0),
+                    'storefront'
+                );
                 $responseData = $updateResponse->getData(true);
 
                 if (!isset($responseData['statut']) || $responseData['statut'] != 1) {
@@ -1935,7 +1949,10 @@ class NextController extends Controller
             }
         } else {
             // No products to update, just update the other fields
-            $updateResponse = OrderController::update(new Request([$updatePayload]), $local = 0);
+            $updateResponse = \App\Services\Notifications\OrderNotificationContext::asExternal(
+                fn () => OrderController::update(new Request([$updatePayload]), $local = 0),
+                'storefront'
+            );
             $responseData = $updateResponse->getData(true);
 
             if (isset($responseData['statut']) && $responseData['statut'] == 1) {
@@ -2001,8 +2018,11 @@ class NextController extends Controller
             ],
         ];
 
-        // Call the static OrderController update method
-        $updateResponse = OrderController::update(new Request([$updatePayload]), $local = 0);
+        // Call the static OrderController update method inside external notification context
+        $updateResponse = \App\Services\Notifications\OrderNotificationContext::asExternal(
+            fn () => OrderController::update(new Request([$updatePayload]), $local = 0),
+            'storefront'
+        );
         $responseData = $updateResponse->getData(true);
 
         if (isset($responseData['statut']) && $responseData['statut'] == 1) {

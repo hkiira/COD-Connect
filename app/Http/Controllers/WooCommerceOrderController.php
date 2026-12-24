@@ -200,7 +200,27 @@ class WooCommerceOrderController extends Controller
     private function runImport(Store $store, Request $request): JsonResponse
     {
         try {
-            $results = (new OrderService($store))->import($request->input('orders'), $request->input('wc_update_status'));
+            $actorId = getAccountUser()?->id;
+            $results = \App\Services\Notifications\OrderNotificationContext::batch(
+                function () use ($store, $request) {
+                    $imported = (new OrderService($store))->import($request->input('orders'), $request->input('wc_update_status'));
+                    foreach ($imported as $item) {
+                        if (($item['success'] ?? false) && ! empty($item['system_order_id'])) {
+                            \App\Services\Notifications\OrderNotificationContext::recordExternalOrderCreated(
+                                orderId: (int) $item['system_order_id'],
+                                accountId: (int) $store->account_id,
+                                sourceKey: 'woocommerce',
+                                sourceLabel: $store->name ?: 'WooCommerce',
+                            );
+                        }
+                    }
+
+                    return $imported;
+                },
+                excludeActorId: $actorId ? (int) $actorId : null,
+                external: false,
+                source: 'woocommerce',
+            );
         } catch (\Throwable $e) {
             Log::error('WooCommerce import: ' . $e->getMessage());
 

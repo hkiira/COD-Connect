@@ -263,65 +263,67 @@ class AfraOperationsService
             throw new AfraException('Certaines commandes ne sont plus à payer (déjà payées ou introuvables). Recommencez le rapprochement.');
         }
 
-        $actorId = getAccountUser()->id;
+        $actorId = getAccountUser()?->id;
 
-        foreach ($orders as $order) {
-            $line = $lineMap->get($order->id);
+        return \App\Services\Notifications\OrderNotificationContext::batch(function () use ($orders, $lineMap, $actorId, $file, $warehouseId, $title, $fees, $received) {
+            foreach ($orders as $order) {
+                $line = $lineMap->get($order->id);
 
-            // 1. If user opted to update order price to the PDF Total
-            if (!empty($line['update_price']) && isset($line['new_price'])) {
-                $newPrice = (float) $line['new_price'];
-                $oldAmount = $this->amount($order);
-                if (abs($oldAmount - $newPrice) > 0.01) {
-                    $pvas = $order->activePvas;
-                    $pvaTotal = $order->calculateActivePvasTotalValue();
-                    if ($pvas->isNotEmpty()) {
-                        if ($pvaTotal > 0) {
-                            $scale = $newPrice / $pvaTotal;
-                            foreach ($pvas as $pva) {
-                                $pva->pivot->price = round($pva->pivot->price * $scale, 2);
-                                $pva->pivot->save();
+                // 1. If user opted to update order price to the PDF Total
+                if (!empty($line['update_price']) && isset($line['new_price'])) {
+                    $newPrice = (float) $line['new_price'];
+                    $oldAmount = $this->amount($order);
+                    if (abs($oldAmount - $newPrice) > 0.01) {
+                        $pvas = $order->activePvas;
+                        $pvaTotal = $order->calculateActivePvasTotalValue();
+                        if ($pvas->isNotEmpty()) {
+                            if ($pvaTotal > 0) {
+                                $scale = $newPrice / $pvaTotal;
+                                foreach ($pvas as $pva) {
+                                    $pva->pivot->price = round($pva->pivot->price * $scale, 2);
+                                    $pva->pivot->save();
+                                }
+                            } else {
+                                $first = $pvas->first();
+                                $first->pivot->price = $newPrice;
+                                $first->pivot->save();
                             }
-                        } else {
-                            $first = $pvas->first();
-                            $first->pivot->price = $newPrice;
-                            $first->pivot->save();
                         }
+                        $order->update(['discount' => 0]);
+
+                        OrderComment::create([
+                            'order_id'        => $order->id,
+                            'account_user_id' => $actorId,
+                            'order_status_id' => $order->order_status_id,
+                            'title'           => "Prix actualisé via Facture Afra ({$oldAmount} DH -> {$newPrice} DH)",
+                        ]);
                     }
-                    $order->update(['discount' => 0]);
+                }
+
+                // 2. If order is not yet Livré, auto transition to DELIVERED_STATUS so createSlip can mark it Paid
+                if ((int) $order->order_status_id !== AfraShippingService::DELIVERED_STATUS) {
+                    $oldStatus = $order->order_status_id;
+                    $order->update(['order_status_id' => AfraShippingService::DELIVERED_STATUS]);
+                    $order->orderPvas()->where('order_status_id', $oldStatus)->update(['order_status_id' => AfraShippingService::DELIVERED_STATUS]);
 
                     OrderComment::create([
                         'order_id'        => $order->id,
                         'account_user_id' => $actorId,
-                        'order_status_id' => $order->order_status_id,
-                        'title'           => "Prix actualisé via Facture Afra ({$oldAmount} DH -> {$newPrice} DH)",
+                        'order_status_id' => AfraShippingService::DELIVERED_STATUS,
+                        'title'           => 'Marqué Livré via Facture Afra (Livraison > 0)',
                     ]);
                 }
             }
 
-            // 2. If order is not yet Livré, auto transition to DELIVERED_STATUS so createSlip can mark it Paid
-            if ((int) $order->order_status_id !== AfraShippingService::DELIVERED_STATUS) {
-                $oldStatus = $order->order_status_id;
-                $order->update(['order_status_id' => AfraShippingService::DELIVERED_STATUS]);
-                $order->orderPvas()->where('order_status_id', $oldStatus)->update(['order_status_id' => AfraShippingService::DELIVERED_STATUS]);
-
-                OrderComment::create([
-                    'order_id'        => $order->id,
-                    'account_user_id' => $actorId,
-                    'order_status_id' => AfraShippingService::DELIVERED_STATUS,
-                    'title'           => 'Marqué Livré via Facture Afra (Livraison > 0)',
-                ]);
+            $documentPath = null;
+            if ($file && $file->isValid()) {
+                $documentPath = $file->store('shipments/invoices', 'public');
             }
-        }
 
-        $documentPath = null;
-        if ($file && $file->isValid()) {
-            $documentPath = $file->store('shipments/invoices', 'public');
-        }
-
-        return $this->createSlip(self::SLIP_PAYMENT, $warehouseId, $title ?: 'Paiement Afra '.now()->format('d/m/Y'),
-            $orders->map(fn ($o) => ['id' => $o->id, 'carrier_price' => $fees[$o->id]])->values()->all(),
-            $received, $orders->count(), $documentPath);
+            return $this->createSlip(self::SLIP_PAYMENT, $warehouseId, $title ?: 'Paiement Afra '.now()->format('d/m/Y'),
+                $orders->map(fn ($o) => ['id' => $o->id, 'carrier_price' => $fees[$o->id]])->values()->all(),
+                $received, $orders->count(), $documentPath);
+        }, excludeActorId: $actorId ? (int) $actorId : null, external: false);
     }
 
     /** City id → our Afra fee: the account's special price, else the carrier's default price. */

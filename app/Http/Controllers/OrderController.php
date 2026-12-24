@@ -1895,7 +1895,9 @@ class OrderController extends Controller
         $afterCommit = [];
 
         // One transaction for the whole batch: a failure halfway must not leave an order half updated.
-        $orders = DB::transaction(fn () => collect($requests->except('_method'))->map(function ($request, $orderIndex) use ($productsToActive, $local, &$afraSync, &$afterCommit) {
+        $actorId = getAccountUser()?->id;
+        $orders = \App\Services\Notifications\OrderNotificationContext::batch(
+            fn () => DB::transaction(fn () => collect($requests->except('_method'))->map(function ($request, $orderIndex) use ($productsToActive, $local, &$afraSync, &$afterCommit) {
             $comment = null;
             //récupérer la commande a modifier
             $order = Order::find($request['id']);
@@ -2109,7 +2111,10 @@ class OrderController extends Controller
             if ($local == 2)
                 return $order;
             return $order;
-        }));
+        })),
+            excludeActorId: $actorId ? (int) $actorId : null,
+            external: false,
+        );
 
         // Run the Afra calls after the outermost transaction commits. When update() is itself part of
         // a bigger transaction (pickups, shipments) they wait for that commit, and their outcome
@@ -2270,7 +2275,9 @@ class OrderController extends Controller
         }
 
         try {
-            $result = DB::transaction(function () use ($request, $asked, $exchangeItems, $originalIds) {
+            $actorId = getAccountUser()?->id;
+            $result = \App\Services\Notifications\OrderNotificationContext::batch(
+                fn () => DB::transaction(function () use ($request, $asked, $exchangeItems, $originalIds) {
                 $accountUser = getAccountUser();
                 $accountId = $accountUser->account_id;
 
@@ -2435,7 +2442,10 @@ class OrderController extends Controller
                     'to_collect' => $toCollect,
                     'refund_due' => $refundDue,
                 ];
-            });
+            }),
+                excludeActorId: $actorId ? (int) $actorId : null,
+                external: false,
+            );
 
             return response()->json([
                 'statut' => 1,
@@ -2579,7 +2589,9 @@ class OrderController extends Controller
         }
 
         try {
-            $response = DB::transaction(function () use ($inTransitOrderId, $newOrderId) {
+            $actorId = getAccountUser()?->id;
+            $response = \App\Services\Notifications\OrderNotificationContext::batch(
+                fn () => DB::transaction(function () use ($inTransitOrderId, $newOrderId) {
                 // Lock the two order records to prevent any other processes from changing them during the swap.
                 // Only the account's own orders can be swapped.
                 $accountId = getAccountUser()->account_id;
@@ -2647,7 +2659,10 @@ class OrderController extends Controller
                     ],
                     'message' => 'Delivery has been successfully swapped.'
                 ];
-            });
+            }),
+                excludeActorId: $actorId ? (int) $actorId : null,
+                external: false,
+            );
 
             // The Afra parcel now carries the new order: send Afra its products and amount.
             $swapped = Order::find($newOrderId);

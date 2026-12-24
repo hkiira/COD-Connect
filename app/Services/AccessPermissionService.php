@@ -179,6 +179,260 @@ class AccessPermissionService
         return $query->exists();
     }
 
+    /**
+     * Batch-resolve effective permission names, admin flags, and manager flags for a set of
+     * memberships belonging to a single account in a constant O(1) number of SQL queries.
+     *
+     * Mirrors permissionNamesFor() + isAdmin() semantics identically while avoiding per-user N+1 queries.
+     *
+     * @param  Collection<int, AccountUser>|array<int, AccountUser>  $accountUsers
+     * @return array{
+     *   permissions: array<int, array<int, string>>,
+     *   admins: array<int, bool>,
+     *   managers: array<int, bool>
+     * }
+     */
+    public function batchAccessForAccountUsers(int $accountId, Collection|array $accountUsers): array
+    {
+        $adminRoleNames = ['admin', 'administrateur', 'adminss', 'super-admin', 'super admin', 'owner'];
+        $adminProfiles = ['admin', 'super_admin'];
+
+        $permissions = [];
+        $admins = [];
+        $managers = [];
+        $activeIds = [];
+
+        foreach ($accountUsers as $au) {
+            $id = (int) $au->id;
+            $permissions[$id] = [];
+            $admins[$id] = false;
+            $managers[$id] = false;
+
+            if ((int) $au->statut === 1 && (int) $au->account_id === $accountId) {
+                $activeIds[] = $id;
+            }
+        }
+
+        $activeIds = array_values(array_unique($activeIds));
+        if ($activeIds === []) {
+            return [
+                'permissions' => $permissions,
+                'admins' => $admins,
+                'managers' => $managers,
+            ];
+        }
+
+        $permissionTable = config('permission.table_names.permissions', 'permissions');
+        $roleTable = config('permission.table_names.roles', 'roles');
+        $rolePermissionTable = config('permission.table_names.role_has_permissions', 'role_has_permissions');
+        $modelRoleTable = config('permission.table_names.model_has_roles', 'model_has_roles');
+        $modelPermissionTable = config('permission.table_names.model_has_permissions', 'model_has_permissions');
+        $hasAccessProfile = Schema::hasColumn($roleTable, 'access_profile');
+        $hasAutoSync = Schema::hasColumn($roleTable, 'auto_sync_permissions');
+        $hasOverrides = Schema::hasTable('access_permission_overrides');
+
+        // 1. All active API permissions (1 query)
+        $activePermissions = DB::table($permissionTable)
+            ->where('guard_name', 'api')
+            ->where(fn ($query) => $query->whereNull($permissionTable . '.statut')->orWhere($permissionTable . '.statut', 1))
+            ->pluck('name', 'id');
+        $allActivePermissionNames = $activePermissions->values()->all();
+
+        // 2. All direct user roles + inherited account-level admin roles (1 query)
+        $roleColumns = [
+            $modelRoleTable . '.model_type',
+            $modelRoleTable . '.model_id',
+            $roleTable . '.id as role_id',
+            $roleTable . '.name',
+        ];
+        if ($hasAccessProfile) {
+            $roleColumns[] = $roleTable . '.access_profile';
+        }
+        if ($hasAutoSync) {
+            $roleColumns[] = $roleTable . '.auto_sync_permissions';
+        }
+
+        $roleAssignments = DB::table($modelRoleTable)
+            ->join($roleTable, $roleTable . '.id', '=', $modelRoleTable . '.role_id')
+            ->where(function ($query) use ($modelRoleTable, $roleTable, $activeIds, $accountId, $hasAutoSync, $hasAccessProfile, $adminRoleNames, $adminProfiles) {
+                $query->where(function ($nested) use ($modelRoleTable, $activeIds) {
+                    $nested->where($modelRoleTable . '.model_type', AccountUser::class)
+                        ->whereIn($modelRoleTable . '.model_id', $activeIds);
+                })->orWhere(function ($nested) use ($modelRoleTable, $roleTable, $accountId, $hasAutoSync, $hasAccessProfile, $adminRoleNames, $adminProfiles) {
+                    $nested->where($modelRoleTable . '.model_type', Account::class)
+                        ->where($modelRoleTable . '.model_id', $accountId)
+                        ->where(function ($role) use ($roleTable, $hasAutoSync, $hasAccessProfile, $adminRoleNames, $adminProfiles) {
+                            if ($hasAutoSync) {
+                                $role->where($roleTable . '.auto_sync_permissions', 1);
+                            }
+                            $role->where(function ($names) use ($roleTable, $hasAccessProfile, $adminRoleNames, $adminProfiles) {
+                                $names->whereIn(DB::raw('LOWER(' . $roleTable . '.name)'), $adminRoleNames);
+                                if ($hasAccessProfile) {
+                                    $names->orWhereIn($roleTable . '.access_profile', $adminProfiles);
+                                }
+                            });
+                        });
+                });
+            })
+            ->where($roleTable . '.guard_name', 'api')
+            ->where(fn ($query) => $query->whereNull($roleTable . '.statut')->orWhere($roleTable . '.statut', 1))
+            ->get($roleColumns);
+
+        $accountRoles = [];
+        $userRolesByAuId = [];
+        $allRoleIds = [];
+
+        foreach ($roleAssignments as $row) {
+            $roleId = (int) $row->role_id;
+            $allRoleIds[$roleId] = $roleId;
+
+            if ($row->model_type === Account::class) {
+                $accountRoles[$roleId] = $row;
+            } elseif ($row->model_type === AccountUser::class) {
+                $userRolesByAuId[(int) $row->model_id][$roleId] = $row;
+            }
+        }
+
+        // 3. Permissions granted via roles (1 query)
+        $rolePermissionsByRoleId = [];
+        if ($allRoleIds !== [] && $activePermissions->isNotEmpty()) {
+            $rolePermRows = DB::table($rolePermissionTable)
+                ->whereIn('role_id', array_values($allRoleIds))
+                ->whereIn('permission_id', $activePermissions->keys())
+                ->get(['role_id', 'permission_id']);
+
+            foreach ($rolePermRows as $row) {
+                $permName = $activePermissions->get($row->permission_id);
+                if ($permName) {
+                    $rolePermissionsByRoleId[(int) $row->role_id][] = (string) $permName;
+                }
+            }
+        }
+
+        // 4. Direct permissions assigned to memberships (1 query)
+        $directPermissionsByAuId = [];
+        $directRows = DB::table($modelPermissionTable)
+            ->join($permissionTable, $permissionTable . '.id', '=', $modelPermissionTable . '.permission_id')
+            ->where($modelPermissionTable . '.model_type', AccountUser::class)
+            ->whereIn($modelPermissionTable . '.model_id', $activeIds)
+            ->where($permissionTable . '.guard_name', 'api')
+            ->where(fn ($query) => $query->whereNull($permissionTable . '.statut')->orWhere($permissionTable . '.statut', 1))
+            ->get([$modelPermissionTable . '.model_id', $permissionTable . '.name']);
+
+        foreach ($directRows as $row) {
+            $directPermissionsByAuId[(int) $row->model_id][] = (string) $row->name;
+        }
+
+        // 5. Explicit allow & deny overrides in effect right now (1 query)
+        $allowOverridesByAuId = [];
+        $denyOverridesByAuId = [];
+        if ($hasOverrides) {
+            $now = now();
+            $overrideRows = DB::table('access_permission_overrides as override')
+                ->join($permissionTable, $permissionTable . '.id', '=', 'override.permission_id')
+                ->whereIn('override.account_user_id', $activeIds)
+                ->whereIn('override.effect', ['allow', 'deny'])
+                ->where(fn ($query) => $query->whereNull('override.starts_at')->orWhere('override.starts_at', '<=', $now))
+                ->where(fn ($query) => $query->whereNull('override.ends_at')->orWhere('override.ends_at', '>=', $now))
+                ->get(['override.account_user_id', 'override.effect', $permissionTable . '.name']);
+
+            foreach ($overrideRows as $row) {
+                $auId = (int) $row->account_user_id;
+                if ($row->effect === 'allow') {
+                    $allowOverridesByAuId[$auId][] = (string) $row->name;
+                } elseif ($row->effect === 'deny') {
+                    $denyOverridesByAuId[$auId][] = (string) $row->name;
+                }
+            }
+        }
+
+        $profilesConfig = $this->profiles();
+
+        foreach ($activeIds as $auId) {
+            $directRoles = $userRolesByAuId[$auId] ?? [];
+            $rolesForUser = $directRoles + $accountRoles;
+
+            $automaticRoles = array_filter(
+                $rolesForUser,
+                fn ($role) => ! $hasAutoSync || (bool) ($role->auto_sync_permissions ?? false)
+            );
+
+            $isAdmin = false;
+            foreach ($automaticRoles as $role) {
+                $normalizedName = $this->normalize((string) $role->name);
+                if (
+                    in_array($normalizedName, $adminRoleNames, true)
+                    || ($hasAccessProfile && in_array((string) ($role->access_profile ?? ''), $adminProfiles, true))
+                ) {
+                    $isAdmin = true;
+                    break;
+                }
+            }
+
+            $isManager = false;
+            foreach ($directRoles as $role) {
+                if (
+                    Str::lower((string) $role->name) === 'manager'
+                    || ($hasAccessProfile && (string) ($role->access_profile ?? '') === 'manager')
+                ) {
+                    $isManager = true;
+                    break;
+                }
+            }
+
+            $admins[$auId] = $isAdmin;
+            $managers[$auId] = $isManager;
+
+            if ($isAdmin) {
+                $grants = $allActivePermissionNames;
+            } else {
+                $grants = $directPermissionsByAuId[$auId] ?? [];
+
+                foreach ($rolesForUser as $roleId => $role) {
+                    if (! empty($rolePermissionsByRoleId[$roleId])) {
+                        array_push($grants, ...$rolePermissionsByRoleId[$roleId]);
+                    }
+                }
+
+                $profileKeys = [];
+                foreach ($automaticRoles as $role) {
+                    $profileKey = ($hasAccessProfile && ! empty($role->access_profile))
+                        ? (string) $role->access_profile
+                        : $this->profileKeyForName((string) $role->name);
+                    if ($profileKey !== null && $profileKey !== '') {
+                        $profileKeys[$profileKey] = true;
+                    }
+                }
+
+                foreach (array_keys($profileKeys) as $profileKey) {
+                    $configured = $profilesConfig[$profileKey]['permissions'] ?? [];
+                    if (in_array('*', $configured, true)) {
+                        array_push($grants, ...$allActivePermissionNames);
+                    } elseif ($configured !== []) {
+                        array_push($grants, ...$configured);
+                    }
+                }
+            }
+
+            if (! empty($allowOverridesByAuId[$auId])) {
+                array_push($grants, ...$allowOverridesByAuId[$auId]);
+            }
+
+            $denies = $denyOverridesByAuId[$auId] ?? [];
+            if ($denies !== []) {
+                $grants = array_diff($grants, $denies);
+            }
+
+            $permissions[$auId] = array_values(array_unique(array_filter($grants)));
+        }
+
+        return [
+            'permissions' => $permissions,
+            'admins' => $admins,
+            'managers' => $managers,
+        ];
+    }
+
     public function effectiveAccess(AccountUser $accountUser): array
     {
         $names = $this->permissionNamesFor($accountUser);

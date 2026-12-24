@@ -65,6 +65,9 @@ class Kernel extends ConsoleKernel
         // from the scheduler. A run started from the app begins within the minute.
         $schedule->command('queue:work database --queue=afra --stop-when-empty --max-time=55 --tries=1')
             ->everyMinute()->withoutOverlapping(10)->runInBackground();
+
+        // Automatically prune notifications older than 90 days.
+        $schedule->command('notifications:prune --days=90')->dailyAt('03:30')->withoutOverlapping();
     }
 
     /**

@@ -251,4 +251,14 @@ class AccountUser extends Model
         return $this->belongsToMany(Warehouse::class, 'warehouse_user')
             ->wherePivotIn('statut', [1]);
     }
+
+    public function notificationPreference()
+    {
+        return $this->hasOne(NotificationPreference::class);
+    }
+
+    public function pushTokens()
+    {
+        return $this->hasMany(NotificationPushToken::class);
+    }
 }

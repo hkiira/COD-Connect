@@ -294,54 +294,71 @@ class OrderImportService
         }
 
         $forceIds = array_map('intval', $forceRowIds);
-        $created = [];
-        $skipped = [];
-        $failed = [];
+        $actorId = getAccountUser()?->id;
+        $sourceKey = (string) ($batch->source ?: 'excel');
+        $sourceLabel = $sourceKey === 'tiktok' ? 'TikTok' : 'Excel';
 
-        foreach ($query->get() as $row) {
-            if ($row->order_id || $row->status === OrderImportRow::STATUS_CREATED) {
-                $skipped[] = ['row_id' => $row->id, 'reason' => 'already_created', 'order_id' => $row->order_id];
-                continue;
-            }
+        return \App\Services\Notifications\OrderNotificationContext::batch(
+            function () use ($batch, $query, $forceIds, $forceAll, $sourceKey, $sourceLabel) {
+                $created = [];
+                $skipped = [];
+                $failed = [];
 
-            $force = $forceAll || in_array((int) $row->id, $forceIds, true);
-            if ($row->status === OrderImportRow::STATUS_DUPLICATE && !$force) {
-                $skipped[] = ['row_id' => $row->id, 'reason' => 'duplicate', 'errors' => $row->errors ?? []];
-                continue;
-            }
-            if ($row->status !== OrderImportRow::STATUS_READY && $row->status !== OrderImportRow::STATUS_DUPLICATE) {
-                $failed[] = ['row_id' => $row->id, 'reason' => 'not_ready', 'errors' => $row->errors ?? []];
-                continue;
-            }
+                foreach ($query->get() as $row) {
+                    if ($row->order_id || $row->status === OrderImportRow::STATUS_CREATED) {
+                        $skipped[] = ['row_id' => $row->id, 'reason' => 'already_created', 'order_id' => $row->order_id];
+                        continue;
+                    }
 
-            try {
-                $orderId = $this->createOrderForRow($batch, $row, $force);
-                $row->update([
-                    'status' => OrderImportRow::STATUS_CREATED,
-                    'order_id' => $orderId,
-                    'errors' => null,
-                ]);
-                $created[] = ['row_id' => $row->id, 'order_id' => $orderId];
-            } catch (Throwable $exception) {
-                $errors = [['code' => 'create_failed', 'message' => $exception->getMessage()]];
-                $row->update(['status' => OrderImportRow::STATUS_ERROR, 'errors' => $errors]);
-                $failed[] = ['row_id' => $row->id, 'reason' => 'create_failed', 'errors' => $errors];
-            }
-        }
+                    $force = $forceAll || in_array((int) $row->id, $forceIds, true);
+                    if ($row->status === OrderImportRow::STATUS_DUPLICATE && !$force) {
+                        $skipped[] = ['row_id' => $row->id, 'reason' => 'duplicate', 'errors' => $row->errors ?? []];
+                        continue;
+                    }
+                    if ($row->status !== OrderImportRow::STATUS_READY && $row->status !== OrderImportRow::STATUS_DUPLICATE) {
+                        $failed[] = ['row_id' => $row->id, 'reason' => 'not_ready', 'errors' => $row->errors ?? []];
+                        continue;
+                    }
 
-        $this->refreshBatchStatus($batch);
+                    try {
+                        $orderId = $this->createOrderForRow($batch, $row, $force);
+                        $row->update([
+                            'status' => OrderImportRow::STATUS_CREATED,
+                            'order_id' => $orderId,
+                            'errors' => null,
+                        ]);
+                        $created[] = ['row_id' => $row->id, 'order_id' => $orderId];
+                        \App\Services\Notifications\OrderNotificationContext::recordExternalOrderCreated(
+                            orderId: (int) $orderId,
+                            accountId: (int) $batch->account_id,
+                            sourceKey: $sourceKey,
+                            sourceLabel: $sourceLabel,
+                        );
+                    } catch (Throwable $exception) {
+                        $errors = [['code' => 'create_failed', 'message' => $exception->getMessage()]];
+                        $row->update(['status' => OrderImportRow::STATUS_ERROR, 'errors' => $errors]);
+                        $failed[] = ['row_id' => $row->id, 'reason' => 'create_failed', 'errors' => $errors];
+                    }
+                }
 
-        return [
-            'created' => $created,
-            'skipped' => $skipped,
-            'failed' => $failed,
-            'counts' => [
-                'created' => count($created),
-                'skipped' => count($skipped),
-                'failed' => count($failed),
-            ],
-            'batch' => $batch->fresh(['rows']),
-        ];
+                $this->refreshBatchStatus($batch);
+
+                return [
+                    'created' => $created,
+                    'skipped' => $skipped,
+                    'failed' => $failed,
+                    'counts' => [
+                        'created' => count($created),
+                        'skipped' => count($skipped),
+                        'failed' => count($failed),
+                    ],
+                    'batch' => $batch->fresh(['rows']),
+                ];
+            },
+            excludeActorId: $actorId ? (int) $actorId : null,
+            external: false,
+            source: $sourceKey,
+        );
     }
 
     public function batchPayload(OrderImportBatch $batch, mixed $paginator = null): array

@@ -468,6 +468,11 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
     Route::post('afra-shipping/cities/changes/{id}/apply-price', [AfraShippingController::class, 'applyCityPrice']);
 
     Route::get('notifications', [\App\Http\Controllers\NotificationController::class, 'index']);
+    Route::get('notifications/poll', [\App\Http\Controllers\NotificationController::class, 'poll']);
+    Route::get('notifications/preferences', [\App\Http\Controllers\NotificationController::class, 'preferences']);
+    Route::put('notifications/preferences', [\App\Http\Controllers\NotificationController::class, 'updatePreferences']);
+    Route::post('notifications/push-tokens', [\App\Http\Controllers\NotificationController::class, 'registerPushToken']);
+    Route::delete('notifications/push-tokens', [\App\Http\Controllers\NotificationController::class, 'unregisterPushToken']);
     Route::post('notifications/read-all', [\App\Http\Controllers\NotificationController::class, 'markAllRead']);
     Route::post('notifications/{id}/read', [\App\Http\Controllers\NotificationController::class, 'markRead']);
     Route::get('afra-shipping/statuses', [AfraShippingController::class, 'statuses']);

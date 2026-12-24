@@ -6,11 +6,36 @@ namespace App\Listeners;
 
 use App\Events\AsapDeliveryStatusUpdated;
 use App\Models\Order;
-use App\Models\OrderStatus;
+use App\Models\OrderStatus as OrderStatusModel;
+use App\Services\Notifications\OrderNotificationContext;
+use App\Support\Orders\OrderStatus;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
 
 class HandleAsapDeliveryStatusUpdated
 {
+    /**
+     * Canonical mapping from normalized (ASCII lowercase) ASAP Delivery webhook states
+     * to `order_statuses.id`. Avoids fragile lookups against `order_statuses.title`,
+     * which can contain legacy mojibake encodings in production databases.
+     *
+     * @var array<string, int>
+     */
+    private const CANONICAL_STATUS_IDS = [
+        'en attente de ramassage' => OrderStatus::PENDING,
+        'livre' => OrderStatus::DELIVERED,
+        'livree' => OrderStatus::DELIVERED,
+        'livre (paye)' => OrderStatus::DELIVERED,
+        'annule' => OrderStatus::CANCELLED,
+        'annulee' => OrderStatus::CANCELLED,
+        'refuse' => OrderStatus::ABANDONED,
+        'refusee' => OrderStatus::ABANDONED,
+        'reporte' => OrderStatus::IN_TROUBLE,
+        'reportee' => OrderStatus::IN_TROUBLE,
+        'programme' => OrderStatus::IN_PREPARATION,
+        'programmee' => OrderStatus::IN_PREPARATION,
+    ];
+
     public function handle(AsapDeliveryStatusUpdated $event): void
     {
         $order = Order::where('code', $event->code)
@@ -25,27 +50,16 @@ class HandleAsapDeliveryStatusUpdated
             return;
         }
 
-        $statusMap = [
-            'En attente de ramassage' => 'En Attente',
-            'Livré' => 'Livrée',
-            'Annulé' => 'Annulée',
-            'Refusé' => 'Abandonnée',
-            'Reporté' => 'En souffrance',
-            'Programmé' => 'En préparation',
-        ];
-
         $state = trim($event->state);
-        $mappedTitle = $statusMap[$state] ?? $state;
+        $statusId = $this->resolveStatusId($state);
 
-        $orderStatus = OrderStatus::where('title', $mappedTitle)->first();
-
-        if ($orderStatus) {
-            $order->order_status_id = $orderStatus->id;
+        if ($statusId !== null) {
+            $order->order_status_id = $statusId;
         }
 
         $order->note = $this->appendDeliveryNote($order->note, $event);
 
-        if (! $orderStatus) {
+        if ($statusId === null) {
             $order->meta = $this->mergeMeta($order->meta, [
                 'asap_delivery_state' => $state,
                 'asap_delivery_note' => $event->note,
@@ -53,7 +67,25 @@ class HandleAsapDeliveryStatusUpdated
             ]);
         }
 
-        $order->save();
+        OrderNotificationContext::asExternal(function () use ($order) {
+            $order->save();
+        }, 'asap');
+    }
+
+    private function resolveStatusId(string $state): ?int
+    {
+        if ($state === '') {
+            return null;
+        }
+
+        $normalized = Str::lower(Str::ascii($state));
+        if (isset(self::CANONICAL_STATUS_IDS[$normalized])) {
+            return self::CANONICAL_STATUS_IDS[$normalized];
+        }
+
+        $fallbackStatus = OrderStatusModel::where('title', $state)->first();
+
+        return $fallbackStatus ? (int) $fallbackStatus->id : null;
     }
 
     private function appendDeliveryNote(?string $existingNote, AsapDeliveryStatusUpdated $event): string

@@ -665,6 +665,13 @@ class AfraShippingService
      */
     public function syncStatuses(AfraSyncRun $run): void
     {
+        \App\Services\Notifications\OrderNotificationContext::asExternal(function () use ($run) {
+            $this->runSyncStatuses($run);
+        }, 'afra');
+    }
+
+    private function runSyncStatuses(AfraSyncRun $run): void
+    {
         $accountId = (int) $run->account_id;
         $client = $this->client($accountId);
 

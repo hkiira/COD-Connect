@@ -172,35 +172,37 @@ class ScrapController extends Controller
             };
 
             $importedData = Excel::toCollection($import, $file)->first();
-            foreach ($importedData as $item) {
-                $order = Order::where("code", $item[3])->whereNull('shipment_id')->first();
-                if (!$order)
-                    continue;
-                $id = 64;
-                switch ($item[1]) {
-                    case 'Livré':
-                        $id = 25;
-                        break;
-                    case 'Annuler':
-                        $id = 33;
-                        break;
-                    default:
-                        $id = 64;
-                        break;
-                }
+            \App\Services\Notifications\OrderNotificationContext::asExternal(function () use ($importedData) {
+                foreach ($importedData as $item) {
+                    $order = Order::where("code", $item[3])->whereNull('shipment_id')->first();
+                    if (!$order)
+                        continue;
+                    $id = 64;
+                    switch ($item[1]) {
+                        case 'Livré':
+                            $id = 25;
+                            break;
+                        case 'Annuler':
+                            $id = 33;
+                            break;
+                        default:
+                            $id = 64;
+                            break;
+                    }
 
-                $orderData = [
-                    [
-                        "id" => $order->id,
-                        'shipping_code' => $item[2],
-                        "comment" => [
-                            "id" => $id,
-                            "title" => $item[1]
+                    $orderData = [
+                        [
+                            "id" => $order->id,
+                            'shipping_code' => $item[2],
+                            "comment" => [
+                                "id" => $id,
+                                "title" => $item[1]
+                            ]
                         ]
-                    ]
-                ];
-                OrderController::update(new Request($orderData));
-            }
+                    ];
+                    OrderController::update(new Request($orderData));
+                }
+            }, 'carrier');
             return response()->json([
                 'success' => true,
                 'message' => 'File imported successfully',
@@ -739,6 +741,7 @@ class ScrapController extends Controller
 
         $totalOrders = $ordersQuery->count();
 
+        \App\Services\Notifications\OrderNotificationContext::asExternal(function () use ($ordersQuery, $chunkSize, &$updatedCount) {
         $ordersQuery->chunkById($chunkSize, function ($orders) use (&$updatedCount) {
             $orderData = [];
             foreach ($orders as $order) {
@@ -875,6 +878,7 @@ class ScrapController extends Controller
                 OrderController::update(new Request($orderData), $local = 2);
             }
         });
+        }, 'asap');
 
         return [
             'success' => true,
