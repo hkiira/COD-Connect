@@ -32,8 +32,24 @@ class ExpenseController extends Controller
         if ($request->filled('statut')) {
             $query->where('statut', (int) $request->input('statut'));
         }
+        if ($request->filled('search')) {
+            $term = trim((string) $request->input('search'));
+            if ($term !== '') {
+                $like = '%' . str_replace(['%', '_'], ['\\%', '\\_'], $term) . '%';
+                $query->where(function ($sub) use ($like) {
+                    $sub->where('code', 'like', $like)
+                        ->orWhere('description', 'like', $like)
+                        ->orWhereHas('expenseType', fn ($typeQuery) => $typeQuery->where('title', 'like', $like));
+                });
+            }
+        }
 
-        $paginator = $query->paginate((int) $request->input('per_page', 25));
+        $perPage = min(100, max(1, (int) $request->input('per_page', $request->input('pagination.per_page', 25))));
+        $page = $request->has('page')
+            ? max(1, (int) $request->input('page'))
+            : max(1, (int) $request->input('pagination.current_page', 0) + 1);
+
+        $paginator = $query->paginate($perPage, ['*'], 'page', $page);
         $paginator->through(fn (Expense $expense) => $this->format($expense));
 
         return response()->json(['statut' => 1, 'data' => $paginator]);

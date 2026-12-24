@@ -267,4 +267,169 @@ class AccessControlTest extends TestCase
         $this->assertSame('payments.settle', $service->routePermission('api/payments/{id}/settlements', 'POST'));
         $this->assertSame('payments.reverse', $service->routePermission('api/payments/{id}', 'DELETE'));
     }
+
+    public function test_operational_order_roles_can_access_workflow_actions_without_403(): void
+    {
+        $service = app(\App\Services\AccessPermissionService::class);
+        $service->ensureCatalog();
+
+        $this->assertSame(['orders.view'], $service->routePermissions('api/orders/customer-trust', 'POST'));
+        $this->assertSame(['orders.view'], $service->routePermissions('api/orders/count-by-phones', 'POST'));
+        $this->assertContains('orders.confirm', $service->routePermissions('api/orders/queue/next', 'POST'));
+        $this->assertContains('orders.confirm', $service->routePermissions('api/orders/123/release', 'POST'));
+        $this->assertSame(['orders.assign'], $service->routePermissions('api/orders/assign', 'POST'));
+        $this->assertSame(['orders.edit'], $service->routePermissions('api/orders/123', 'DELETE'));
+        $this->assertSame(['orders.edit'], $service->routePermissions('api/orders/123', 'delete'));
+
+        foreach (['orders.confirm', 'orders.prepare', 'orders.track', 'orders.recover', 'orders.edit'] as $perm) {
+            $this->assertContains($perm, $service->routePermissions('api/orders/123', 'PUT'));
+            $this->assertContains($perm, $service->routePermissions('api/orders/123', 'put'));
+        }
+
+        // Create a real confirmation_agent user and verify HTTP middleware behavior end-to-end
+        $confirmRole = $this->postJson('/api/access-control/roles', [
+            'name' => 'confirm-op-test-' . uniqid(),
+            'access_profile' => 'confirmation_agent',
+            'auto_sync_permissions' => true,
+        ])->assertCreated()->json('data');
+
+        $confirmMember = $this->postJson('/api/access-control/users', [
+            'name' => 'confirm-agent-' . uniqid(),
+            'firstname' => 'Confirm',
+            'lastname' => 'Agent',
+            'email' => 'confirm-agent-' . uniqid() . '@example.test',
+            'password' => 'password123',
+            'password_confirmation' => 'password123',
+            'statut' => 1,
+            'role_ids' => [$confirmRole['id']],
+            'permission_ids' => [],
+        ])->assertCreated()->json('data');
+
+        $confirmAccountUser = AccountUser::with('user')->findOrFail($confirmMember['id']);
+        Passport::actingAs($confirmAccountUser->user, [], 'api');
+        \App\Support\AccountContext::flush();
+
+        // Confirmation agent CAN call focus mode, release, customer-trust, and order update (not 403)
+        $this->postJson('/api/orders/queue/next')->assertOk();
+        $this->postJson('/api/orders/customer-trust', ['phones' => ['0600000000']])->assertOk();
+        $this->postJson('/api/orders/999999/release')->assertOk();
+        // Order 999999 fails validation (422), NOT 403
+        $this->putJson('/api/orders/999999', [['id' => 999999]])->assertStatus(422);
+
+        // Confirmation agent is STILL 403-blocked on assign and delete
+        $this->postJson('/api/orders/assign', ['ids' => [1], 'account_user_id' => $confirmAccountUser->id])->assertForbidden();
+        $this->deleteJson('/api/orders/999999')->assertForbidden();
+
+        // Assign admin role to setup actor so all built-in profiles (including recovery_agent & accountant) are assignable in test
+        $adminRole = Role::firstOrCreate(
+            ['name' => 'admin', 'guard_name' => 'api'],
+            ['statut' => 1, 'access_profile' => 'admin', 'auto_sync_permissions' => true]
+        );
+        DB::table('model_has_roles')->updateOrInsert([
+            'role_id' => $adminRole->id,
+            'model_type' => AccountUser::class,
+            'model_id' => $this->actor->id,
+        ], []);
+
+        // Restore setup actor to create remaining operational roles + negative-case accounts
+        Passport::actingAs($this->actor->user, [], 'api');
+        \App\Support\AccountContext::flush();
+
+        foreach (['preparation_agent', 'tracking_agent', 'recovery_agent'] as $profile) {
+            $opRole = $this->postJson('/api/access-control/roles', [
+                'name' => "{$profile}-op-" . uniqid(),
+                'access_profile' => $profile,
+                'auto_sync_permissions' => true,
+            ])->assertCreated()->json('data');
+
+            $opMember = $this->postJson('/api/access-control/users', [
+                'name' => "{$profile}-user-" . uniqid(),
+                'firstname' => 'Op',
+                'lastname' => $profile,
+                'email' => "{$profile}-" . uniqid() . '@example.test',
+                'password' => 'password123',
+                'password_confirmation' => 'password123',
+                'statut' => 1,
+                'role_ids' => [$opRole['id']],
+                'permission_ids' => [],
+            ])->assertCreated()->json('data');
+
+            $opAccountUser = AccountUser::with('user')->findOrFail($opMember['id']);
+            Passport::actingAs($opAccountUser->user, [], 'api');
+            \App\Support\AccountContext::flush();
+
+            // Operational role CAN read customer trust & update orders (validation 422, never 403)
+            $this->postJson('/api/orders/customer-trust', ['phones' => ['0600000000']])->assertOk();
+            $this->putJson('/api/orders/999999', [['id' => 999999]])->assertStatus(422);
+            // Operational role is STILL 403-blocked on assign, delete, and confirmation focus queue
+            $this->postJson('/api/orders/assign', ['ids' => [1], 'account_user_id' => $opAccountUser->id])->assertForbidden();
+            $this->deleteJson('/api/orders/999999')->assertForbidden();
+            $this->postJson('/api/orders/queue/next')->assertForbidden();
+
+            Passport::actingAs($this->actor->user, [], 'api');
+            \App\Support\AccountContext::flush();
+        }
+
+        // Accountant (finance only) is 403-blocked on ALL order workflow endpoints
+        $accRole = $this->postJson('/api/access-control/roles', [
+            'name' => 'accountant-op-' . uniqid(),
+            'access_profile' => 'accountant',
+            'auto_sync_permissions' => true,
+        ])->assertCreated()->json('data');
+
+        $accMember = $this->postJson('/api/access-control/users', [
+            'name' => 'accountant-user-' . uniqid(),
+            'firstname' => 'Acc',
+            'lastname' => 'User',
+            'email' => 'accountant-' . uniqid() . '@example.test',
+            'password' => 'password123',
+            'password_confirmation' => 'password123',
+            'statut' => 1,
+            'role_ids' => [$accRole['id']],
+            'permission_ids' => [],
+        ])->assertCreated()->json('data');
+
+        $accAccountUser = AccountUser::with('user')->findOrFail($accMember['id']);
+        Passport::actingAs($accAccountUser->user, [], 'api');
+        \App\Support\AccountContext::flush();
+
+        $this->postJson('/api/orders/customer-trust', ['phones' => ['0600000000']])->assertForbidden();
+        $this->putJson('/api/orders/999999', [['id' => 999999]])->assertForbidden();
+        $this->postJson('/api/orders/queue/next')->assertForbidden();
+
+        // View-only user (only workspace.view + orders.view) is STILL 403-blocked on PUT/DELETE/focus/assign
+        Passport::actingAs($this->actor->user, [], 'api');
+        \App\Support\AccountContext::flush();
+
+        $viewPermIds = Permission::where('guard_name', 'api')
+            ->whereIn('name', ['workspace.view', 'orders.view'])
+            ->pluck('id')
+            ->all();
+        $viewOnlyRole = $this->postJson('/api/access-control/roles', [
+            'name' => 'orders-view-only-' . uniqid(),
+            'auto_sync_permissions' => false,
+            'permission_ids' => $viewPermIds,
+        ])->assertCreated()->json('data');
+
+        $viewOnlyMember = $this->postJson('/api/access-control/users', [
+            'name' => 'view-only-' . uniqid(),
+            'firstname' => 'View',
+            'lastname' => 'Only',
+            'email' => 'view-only-' . uniqid() . '@example.test',
+            'password' => 'password123',
+            'password_confirmation' => 'password123',
+            'statut' => 1,
+            'role_ids' => [$viewOnlyRole['id']],
+            'permission_ids' => [],
+        ])->assertCreated()->json('data');
+
+        $viewOnlyAccountUser = AccountUser::with('user')->findOrFail($viewOnlyMember['id']);
+        Passport::actingAs($viewOnlyAccountUser->user, [], 'api');
+        \App\Support\AccountContext::flush();
+
+        $this->postJson('/api/orders/customer-trust', ['phones' => ['0600000000']])->assertOk();
+        $this->putJson('/api/orders/999999', [['id' => 999999]])->assertForbidden();
+        $this->postJson('/api/orders/queue/next')->assertForbidden();
+        $this->deleteJson('/api/orders/999999')->assertForbidden();
+    }
 }

@@ -19,11 +19,13 @@ class AccessPermissionMiddleware
             abort(403, 'Active account membership required.');
         }
 
-        $required ??= $this->accessPermissions->routePermission($request->path(), $request->method());
-        if (!$required && config('access_control.route_fallback', 'deny') === 'deny') {
+        $requiredList = $required !== null
+            ? array_values(array_filter(array_map('trim', explode('|', $required))))
+            : $this->accessPermissions->routePermissions($request->path(), $request->method());
+        if ($requiredList === [] && config('access_control.route_fallback', 'deny') === 'deny') {
             abort(403, 'This endpoint has no access rule yet.');
         }
-        if ($required && !$this->accessPermissions->can($actor, $required)) {
+        if ($requiredList !== [] && !$this->accessPermissions->canAny($actor, $requiredList)) {
             abort(403, 'You do not have permission to perform this action.');
         }
 
