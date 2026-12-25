@@ -18,6 +18,9 @@ use App\Support\Orders\OrderPayment;
 use App\Support\Orders\OrderStatus;
 use App\Models\OrderComment;
 use App\Models\WarehousePva;
+use App\Models\DefaultCarrier;
+use App\Services\AfraShippingClient;
+use App\Services\StockMovementService;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Validator;
@@ -339,15 +342,22 @@ class PickupController extends Controller
     {
         $request = collect($request->query())->toArray();
         $data = [];
+        $accountId = (int) getAccountUser()->account_id;
         $inactiveParams = (isset($request['orders']['inactive']) && is_array($request['orders']['inactive']))
             ? $request['orders']['inactive']
             : [];
+        $rawWarehouseId = $inactiveParams['warehouse'] ?? ($request['warehouse_id'] ?? null);
+        $fromWarehouseId = null;
+        if ($rawWarehouseId && Warehouse::where('id', (int) $rawWarehouseId)->where('account_id', $accountId)->exists()) {
+            $fromWarehouseId = app(StockMovementService::class)->resolveOperationalWarehouseId((int) $rawWarehouseId, $accountId, 1);
+        }
+
         $model = 'App\\Models\\Order';
         $inactiveParams['where'] = ['column' => 'pickup_id', 'value' => null];
         $inactiveParams['whereArray'] = ['column' => 'order_status_id', 'values' => [4]];
-        $inactiveParams['inAccount'] = ['account_id', getAccountUser()->account_id];
+        $inactiveParams['inAccount'] = ['account_id', $accountId];
         $datas = FilterController::searchs(new Request($inactiveParams), $model, ['id', 'code','shipping_code'], true, []);
-        $datas['data'] = collect($datas['data'])->map(function ($data) {
+        $datas['data'] = collect($datas['data'])->map(function ($data) use ($fromWarehouseId) {
             $orderData = $data->only('id', 'code', 'comment', 'order_id', 'pickup_id', 'order_status_id', 'created_at');
             /*$orderData['carriers'] = $data->city->activeCarriers->map(function ($carrier) {
                 return $carrier->only('id', 'title');
@@ -377,7 +387,8 @@ class PickupController extends Controller
                 return $address->only('id', 'title', 'city');
             });
             $total = 0;
-            $orderData['products'] = $data->productVariationAttributes->map(function ($pva) use (&$total) {
+            $hasOutOfStock = false;
+            $orderData['products'] = $data->productVariationAttributes->map(function ($pva) use (&$total, &$hasOutOfStock, $fromWarehouseId) {
                 $total += $pva->pivot->price * $pva->pivot->quantity;
                 $productInfo = [
                     'id' => $pva->id,
@@ -395,8 +406,23 @@ class PickupController extends Controller
                         ];
                     })
                 ];
+                if ($fromWarehouseId !== null) {
+                    $currentStock = (float) (WarehousePva::where([
+                        'warehouse_id' => $fromWarehouseId,
+                        'product_variation_attribute_id' => $pva->id,
+                    ])->value('quantity') ?? 0);
+                    $isDeficit = (float) $pva->pivot->quantity > $currentStock;
+                    if ($isDeficit) {
+                        $hasOutOfStock = true;
+                    }
+                    $productInfo['stock'] = $currentStock;
+                    $productInfo['is_out_of_stock'] = $isDeficit;
+                }
                 return $productInfo;
             });
+            if ($fromWarehouseId !== null) {
+                $orderData['has_out_of_stock'] = $hasOutOfStock;
+            }
             $orderData['total'] = $total;
             $orderData['discount'] = 0;
             $orderData['brand'] = $data->brandSource->brand->only('id', 'title', 'images');
@@ -416,6 +442,393 @@ class PickupController extends Controller
             'statut' => 1,
             'data' => $data,
         ]);
+    }
+
+    /**
+     * Account-scoped lookup by exact order code or shipping code for pickup scanning.
+     */
+    public function lookupOrder(Request $request)
+    {
+        $validated = $request->validate([
+            'code'         => 'required|string|max:100',
+            'warehouse_id' => 'nullable|integer|min:1',
+            'carrier_id'   => 'nullable|integer|min:1',
+        ]);
+
+        $accountId = (int) getAccountUser()->account_id;
+        $code = trim($validated['code']);
+
+        $order = Order::with([
+            'customer.activePhones',
+            'customer.activeAddresses.city',
+            'activePhones',
+            'activeAddresses.city',
+            'city',
+            'activePvas.product.images',
+            'activePvas.variationAttribute.childVariationAttributes.attribute.typeAttribute',
+        ])
+            ->where('account_id', $accountId)
+            ->where(fn ($q) => $q->where('code', $code)->orWhere('shipping_code', $code))
+            ->first();
+
+        if (!$order) {
+            return response()->json([
+                'statut' => 1,
+                'data'   => [
+                    'found'   => false,
+                    'message' => 'Aucune commande trouvée avec ce code.',
+                ],
+            ]);
+        }
+
+        if ($order->pickup_id !== null) {
+            return response()->json([
+                'statut' => 1,
+                'data'   => [
+                    'found'   => false,
+                    'message' => 'La commande '.$order->code.' est déjà rattachée à un ramassage.',
+                ],
+            ]);
+        }
+
+        if ((int) $order->order_status_id !== OrderStatus::CONFIRMED) {
+            return response()->json([
+                'statut' => 1,
+                'data'   => [
+                    'found'   => false,
+                    'message' => 'La commande '.$order->code.' n’est pas confirmée (statut #'.$order->order_status_id.').',
+                ],
+            ]);
+        }
+
+        $warnings = [];
+        $phone = $order->activePhones->sortByDesc('id')->first()
+            ?: $order->customer?->activePhones->sortByDesc('id')->first();
+        $address = $order->activeAddresses->sortByDesc('id')->first()
+            ?: $order->customer?->activeAddresses->sortByDesc('id')->first();
+        $cityId = $address?->city_id ?: $order->city_id;
+
+        if (!$phone || trim((string) $phone->title) === '') {
+            $warnings[] = 'missing_phone';
+        }
+        if (!$address || trim((string) $address->title) === '') {
+            $warnings[] = 'missing_address';
+        }
+
+        $carrierId = isset($validated['carrier_id']) ? (int) $validated['carrier_id'] : null;
+        if ($carrierId && !$this->isCityMappedForCarrier($accountId, $carrierId, $cityId ? (int) $cityId : null)) {
+            $warnings[] = 'unmapped_city';
+        }
+
+        $fromWarehouseId = null;
+        if (!empty($validated['warehouse_id']) && Warehouse::where('id', (int) $validated['warehouse_id'])->where('account_id', $accountId)->exists()) {
+            $fromWarehouseId = app(StockMovementService::class)->resolveOperationalWarehouseId((int) $validated['warehouse_id'], $accountId, 1);
+        }
+
+        $total = 0;
+        $hasOutOfStock = false;
+        $products = $order->activePvas->map(function ($pva) use (&$total, &$hasOutOfStock, $fromWarehouseId) {
+            $qty = (float) $pva->pivot->quantity;
+            $price = (float) $pva->pivot->price;
+            $total += $qty * $price;
+            $line = [
+                'id'         => $pva->id,
+                'price'      => $price,
+                'quantity'   => $qty,
+                'images'     => $pva->product?->images,
+                'product'    => $pva->product?->title,
+                'reference'  => $pva->product?->reference,
+                'attributes' => $pva->variationAttribute?->childVariationAttributes?->map(fn ($child) => [
+                    'id'            => $child->attribute?->id,
+                    'title'         => $child->attribute?->title,
+                    'typeAttribute' => $child->attribute?->typeAttribute?->title,
+                ])->values() ?? [],
+            ];
+            if ($fromWarehouseId !== null) {
+                $stock = (float) (WarehousePva::where([
+                    'warehouse_id' => $fromWarehouseId,
+                    'product_variation_attribute_id' => $pva->id,
+                ])->value('quantity') ?? 0);
+                $isDeficit = $qty > $stock;
+                if ($isDeficit) {
+                    $hasOutOfStock = true;
+                }
+                $line['stock'] = $stock;
+                $line['is_out_of_stock'] = $isDeficit;
+            }
+
+            return $line;
+        })->values();
+
+        if ($hasOutOfStock) {
+            $warnings[] = 'out_of_stock';
+        }
+
+        return response()->json([
+            'statut' => 1,
+            'data'   => [
+                'found'    => true,
+                'warnings' => $warnings,
+                'order'    => [
+                    'id'               => (int) $order->id,
+                    'code'             => $order->code,
+                    'shipping_code'    => $order->shipping_code,
+                    'order_status_id'  => (int) $order->order_status_id,
+                    'pickup_id'        => $order->pickup_id,
+                    'city_id'          => $cityId ? (int) $cityId : null,
+                    'city'             => $address?->city?->title ?: $order->city?->title,
+                    'total'            => round($total, 2),
+                    'discount'         => (float) $order->discount,
+                    'has_out_of_stock' => $hasOutOfStock,
+                    'customer'         => [
+                        'id'      => $order->customer?->id,
+                        'name'    => $order->customer?->name,
+                        'phones'  => $phone ? [['id' => $phone->id, 'title' => $phone->title]] : [],
+                        'address' => $address ? [['id' => $address->id, 'title' => $address->title, 'city' => $address->city ?: $order->city]] : [],
+                    ],
+                    'products'         => $products,
+                ],
+            ],
+        ]);
+    }
+
+    /**
+     * Validates carrier city mappings, contact completeness, and net aggregated stock
+     * for a set of orders before creating or updating a pickup.
+     */
+    public function preflight(Request $request)
+    {
+        $validated = $request->validate([
+            'carrier_id'   => 'required|integer|min:1',
+            'warehouse_id' => 'required|integer|min:1',
+            'pickup_id'    => 'nullable|integer|min:1',
+            'order_ids'    => 'required|array|min:1',
+            'order_ids.*'  => 'integer|min:1',
+        ]);
+
+        $accountId = (int) getAccountUser()->account_id;
+        $carrierId = (int) $validated['carrier_id'];
+        $warehouseId = (int) $validated['warehouse_id'];
+        $pickupId = isset($validated['pickup_id']) ? (int) $validated['pickup_id'] : null;
+        $orderIds = array_values(array_unique(array_map('intval', $validated['order_ids'])));
+
+        if (!Carrier::whereKey($carrierId)->exists()) {
+            return response()->json(['statut' => 0, 'message' => 'Transporteur introuvable.'], 404);
+        }
+        if (!Warehouse::where('id', $warehouseId)->where('account_id', $accountId)->exists()) {
+            return response()->json(['statut' => 0, 'message' => 'Entrepôt introuvable pour ce compte.'], 404);
+        }
+
+        $existingPickupOrderIds = [];
+        if ($pickupId) {
+            $accountUserIds = AccountUser::where('account_id', $accountId)->pluck('id')->all();
+            $pickup = Pickup::whereIn('account_user_id', $accountUserIds)->with('orders')->find($pickupId);
+            if (!$pickup) {
+                return response()->json(['statut' => 0, 'message' => 'Ramassage introuvable pour ce compte.'], 404);
+            }
+            if ((int) $pickup->warehouse_id === $warehouseId) {
+                $existingPickupOrderIds = $pickup->orders->pluck('id')->map(fn ($id) => (int) $id)->all();
+            }
+        }
+
+        $orders = Order::with([
+            'customer.activePhones',
+            'customer.activeAddresses.city',
+            'activePhones',
+            'activeAddresses.city',
+            'city',
+            'activePvas.product',
+            'activePvas.variationAttribute.childVariationAttributes.attribute',
+        ])
+            ->where('account_id', $accountId)
+            ->whereIn('id', $orderIds)
+            ->get();
+
+        if ($orders->count() !== count($orderIds)) {
+            return response()->json(['statut' => 0, 'message' => 'Certaines commandes sont introuvables pour ce compte.'], 422);
+        }
+
+        $isAfra = $carrierId === AfraShippingClient::carrierId();
+        $fromWarehouseId = app(StockMovementService::class)->resolveOperationalWarehouseId($warehouseId, $accountId, 1);
+
+        $unmappedCities = [];
+        $incompleteContacts = [];
+        $requiredByPva = [];
+        $pvaMeta = [];
+
+        foreach ($orders as $order) {
+            $phone = $order->activePhones->sortByDesc('id')->first()
+                ?: $order->customer?->activePhones->sortByDesc('id')->first();
+            $address = $order->activeAddresses->sortByDesc('id')->first()
+                ?: $order->customer?->activeAddresses->sortByDesc('id')->first();
+            $cityId = $address?->city_id ?: $order->city_id;
+            $cityTitle = $address?->city?->title ?: $order->city?->title;
+
+            if (!$this->isCityMappedForCarrier($accountId, $carrierId, $cityId ? (int) $cityId : null)) {
+                $unmappedCities[] = [
+                    'order_id' => (int) $order->id,
+                    'code'     => $order->code,
+                    'city_id'  => $cityId ? (int) $cityId : null,
+                    'city'     => $cityTitle,
+                ];
+            }
+
+            $missing = [];
+            if (!$phone || trim((string) $phone->title) === '') {
+                $missing[] = 'phone';
+            }
+            if (!$address || trim((string) $address->title) === '') {
+                $missing[] = 'address';
+            }
+            if ($missing) {
+                $incompleteContacts[] = [
+                    'order_id' => (int) $order->id,
+                    'code'     => $order->code,
+                    'customer' => $order->customer?->name,
+                    'missing'  => $missing,
+                ];
+            }
+
+            // Exclude already-attached orders in edit mode so we check net additional stock.
+            $isAlreadyAttached = in_array((int) $order->id, $existingPickupOrderIds, true);
+            foreach ($order->activePvas as $pva) {
+                $qty = (float) $pva->pivot->quantity;
+                if (!$isAlreadyAttached) {
+                    $requiredByPva[$pva->id] = ($requiredByPva[$pva->id] ?? 0.0) + $qty;
+                }
+                if (!isset($pvaMeta[$pva->id])) {
+                    $attrs = $pva->variationAttribute?->childVariationAttributes
+                        ?->map(fn ($child) => $child->attribute?->title)
+                        ->filter()
+                        ->values()
+                        ->implode(' ') ?? '';
+                    $pvaMeta[$pva->id] = [
+                        'pva_id'    => (int) $pva->id,
+                        'product'   => trim(($pva->product?->title ?? 'Produit').' '.$attrs),
+                        'reference' => $pva->product?->reference,
+                    ];
+                }
+            }
+        }
+
+        $outOfStock = [];
+        if (!empty($requiredByPva)) {
+            $stocks = WarehousePva::where('warehouse_id', $fromWarehouseId)
+                ->whereIn('product_variation_attribute_id', array_keys($requiredByPva))
+                ->pluck('quantity', 'product_variation_attribute_id');
+
+            foreach ($requiredByPva as $pvaId => $needed) {
+                $available = (float) ($stocks->get($pvaId) ?? 0);
+                if ($needed > $available) {
+                    $outOfStock[] = $pvaMeta[$pvaId] + [
+                        'required'  => $needed,
+                        'available' => $available,
+                        'deficit'   => round($needed - $available, 2),
+                    ];
+                }
+            }
+        }
+
+        $summary = [
+            'total_orders'             => $orders->count(),
+            'unmapped_city_count'      => count($unmappedCities),
+            'incomplete_contact_count' => count($incompleteContacts),
+            'out_of_stock_count'       => count($outOfStock),
+        ];
+
+        $ok = $summary['unmapped_city_count'] === 0
+            && $summary['incomplete_contact_count'] === 0
+            && $summary['out_of_stock_count'] === 0;
+
+        return response()->json([
+            'statut' => 1,
+            'data'   => [
+                'ok'      => $ok,
+                'is_afra' => $isAfra,
+                'summary' => $summary,
+                'issues'  => [
+                    'unmapped_cities'     => $unmappedCities,
+                    'incomplete_contacts' => $incompleteContacts,
+                    'out_of_stock'        => $outOfStock,
+                ],
+            ],
+        ]);
+    }
+
+    /**
+     * Strictly allows forward pickup status transitions: 0 -> 1 and 1 -> 2.
+     */
+    public function updateStatus(Request $request, $id)
+    {
+        $validated = $request->validate([
+            'statut' => 'required|integer',
+        ]);
+
+        $accountId = (int) getAccountUser()->account_id;
+        $accountUserIds = AccountUser::where('account_id', $accountId)->pluck('id')->all();
+        $pickup = Pickup::with('orders')->whereIn('account_user_id', $accountUserIds)->find($id);
+
+        if (!$pickup) {
+            return response()->json(['statut' => 0, 'message' => 'Ramassage introuvable.'], 404);
+        }
+
+        $current = (int) $pickup->statut;
+        $target = (int) $validated['statut'];
+
+        $allowed = ($current === 0 && $target === 1) || ($current === 1 && $target === 2);
+        if (!$allowed) {
+            return response()->json([
+                'statut'  => 0,
+                'message' => "Transition de statut non autorisée ({$current} -> {$target}).",
+            ], 422);
+        }
+
+        DB::transaction(function () use ($pickup, $current, $target) {
+            $pickup->statut = $target;
+            $pickup->save();
+
+            if ($current === 0 && $target === 1 && $pickup->orders->isNotEmpty()) {
+                self::validatePickup(new Request($pickup->orders->pluck('id')->all()), $pickup);
+            }
+        });
+
+        return response()->json([
+            'statut' => 1,
+            'data'   => $pickup->fresh(),
+        ]);
+    }
+
+    private function isCityMappedForCarrier(int $accountId, int $carrierId, ?int $cityId): bool
+    {
+        if (!$cityId) {
+            return false;
+        }
+
+        if ($carrierId === AfraShippingClient::carrierId()) {
+            return DefaultCarrier::where('carrier_id', $carrierId)
+                ->where('city_id', $cityId)
+                ->whereNull('deleted_at')
+                ->whereNotNull('city_id_carrier')
+                ->exists();
+        }
+
+        $hasAccountOverride = DB::table('account_carrier_city as acc')
+            ->join('account_carrier as ac', 'ac.id', '=', 'acc.account_carrier_id')
+            ->where('ac.account_id', $accountId)
+            ->where('ac.carrier_id', $carrierId)
+            ->whereNull('ac.deleted_at')
+            ->where('acc.city_id', $cityId)
+            ->where('acc.statut', 1)
+            ->exists();
+
+        if ($hasAccountOverride) {
+            return true;
+        }
+
+        return DefaultCarrier::where('carrier_id', $carrierId)
+            ->where('city_id', $cityId)
+            ->whereNull('deleted_at')
+            ->exists();
     }
     public static function validatePickup(Request $request, $pickup, $canceled = 0)
     {

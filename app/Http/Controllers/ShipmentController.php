@@ -12,7 +12,10 @@ use App\Models\Pickup;
 use App\Models\Shipment;
 use App\Models\Carrier;
 use App\Models\ShipmentType;
+use App\Services\AfraShippingClient;
+use App\Services\AfraShippingService;
 use App\Support\DateRangeNormalizer;
+use App\Support\Orders\OrderStatus;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Validator;
 
@@ -169,12 +172,37 @@ class ShipmentController extends Controller
                         });
                 });
             }
-            /*// Filter orders by carrier_id = 24 through pickup relationship*/
+            $shipmentTypeId = isset($requestOrders['shipment_type_id'])
+                ? (int) $requestOrders['shipment_type_id']
+                : (isset($request['shipment_type_id']) ? (int) $request['shipment_type_id'] : null);
+            $includeInDelivery = filter_var(
+                $requestOrders['include_in_delivery'] ?? ($request['include_in_delivery'] ?? false),
+                FILTER_VALIDATE_BOOLEAN
+            );
+            $rawOrderIds = $requestOrders['order_ids'] ?? ($request['order_ids'] ?? null);
+            $orderIdsFilter = $this->parseOrderIds($rawOrderIds);
+
+            if (!empty($orderIdsFilter)) {
+                $ordersQuery = $ordersQuery->whereIn('orders.id', $orderIdsFilter);
+            }
+
             if (isset($requestOrders['carrier'])) {
-                $pickupIds=Pickup::where('carrier_id', $requestOrders['carrier'])->pluck('id')->toArray();
-                $ordersQuery = $ordersQuery->whereIn('pickup_id', $pickupIds)->whereNull('shipment_id');
-            }else{
-                $ordersQuery = $ordersQuery->where('order_status_id',9)->whereHas('pickup');
+                $carrierId = (int) $requestOrders['carrier'];
+                $ordersQuery = $ordersQuery->whereNull('orders.shipment_id');
+                if ($carrierId === AfraShippingClient::carrierId()) {
+                    AfraShippingService::scopeAfraLinked($ordersQuery);
+                } else {
+                    $pickupIds = Pickup::where('carrier_id', $carrierId)->pluck('id')->toArray();
+                    $ordersQuery = $ordersQuery->whereIn('orders.pickup_id', $pickupIds);
+                }
+                $this->applyCandidateStatusFilter($ordersQuery, $shipmentTypeId, $includeInDelivery);
+            } else {
+                $ordersQuery = $ordersQuery->whereNull('orders.shipment_id')->whereHas('pickup');
+                if ($shipmentTypeId === 1 || $shipmentTypeId === 2) {
+                    $this->applyCandidateStatusFilter($ordersQuery, $shipmentTypeId, $includeInDelivery);
+                } else {
+                    $ordersQuery = $ordersQuery->where('orders.order_status_id', OrderStatus::IN_TROUBLE);
+                }
             }
             $total = $ordersQuery->count();
             $orders = $ordersQuery
@@ -591,8 +619,22 @@ class ShipmentController extends Controller
                         });
                 });
             }
-            $pickupIds=Pickup::where('carrier_id', $shipment->carrier_id)->pluck('id')->toArray();
-            $ordersQuery = $ordersQuery->whereIn('pickup_id', $pickupIds)->whereNull('shipment_id');
+            $includeInDelivery = filter_var(
+                $requestOrders['include_in_delivery'] ?? ($request['include_in_delivery'] ?? false),
+                FILTER_VALIDATE_BOOLEAN
+            );
+            $orderIdsFilter = $this->parseOrderIds($requestOrders['order_ids'] ?? ($request['order_ids'] ?? null));
+            if (!empty($orderIdsFilter)) {
+                $ordersQuery = $ordersQuery->whereIn('orders.id', $orderIdsFilter);
+            }
+            $ordersQuery = $ordersQuery->whereNull('orders.shipment_id');
+            if ((int) $shipment->carrier_id === AfraShippingClient::carrierId()) {
+                AfraShippingService::scopeAfraLinked($ordersQuery);
+            } else {
+                $pickupIds = Pickup::where('carrier_id', $shipment->carrier_id)->pluck('id')->toArray();
+                $ordersQuery = $ordersQuery->whereIn('orders.pickup_id', $pickupIds);
+            }
+            $this->applyCandidateStatusFilter($ordersQuery, (int) $shipment->shipment_type_id, $includeInDelivery);
 
             $total = $ordersQuery->count();
             $orders = $ordersQuery
@@ -713,13 +755,16 @@ class ShipmentController extends Controller
                         });
                 });
             }
-            // Filter orders by carrier_id = 24 through pickup relationship
+            // Keep all orders already attached to this shipment visible regardless of status.
             if (isset($requestOrders['carrier'])) {
-                $ordersQuery = $ordersQuery->whereHas('pickup', function ($q)use($requestOrders) {
-                    $q->where('carrier_id', $requestOrders['carrier']);
-                });
-            }else{
-                $ordersQuery = $ordersQuery->whereHas('pickup');
+                $carrierId = (int) $requestOrders['carrier'];
+                if ($carrierId === AfraShippingClient::carrierId()) {
+                    AfraShippingService::scopeAfraLinked($ordersQuery);
+                } else {
+                    $ordersQuery = $ordersQuery->whereHas('pickup', function ($q) use ($carrierId) {
+                        $q->where('carrier_id', $carrierId);
+                    });
+                }
             }
             $ordersQuery = $ordersQuery->whereIn('shipment_id', $shipment->childShipments->pluck('id')->toArray());
             $total = $ordersQuery->count();
@@ -831,15 +876,33 @@ class ShipmentController extends Controller
                         });
                 });
             }
-            // Filter orders by carrier_id = 24 through pickup relationship
-            if (isset($requestOrders['carrier'])) {
-                $ordersQuery = $ordersQuery->whereHas('pickup', function ($q)use($requestOrders) {
-                    $q->where('carrier_id', $requestOrders['carrier']);
-                });
-            }else{
-                $ordersQuery = $ordersQuery->whereHas('pickup');
+            $includeInDelivery = filter_var(
+                $requestOrders['include_in_delivery'] ?? ($request['include_in_delivery'] ?? false),
+                FILTER_VALIDATE_BOOLEAN
+            );
+            $orderIdsFilter = $this->parseOrderIds($requestOrders['order_ids'] ?? ($request['order_ids'] ?? null));
+            if (!empty($orderIdsFilter)) {
+                $ordersQuery = $ordersQuery->whereIn('orders.id', $orderIdsFilter);
             }
-            $ordersQuery = $ordersQuery->whereNull('shipment_id');
+            if (isset($requestOrders['carrier'])) {
+                $carrierId = (int) $requestOrders['carrier'];
+                if ($carrierId === AfraShippingClient::carrierId()) {
+                    AfraShippingService::scopeAfraLinked($ordersQuery);
+                } else {
+                    $ordersQuery = $ordersQuery->whereHas('pickup', function ($q) use ($carrierId) {
+                        $q->where('carrier_id', $carrierId);
+                    });
+                }
+            } else {
+                $carrierId = (int) $shipment->carrier_id;
+                if ($carrierId === AfraShippingClient::carrierId()) {
+                    AfraShippingService::scopeAfraLinked($ordersQuery);
+                } else {
+                    $ordersQuery = $ordersQuery->whereHas('pickup');
+                }
+            }
+            $ordersQuery = $ordersQuery->whereNull('orders.shipment_id');
+            $this->applyCandidateStatusFilter($ordersQuery, (int) $shipment->shipment_type_id, $includeInDelivery);
             $total = $ordersQuery->count();
             $orders = $ordersQuery
                 ->skip($filter['page'] * $filter['limit'])
@@ -1374,6 +1437,182 @@ class ShipmentController extends Controller
             'Content-Type' => 'application/pdf',
             'Content-Disposition' => 'inline; filename="' . $filename . '"',
         ]);
+    }
+
+    /**
+     * Uploads or replaces the PDF document attached to an account-owned shipment.
+     */
+    public function uploadDocument(Request $request, $id)
+    {
+        $shipment = $this->accountShipmentsQuery()->find($id);
+        if (!$shipment) {
+            return response()->json([
+                'statut'  => 0,
+                'message' => 'Bon introuvable.',
+            ], 404);
+        }
+
+        $request->validate([
+            'file' => 'required|file|mimes:pdf|max:10240',
+        ]);
+
+        if ($shipment->document_path && Storage::disk('public')->exists($shipment->document_path)) {
+            Storage::disk('public')->delete($shipment->document_path);
+        }
+
+        $path = $request->file('file')->store('shipments/returns', 'public');
+        $shipment->document_path = $path;
+        $shipment->save();
+
+        return response()->json([
+            'statut' => 1,
+            'data'   => [
+                'document_path' => $path,
+                'has_document'  => true,
+            ],
+        ]);
+    }
+
+    /**
+     * Generic carrier- and account-scoped lookup for scanning returned parcels.
+     */
+    public function lookupReturn(Request $request)
+    {
+        $validated = $request->validate([
+            'carrier_id'          => 'required|integer|min:1',
+            'code'                => 'required|string|max:64',
+            'include_in_delivery' => 'sometimes|boolean',
+        ]);
+
+        $accountId = (int) getAccountUser()->account_id;
+        $carrierId = (int) $validated['carrier_id'];
+        $code = trim($validated['code']);
+
+        $query = Order::with([
+            'customer.activePhones',
+            'customer.activeAddresses.city',
+            'city',
+            'orderStatus',
+            'pickup',
+            'activeOrderPvas.productVariationAttribute.product.images',
+            'activeOrderPvas.productVariationAttribute.variationAttribute.childVariationAttributes.attribute.typeAttribute',
+        ])
+            ->where('orders.account_id', $accountId)
+            ->where(fn ($q) => $q->where('orders.code', $code)->orWhere('orders.shipping_code', $code));
+
+        if ($carrierId === AfraShippingClient::carrierId()) {
+            AfraShippingService::scopeAfraLinked($query);
+        } else {
+            $query->whereHas('pickup', fn ($q) => $q->where('carrier_id', $carrierId));
+        }
+
+        $order = $query->first();
+        if (!$order) {
+            return response()->json([
+                'statut' => 1,
+                'data'   => [
+                    'found'   => false,
+                    'message' => 'Aucune commande trouvée pour ce transporteur avec ce code.',
+                ],
+            ]);
+        }
+
+        if ($order->shipment_id !== null || in_array((int) $order->order_status_id, [OrderStatus::DELIVERED, OrderStatus::PAID], true)) {
+            return response()->json([
+                'statut' => 1,
+                'data'   => [
+                    'found'   => false,
+                    'message' => 'La commande '.$order->code.' est déjà livrée, payée ou rattachée à un bon.',
+                ],
+            ]);
+        }
+
+        $isInDelivery = (int) $order->order_status_id === OrderStatus::IN_DELIVERY;
+        $warning = $isInDelivery
+            ? 'Attention : cette commande est encore « En cours » (livraison non clôturée).'
+            : null;
+
+        $totalOrder = 0.0;
+        $products = $order->activeOrderPvas->map(function ($actfOrderPva) use (&$totalOrder) {
+            $totalOrder += (float) $actfOrderPva->price * (float) $actfOrderPva->quantity;
+            $pva = $actfOrderPva->productVariationAttribute;
+            $codes = $pva?->variationAttribute?->childVariationAttributes
+                ?->map(fn ($child) => $child->attribute?->code)
+                ->filter()
+                ->toArray() ?? [];
+
+            return [
+                'id'               => $pva?->product?->id,
+                'order_pva'        => $actfOrderPva->id,
+                'price'            => $actfOrderPva->price,
+                'quantity'         => $actfOrderPva->quantity,
+                'damaged_quantity' => (float) ($actfOrderPva->damaged_quantity ?? 0),
+                'images'           => $pva?->product?->images?->sortByDesc('created_at')->values() ?? [],
+                'product'          => trim(($pva?->product?->title ?? 'Produit').($codes ? ' '.implode('-', $codes) : '')),
+                'reference'        => $pva?->product?->reference,
+                'attributes'       => $pva?->variationAttribute?->childVariationAttributes?->map(fn ($child) => [
+                    'id'            => $child->attribute?->id,
+                    'title'         => $child->attribute?->title,
+                    'typeAttribute' => $child->attribute?->typeAttribute?->title,
+                ])->values() ?? [],
+            ];
+        })->values();
+
+        return response()->json([
+            'statut' => 1,
+            'data'   => [
+                'found'          => true,
+                'warning'        => $warning,
+                'is_in_delivery' => $isInDelivery,
+                'order'          => [
+                    'id'                 => (int) $order->id,
+                    'code'               => $order->code,
+                    'shipping_code'      => $order->shipping_code ?: '',
+                    'status_id'          => (int) $order->order_status_id,
+                    'status'             => $order->orderStatus?->only('id', 'title'),
+                    'city'               => $order->city?->title,
+                    'pickup'             => $order->pickup?->only('id', 'code', 'carrier_id'),
+                    'total'              => round($totalOrder, 2),
+                    'discount'           => (float) $order->discount,
+                    'carrier_price'      => (float) $order->carrier_price,
+                    'real_carrier_price' => (float) $order->real_carrier_price,
+                    'customer'           => $order->customer ? [
+                        'id'      => $order->customer->id,
+                        'name'    => $order->customer->name,
+                        'phones'  => $order->customer->activePhones->map(fn ($p) => $p->only('id', 'title'))->values(),
+                        'address' => $order->customer->activeAddresses->map(fn ($a) => $a->only('id', 'title', 'city'))->values(),
+                    ] : null,
+                    'products'           => $products,
+                ],
+            ],
+        ]);
+    }
+
+    private function applyCandidateStatusFilter($query, ?int $shipmentTypeId, bool $includeInDelivery): void
+    {
+        if ($shipmentTypeId === 1) {
+            $query->where('orders.order_status_id', OrderStatus::DELIVERED);
+        } elseif ($shipmentTypeId === 2) {
+            $statuses = $includeInDelivery
+                ? [OrderStatus::IN_DELIVERY, OrderStatus::IN_TROUBLE, OrderStatus::RETURNED]
+                : [OrderStatus::IN_TROUBLE, OrderStatus::RETURNED];
+            $query->whereIn('orders.order_status_id', $statuses);
+        }
+    }
+
+    private function parseOrderIds(mixed $raw): array
+    {
+        if (is_array($raw)) {
+            return array_values(array_unique(array_filter(array_map('intval', $raw), fn ($id) => $id > 0)));
+        }
+        if (is_string($raw) && trim($raw) !== '') {
+            return array_values(array_unique(array_filter(
+                array_map('intval', explode(',', $raw)),
+                fn ($id) => $id > 0
+            )));
+        }
+
+        return [];
     }
 
     public function destroy($id)

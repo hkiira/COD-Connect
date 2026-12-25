@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Jobs\SyncOrderConfirmationJob;
 use App\Models\AccountCarrier;
 use App\Models\AfraOrderOperation;
 use App\Models\Order;
@@ -246,6 +247,177 @@ class OrderConfirmationSyncService
         if ($lastSyncedOrderId !== null) {
             $this->recordSuccess($accountId, $lastSyncedOrderId);
         }
+    }
+
+    /**
+     * Paginated, searchable list of failed/uncertain/accepted Afra auto-sync operations
+     * whose order still has no shipping_code.
+     */
+    public function failures(int $accountId, array $params = []): array
+    {
+        $perPage = max(1, min(100, (int) ($params['per_page'] ?? 20)));
+        $page = max(1, (int) ($params['page'] ?? 1));
+        $search = trim((string) ($params['search'] ?? ''));
+
+        $query = AfraOrderOperation::query()
+            ->whereIn('create_state', ['failed', 'uncertain', 'accepted'])
+            ->whereHas('order', function ($q) use ($accountId) {
+                $q->where('account_id', $accountId)
+                    ->where(fn ($c) => $c->whereNull('shipping_code')->orWhere('shipping_code', ''));
+            })
+            ->with(['order.customer:id,name', 'order.city:id,title']);
+
+        if ($search !== '') {
+            $query->where(function ($q) use ($search) {
+                $q->where('last_error', 'like', "%{$search}%")
+                    ->orWhereHas('order', function ($oq) use ($search) {
+                        $oq->where('code', 'like', "%{$search}%")
+                            ->orWhereHas('customer', fn ($cq) => $cq->where('name', 'like', "%{$search}%"));
+                    });
+            });
+        }
+
+        $paginator = $query->orderByDesc('updated_at')->paginate($perPage, ['*'], 'page', $page);
+
+        $items = collect($paginator->items())->map(fn (AfraOrderOperation $op) => [
+            'order_id'            => (int) $op->order_id,
+            'order_code'          => $op->order?->code,
+            'customer_name'       => $op->order?->customer?->name,
+            'city'                => $op->order?->city?->title,
+            'order_status_id'     => $op->order ? (int) $op->order->order_status_id : null,
+            'create_state'        => $op->create_state,
+            'last_error'          => $op->last_error,
+            'create_attempted_at' => $op->create_attempted_at?->toIso8601String(),
+            'updated_at'          => $op->updated_at?->toIso8601String(),
+            'pickup_id'           => $op->order?->pickup_id ? (int) $op->order->pickup_id : null,
+        ])->values()->all();
+
+        return [
+            'items' => $items,
+            'pagination' => [
+                'current_page' => $paginator->currentPage(),
+                'per_page'     => $paginator->perPage(),
+                'total'        => $paginator->total(),
+                'last_page'    => $paginator->lastPage(),
+            ],
+        ];
+    }
+
+    /** Retries sending one failed Afra order immediately and records the outcome on OrderSyncSetting. */
+    public function retryFailure(int $accountId, int $orderId, int $actorId): array
+    {
+        $order = Order::where('account_id', $accountId)->findOrFail($orderId);
+
+        if (!empty($order->shipping_code)) {
+            $op = AfraOrderOperation::where('order_id', $order->id)->first();
+
+            return [
+                'success'       => true,
+                'order_id'      => (int) $order->id,
+                'shipping_code' => $order->shipping_code,
+                'create_state'  => $op?->create_state ?? 'sent',
+                'message'       => 'Commande déjà chez Afra ('.$order->shipping_code.').',
+            ];
+        }
+
+        $service = app(AfraShippingService::class);
+        $client = $service->client($accountId);
+        $outcome = $service->create($order, $actorId, $client);
+        $freshOrder = $order->fresh();
+        $op = AfraOrderOperation::where('order_id', $order->id)->first();
+        $now = now();
+
+        if ($outcome === 'synchronized' && !empty($freshOrder?->shipping_code)) {
+            OrderSyncSetting::updateOrCreate(
+                ['account_id' => $accountId],
+                [
+                    'last_run_at'   => $now,
+                    'last_status'   => 'success',
+                    'last_error'    => null,
+                    'last_order_id' => (int) $order->id,
+                ]
+            );
+
+            return [
+                'success'       => true,
+                'order_id'      => (int) $order->id,
+                'shipping_code' => $freshOrder->shipping_code,
+                'create_state'  => $op?->create_state,
+                'message'       => 'Commande envoyée à Afra.',
+            ];
+        }
+
+        $error = $op?->last_error ?: 'La synchronisation Afra a échoué.';
+        OrderSyncSetting::updateOrCreate(
+            ['account_id' => $accountId],
+            [
+                'last_run_at'    => $now,
+                'last_status'    => 'failed',
+                'last_failed_at' => $now,
+                'last_error'     => mb_substr($error, 0, 2000),
+                'last_order_id'  => (int) $order->id,
+            ]
+        );
+
+        return [
+            'success'       => false,
+            'order_id'      => (int) $order->id,
+            'shipping_code' => $freshOrder?->shipping_code,
+            'create_state'  => $op?->create_state,
+            'message'       => $error,
+        ];
+    }
+
+    /**
+     * Dispatches up to 100 failed account-scoped orders onto the order-sync queue.
+     */
+    public function retryFailuresBulk(int $accountId, int $actorId, array $orderIds = []): array
+    {
+        $orderIds = array_values(array_unique(array_slice(array_map('intval', $orderIds), 0, 100)));
+
+        $queued = 0;
+        $skipped = 0;
+
+        if (!empty($orderIds)) {
+            $orders = Order::where('account_id', $accountId)
+                ->whereIn('id', $orderIds)
+                ->get(['id', 'shipping_code']);
+
+            $foundIds = $orders->pluck('id')->map(fn ($id) => (int) $id)->all();
+            $skipped += count(array_diff($orderIds, $foundIds));
+
+            foreach ($orders as $order) {
+                if (!empty($order->shipping_code)) {
+                    $skipped++;
+                    continue;
+                }
+                SyncOrderConfirmationJob::dispatch($accountId, null, $actorId, (int) $order->id);
+                $queued++;
+            }
+        } else {
+            $ops = AfraOrderOperation::query()
+                ->whereIn('create_state', ['failed', 'uncertain', 'accepted'])
+                ->whereHas('order', function ($q) use ($accountId) {
+                    $q->where('account_id', $accountId)
+                        ->where(fn ($c) => $c->whereNull('shipping_code')->orWhere('shipping_code', ''));
+                })
+                ->orderByDesc('updated_at')
+                ->limit(100)
+                ->get(['order_id']);
+
+            foreach ($ops as $op) {
+                SyncOrderConfirmationJob::dispatch($accountId, null, $actorId, (int) $op->order_id);
+                $queued++;
+            }
+        }
+
+        return [
+            'queued'  => $queued,
+            'skipped' => $skipped,
+            'message' => $queued > 0
+                ? "{$queued} commande(s) ajoutée(s) à la file de synchronisation."
+                : 'Aucune commande éligible à renvoyer.',
+        ];
     }
 
     /** Record a failed automatic sync attempt on settings, order operation, and alert recipients. */

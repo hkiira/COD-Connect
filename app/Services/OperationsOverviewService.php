@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Models\AfraCityChange;
 use App\Support\OverviewLabels;
 use App\Support\Orders\OrderAge;
 use App\Support\DateRangeNormalizer;
@@ -72,9 +73,22 @@ class OperationsOverviewService
     /** Days an order may stay "In delivery" / "In trouble" before it is flagged as stuck. */
     public const DEFAULT_STUCK_DAYS = 7;
 
-    private const EXCEPTION_LIMIT = 200;
-
     private const PICKUP_STATUSES = [0 => 'pending', 1 => 'collected', 2 => 'completed'];
+
+    /** Escapes leading spreadsheet formula characters to prevent CSV formula injection. */
+    public static function csvCell(mixed $value): string
+    {
+        if ($value === null) {
+            return '';
+        }
+
+        $str = (string) $value;
+        if ($str !== '' && preg_match('/^[\t\r=+\-@]/', $str)) {
+            return "'".$str;
+        }
+
+        return $str;
+    }
 
     /** Keeps only the carrier / warehouse filters the dashboards send. */
     public static function logisticsFilters(array $query): array
@@ -111,51 +125,255 @@ class OperationsOverviewService
             'shipments_by_day'      => $this->shipmentsByDay($dates['current'], $accountId, $filters),
             'deliveries_by_carrier' => $this->deliveriesByCarrier($dates['current'], $accountId, $filters),
             'recent_pickups'        => $this->recentPickups($accountId, $filters),
+            'afra_alerts'           => $this->afraAlerts($accountId),
+        ];
+    }
+
+    /** SQL-only counts of unmapped Afra statuses, cities, and pending city changes. */
+    private function afraAlerts(int $accountId): array
+    {
+        $afraId = AfraShippingClient::carrierId();
+
+        $configured = DB::table('account_carrier')
+            ->where('account_id', $accountId)
+            ->where('carrier_id', $afraId)
+            ->whereNull('deleted_at')
+            ->whereNotNull('username')
+            ->where('username', '!=', '')
+            ->whereNotNull('password')
+            ->where('password', '!=', '')
+            ->exists();
+
+        $unmappedStatuses = (int) DB::table('afra_order_operations as op')
+            ->join('orders as o', 'o.id', '=', 'op.order_id')
+            ->where('o.account_id', $accountId)
+            ->whereNull('o.deleted_at')
+            ->whereNotNull('op.remote_status')
+            ->where('op.remote_status', '!=', '')
+            ->where(fn ($q) => $q->whereNull('op.applied_status')->orWhereColumn('op.applied_status', '!=', 'op.remote_status'))
+            ->distinct()
+            ->count('op.remote_status');
+
+        $unmappedCities = (int) DB::table('afra_cities as ac')
+            ->whereNull('ac.removed_at')
+            ->whereNotExists(function ($q) use ($afraId) {
+                $q->select(DB::raw(1))
+                    ->from('default_carriers as dc')
+                    ->where('dc.carrier_id', $afraId)
+                    ->whereNull('dc.deleted_at')
+                    ->whereColumn('dc.city_id_carrier', 'ac.id');
+            })
+            ->count();
+
+        $openCityChanges = (int) AfraCityChange::open()->count();
+
+        return [
+            'carrier_id'        => $afraId,
+            'configured'        => $configured,
+            'unmapped_statuses' => $unmappedStatuses,
+            'unmapped_cities'   => $unmappedCities,
+            'open_city_changes' => $openCityChanges,
+            'total'             => $unmappedStatuses + $unmappedCities + $openCityChanges,
         ];
     }
 
     /**
      * Open problems, independent of the date range: parcels stuck at the carrier, delivered
      * orders the carrier has not paid for yet, and returns that never came back to a warehouse.
+     * Totals, buckets, and by_carrier are computed across ALL matching rows via SQL aggregates;
+     * the active tab's rows are paginated.
      */
-    public function logisticsExceptions(int $accountId, array $filters = [], int $stuckDays = self::DEFAULT_STUCK_DAYS): array
-    {
+    public function logisticsExceptions(
+        int $accountId,
+        array $filters = [],
+        int $stuckDays = self::DEFAULT_STUCK_DAYS,
+        array $options = []
+    ): array {
         $stuckDays = max(0, $stuckDays);
+        $tab = in_array($options['tab'] ?? 'stuck', ['stuck', 'receivables', 'returns'], true)
+            ? $options['tab']
+            : 'stuck';
+        $page = max(1, (int) ($options['page'] ?? 1));
+        $perPage = max(10, min(100, (int) ($options['per_page'] ?? 25)));
 
-        $stuck = $this->exceptionQuery($accountId, $filters)
+        $age = $this->statusAgeSql();
+        $amountSql = $this->orderAmountSql();
+
+        $stuckAgg = $this->shippedOrders($accountId, $filters)
             ->whereIn('orders.order_status_id', [...self::IN_TRANSIT, ...self::TROUBLE])
-            ->havingRaw('days >= ?', [$stuckDays])
-            ->get();
+            ->whereRaw("$age >= ?", [$stuckDays])
+            ->selectRaw("COUNT(*) as total,
+                SUM(CASE WHEN $age <= 7 THEN 1 ELSE 0 END) as b_0_7,
+                SUM(CASE WHEN $age > 7 AND $age <= 14 THEN 1 ELSE 0 END) as b_8_14,
+                SUM(CASE WHEN $age > 14 AND $age <= 30 THEN 1 ELSE 0 END) as b_15_30,
+                SUM(CASE WHEN $age > 30 THEN 1 ELSE 0 END) as b_30_plus")
+            ->first();
 
-        $unpaid = $this->exceptionQuery($accountId, $filters)
-            ->where('orders.order_status_id', 7)->whereNull('orders.shipment_id')
-            ->get();
+        $recAgg = $this->shippedOrders($accountId, $filters)
+            ->where('orders.order_status_id', 7)
+            ->whereNull('orders.shipment_id')
+            ->selectRaw("COUNT(*) as total,
+                COALESCE(SUM($amountSql), 0) as amount,
+                COALESCE(SUM(COALESCE(orders.real_carrier_price, 0)), 0) as fees")
+            ->first();
 
-        $returns = $this->exceptionQuery($accountId, $filters)
-            ->whereIn('orders.order_status_id', self::RETURNED)->whereNull('orders.shipment_id')
-            ->get();
+        $byCarrier = $this->shippedOrders($accountId, $filters)
+            ->where('orders.order_status_id', 7)
+            ->whereNull('orders.shipment_id')
+            ->groupBy('carriers.id', 'carriers.title')
+            ->selectRaw("carriers.id as carrier_id, carriers.title as carrier,
+                COUNT(*) as orders,
+                COALESCE(SUM($amountSql), 0) as amount,
+                COALESCE(SUM(COALESCE(orders.real_carrier_price, 0)), 0) as fees,
+                MAX($age) as oldest_days")
+            ->get()
+            ->map(fn ($r) => [
+                'carrier_id'  => (int) $r->carrier_id,
+                'carrier'     => $r->carrier,
+                'orders'      => (int) $r->orders,
+                'amount'      => round((float) $r->amount, 2),
+                'fees'        => round((float) $r->fees, 2),
+                'net'         => round((float) $r->amount - (float) $r->fees, 2),
+                'oldest_days' => (int) $r->oldest_days,
+            ])
+            ->sortByDesc('net')
+            ->values()
+            ->all();
+
+        $retAgg = $this->shippedOrders($accountId, $filters)
+            ->whereIn('orders.order_status_id', self::RETURNED)
+            ->whereNull('orders.shipment_id')
+            ->selectRaw("COUNT(*) as total,
+                COALESCE(SUM($amountSql), 0) as amount,
+                SUM(CASE WHEN $age <= 7 THEN 1 ELSE 0 END) as b_0_7,
+                SUM(CASE WHEN $age > 7 AND $age <= 14 THEN 1 ELSE 0 END) as b_8_14,
+                SUM(CASE WHEN $age > 14 AND $age <= 30 THEN 1 ELSE 0 END) as b_15_30,
+                SUM(CASE WHEN $age > 30 THEN 1 ELSE 0 END) as b_30_plus")
+            ->first();
+
+        $activeQuery = $this->buildExceptionsTabQuery($accountId, $filters, $stuckDays, $tab, $options);
+        $activeTotal = (clone $activeQuery)->count();
+        $lastPage = max(1, (int) ceil($activeTotal / $perPage));
+        $pageRows = $this->exceptionRows($activeQuery->forPage($page, $perPage)->get());
+
+        $pagination = [
+            'current_page' => $page,
+            'per_page'     => $perPage,
+            'total'        => $activeTotal,
+            'last_page'    => $lastPage,
+        ];
 
         return [
             'stuck_days' => $stuckDays,
+            'tab'        => $tab,
+            'pagination' => $pagination,
             'stuck'      => [
-                'total'   => $stuck->count(),
-                'buckets' => $this->ageBuckets($stuck),
-                'rows'    => $this->exceptionRows($stuck),
+                'total'   => (int) ($stuckAgg->total ?? 0),
+                'buckets' => [
+                    '0-7'   => (int) ($stuckAgg->b_0_7 ?? 0),
+                    '8-14'  => (int) ($stuckAgg->b_8_14 ?? 0),
+                    '15-30' => (int) ($stuckAgg->b_15_30 ?? 0),
+                    '30+'   => (int) ($stuckAgg->b_30_plus ?? 0),
+                ],
+                'rows'    => $tab === 'stuck' ? $pageRows : [],
             ],
             'receivables' => [
-                'total'      => $unpaid->count(),
-                'amount'     => round((float) $unpaid->sum('amount'), 2),
-                'fees'       => round((float) $unpaid->sum('fee'), 2),
-                'by_carrier' => $this->receivablesByCarrier($unpaid),
-                'rows'       => $this->exceptionRows($unpaid),
+                'total'      => (int) ($recAgg->total ?? 0),
+                'amount'     => round((float) ($recAgg->amount ?? 0), 2),
+                'fees'       => round((float) ($recAgg->fees ?? 0), 2),
+                'by_carrier' => $byCarrier,
+                'rows'       => $tab === 'receivables' ? $pageRows : [],
             ],
             'returns_pending' => [
-                'total'   => $returns->count(),
-                'amount'  => round((float) $returns->sum('amount'), 2),
-                'buckets' => $this->ageBuckets($returns),
-                'rows'    => $this->exceptionRows($returns),
+                'total'   => (int) ($retAgg->total ?? 0),
+                'amount'  => round((float) ($retAgg->amount ?? 0), 2),
+                'buckets' => [
+                    '0-7'   => (int) ($retAgg->b_0_7 ?? 0),
+                    '8-14'  => (int) ($retAgg->b_8_14 ?? 0),
+                    '15-30' => (int) ($retAgg->b_15_30 ?? 0),
+                    '30+'   => (int) ($retAgg->b_30_plus ?? 0),
+                ],
+                'rows'    => $tab === 'returns' ? $pageRows : [],
             ],
         ];
+    }
+
+    /** Deterministic query for exceptions list and streaming CSV export. */
+    public function buildExceptionsTabQuery(
+        int $accountId,
+        array $filters,
+        int $stuckDays,
+        string $tab,
+        array $options = [],
+        bool $includeInquiryFields = false
+    ) {
+        $age = $this->statusAgeSql();
+        $amountSql = $this->orderAmountSql();
+        $search = trim((string) ($options['search'] ?? ''));
+        $sortBy = (string) ($options['sort_by'] ?? 'days');
+        $sortDir = strtolower((string) ($options['sort_dir'] ?? 'desc')) === 'asc' ? 'asc' : 'desc';
+
+        $query = $this->shippedOrders($accountId, $filters)
+            ->leftJoin('cities', 'cities.id', '=', 'orders.city_id')
+            ->leftJoin('customers', 'customers.id', '=', 'orders.customer_id')
+            ->selectRaw("orders.id, orders.code, orders.shipping_code, orders.order_status_id, orders.created_at,
+                COALESCE(orders.real_carrier_price, 0) as fee, pickups.id as pickup_id, pickups.code as pickup_code,
+                carriers.id as carrier_id, carriers.title as carrier,
+                cities.title as city, customers.name as customer")
+            ->selectRaw("$amountSql as amount")
+            ->selectRaw("$age as days");
+
+        if ($includeInquiryFields) {
+            $query->selectRaw("COALESCE(
+                (SELECT p.title FROM phoneables pb JOIN phones p ON p.id = pb.phone_id
+                    WHERE pb.phoneable_type = 'App\\\\Models\\\\Order' AND pb.phoneable_id = orders.id AND pb.statut = 1
+                    ORDER BY pb.id DESC LIMIT 1),
+                (SELECT p.title FROM phoneables pb JOIN phones p ON p.id = pb.phone_id
+                    WHERE pb.phoneable_type = 'App\\\\Models\\\\Customer' AND pb.phoneable_id = orders.customer_id AND pb.statut = 1
+                    ORDER BY pb.id DESC LIMIT 1)
+            ) as customer_phone")
+                ->selectRaw("COALESCE(
+                    (SELECT a.title FROM addressables ab JOIN addresses a ON a.id = ab.address_id
+                        WHERE ab.addressable_type = 'App\\\\Models\\\\Order' AND ab.addressable_id = orders.id AND ab.statut = 1
+                        ORDER BY ab.id DESC LIMIT 1),
+                    (SELECT a.title FROM addressables ab JOIN addresses a ON a.id = ab.address_id
+                        WHERE ab.addressable_type = 'App\\\\Models\\\\Customer' AND ab.addressable_id = orders.customer_id AND ab.statut = 1
+                        ORDER BY ab.id DESC LIMIT 1)
+                ) as customer_address");
+        }
+
+        if ($tab === 'receivables') {
+            $query->where('orders.order_status_id', 7)->whereNull('orders.shipment_id');
+        } elseif ($tab === 'returns') {
+            $query->whereIn('orders.order_status_id', self::RETURNED)->whereNull('orders.shipment_id');
+        } else {
+            $query->whereIn('orders.order_status_id', [...self::IN_TRANSIT, ...self::TROUBLE])
+                ->whereRaw("$age >= ?", [max(0, $stuckDays)]);
+        }
+
+        if (!empty($options['order_ids']) && is_array($options['order_ids'])) {
+            $query->whereIn('orders.id', array_values(array_filter(array_map('intval', $options['order_ids']))));
+        }
+
+        if ($search !== '') {
+            $query->where(function ($q) use ($search) {
+                $q->where('orders.code', 'like', "%{$search}%")
+                    ->orWhere('orders.shipping_code', 'like', "%{$search}%")
+                    ->orWhere('pickups.code', 'like', "%{$search}%")
+                    ->orWhere('customers.name', 'like', "%{$search}%")
+                    ->orWhere('cities.title', 'like', "%{$search}%");
+            });
+        }
+
+        $sortExpr = match ($sortBy) {
+            'amount'     => $amountSql,
+            'fee'        => 'COALESCE(orders.real_carrier_price, 0)',
+            'created_at' => 'orders.created_at',
+            'code'       => 'orders.code',
+            default      => $age,
+        };
+
+        return $query->orderByRaw("$sortExpr $sortDir")->orderBy('orders.id', 'asc');
     }
 
     /** Delivery performance per city and carrier for the orders created in the range. */
@@ -301,6 +519,129 @@ class OperationsOverviewService
         ];
     }
 
+    /** Base query for order-level billing rows matching a grouped billing filter. */
+    public function buildBillingOrdersQuery(array $range, int $accountId, array $filters = [], array $options = [])
+    {
+        $returned = implode(',', self::RETURNED);
+        $tariffExpr = "CASE WHEN orders.order_status_id IN ($returned)
+            THEN COALESCE(acc.`return`, dc.`return`) ELSE COALESCE(acc.price, dc.price) END";
+        $billedExpr = 'COALESCE(orders.real_carrier_price, 0)';
+
+        $query = $this->shippedOrders($accountId, $filters)
+            ->whereBetween('orders.created_at', $range)
+            ->whereIn('orders.order_status_id', [...self::DELIVERED, ...self::RETURNED])
+            ->leftJoin('cities', 'cities.id', '=', 'orders.city_id')
+            ->leftJoin('customers', 'customers.id', '=', 'orders.customer_id')
+            ->leftJoin('account_carrier as ac', function ($j) {
+                $j->on('ac.carrier_id', '=', 'pickups.carrier_id')->on('ac.account_id', '=', 'orders.account_id')
+                    ->whereNull('ac.deleted_at');
+            })
+            ->leftJoin('account_carrier_city as acc', function ($j) {
+                $j->on('acc.account_carrier_id', '=', 'ac.id')->on('acc.city_id', '=', 'orders.city_id');
+            })
+            ->leftJoin('default_carriers as dc', function ($j) {
+                $j->on('dc.carrier_id', '=', 'pickups.carrier_id')->on('dc.city_id', '=', 'orders.city_id')
+                    ->whereNull('dc.deleted_at');
+            })
+            ->selectRaw("orders.id, orders.code, orders.shipping_code, orders.order_status_id as status_id,
+                orders.created_at, customers.name as customer, cities.title as city,
+                carriers.id as carrier_id, carriers.title as carrier,
+                pickups.id as pickup_id, pickups.code as pickup_code,
+                CASE WHEN orders.order_status_id IN ($returned) THEN 'return' ELSE 'delivery' END as kind,
+                $tariffExpr as tariff,
+                $billedExpr as billed,
+                CASE
+                    WHEN $tariffExpr IS NULL THEN 'no_tariff'
+                    WHEN $billedExpr = 0 THEN 'not_billed'
+                    WHEN ABS($billedExpr - $tariffExpr) < 0.5 THEN 'ok'
+                    WHEN $billedExpr > $tariffExpr THEN 'over'
+                    ELSE 'under'
+                END as billing_status,
+                CASE
+                    WHEN $tariffExpr IS NULL OR $billedExpr = 0 THEN NULL
+                    ELSE ($billedExpr - $tariffExpr)
+                END as difference");
+
+        if (isset($options['carrier_id']) && $options['carrier_id'] !== '') {
+            $query->where('carriers.id', (int) $options['carrier_id']);
+        }
+        if (array_key_exists('city_id', $options) && $options['city_id'] !== null && $options['city_id'] !== '') {
+            if ((int) $options['city_id'] === 0) {
+                $query->whereNull('orders.city_id');
+            } else {
+                $query->where('orders.city_id', (int) $options['city_id']);
+            }
+        }
+        if (!empty($options['kind'])) {
+            if ($options['kind'] === 'return') {
+                $query->whereIn('orders.order_status_id', self::RETURNED);
+            } elseif ($options['kind'] === 'delivery') {
+                $query->whereIn('orders.order_status_id', self::DELIVERED);
+            }
+        }
+        if (array_key_exists('tariff', $options) && $options['tariff'] !== '') {
+            if ($options['tariff'] === null || $options['tariff'] === 'null') {
+                $query->whereRaw("$tariffExpr IS NULL");
+            } else {
+                $query->whereRaw("ABS($tariffExpr - ?) < 0.01", [(float) $options['tariff']]);
+            }
+        }
+        if (array_key_exists('billed', $options) && $options['billed'] !== null && $options['billed'] !== '') {
+            $query->whereRaw("ABS($billedExpr - ?) < 0.01", [(float) $options['billed']]);
+        }
+
+        if (!empty($options['status'])) {
+            match ($options['status']) {
+                'no_tariff'  => $query->whereRaw("$tariffExpr IS NULL"),
+                'not_billed' => $query->whereRaw("$tariffExpr IS NOT NULL AND $billedExpr = 0"),
+                'over'       => $query->whereRaw("$tariffExpr IS NOT NULL AND $billedExpr > 0 AND ($billedExpr - $tariffExpr) >= 0.5"),
+                'under'      => $query->whereRaw("$tariffExpr IS NOT NULL AND $billedExpr > 0 AND ($tariffExpr - $billedExpr) >= 0.5"),
+                'ok'         => $query->whereRaw("$tariffExpr IS NOT NULL AND $billedExpr > 0 AND ABS($billedExpr - $tariffExpr) < 0.5"),
+                default      => null,
+            };
+        } elseif (!empty($options['disputes_only'])) {
+            $query->whereRaw("($tariffExpr IS NULL OR $billedExpr = 0 OR ABS($billedExpr - $tariffExpr) >= 0.5)");
+        }
+
+        return $query->orderByDesc('orders.created_at')->orderBy('orders.id', 'asc');
+    }
+
+    /** Paginated order-level breakdown for a grouped billing row. */
+    public function logisticsBillingOrders(array $range, int $accountId, array $filters = [], array $options = []): array
+    {
+        $page = max(1, (int) ($options['page'] ?? 1));
+        $perPage = max(10, min(100, (int) ($options['per_page'] ?? 25)));
+
+        $query = $this->buildBillingOrdersQuery($range, $accountId, $filters, $options);
+        $total = (clone $query)->count();
+        $lastPage = max(1, (int) ceil($total / $perPage));
+
+        $items = $query->forPage($page, $perPage)->get()->map(fn ($r) => [
+            'id'            => (int) $r->id,
+            'code'          => $r->code,
+            'shipping_code' => $r->shipping_code,
+            'customer'      => $r->customer,
+            'city'          => $r->city,
+            'pickup_id'     => $r->pickup_id ? (int) $r->pickup_id : null,
+            'pickup_code'   => $r->pickup_code,
+            'status_id'     => (int) $r->status_id,
+            'tariff'        => $r->tariff === null ? null : round((float) $r->tariff, 2),
+            'billed'        => round((float) $r->billed, 2),
+            'difference'    => $r->difference === null ? null : round((float) $r->difference, 2),
+            'created_at'    => Carbon::parse($r->created_at)->toDateString(),
+        ])->values()->all();
+
+        return [
+            'items' => $items,
+            'pagination' => [
+                'current_page' => $page,
+                'per_page'     => $perPage,
+                'total'        => $total,
+                'last_page'    => $lastPage,
+            ],
+        ];
+    }
+
     private function pickupsQuery(array $range, int $accountId, array $filters = [])
     {
         return DB::table('pickups')
@@ -353,7 +694,7 @@ class OperationsOverviewService
 
     private function exceptionRows($rows): array
     {
-        return $rows->take(self::EXCEPTION_LIMIT)->map(fn ($r) => [
+        return $rows->map(fn ($r) => [
             'id'            => (int) $r->id,
             'code'          => $r->code,
             'shipping_code' => $r->shipping_code,

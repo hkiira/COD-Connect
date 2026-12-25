@@ -63,9 +63,17 @@ class ReturnController extends Controller
             'data' => $mouvement_product_variationAttribute
         ]);
     }
+    private function accountShipmentsQuery()
+    {
+        $accountId = (int) getAccountUser()->account_id;
+        $accountUserIds = AccountUser::where('account_id', $accountId)->pluck('id')->all();
+
+        return Shipment::whereIn('account_user_id', $accountUserIds);
+    }
+
     public function generatePdf($id)
     {
-        $shipment = Shipment::find($id);
+        $shipment = $this->accountShipmentsQuery()->find($id);
         if (!$shipment) {
             return response()->json([
                 'statut' => 0,
@@ -85,15 +93,16 @@ class ReturnController extends Controller
         $total = 0;
         $datas = [
             "code" => $deplacement->code,
-            "user" => $deplacement->accountUser->user->firstname . ' ' . $deplacement->accountUser->user->lastname,
-            "toWarehouse" => $deplacement->toWarehouse->title,
+            "user" => trim(($deplacement->accountUser?->user?->firstname ?? '') . ' ' . ($deplacement->accountUser?->user?->lastname ?? '')),
+            "toWarehouse" => $deplacement->toWarehouse?->title ?? '',
             "products" => $deplacement->activePvas->map(function ($activePva) use (&$total) {
                 $total += $activePva->pivot->quantity * $activePva->pivot->price;
-                $variations = $activePva->variationAttribute->childVariationAttributes->map(function ($childVa) {
-                    return $childVa->attribute->title;
-                });
+                $variations = $activePva->variationAttribute?->childVariationAttributes
+                    ?->map(fn ($childVa) => $childVa->attribute?->title)
+                    ->filter()
+                    ->values() ?? collect();
                 return [
-                    "title" => $activePva->product->title . ' : ' . implode(", ", $variations->toArray()),
+                    "title" => ($activePva->product?->title ?? 'Produit') . ($variations->isNotEmpty() ? ' : ' . implode(", ", $variations->toArray()) : ''),
                     "quantity" => $activePva->pivot->quantity,
                     "price" => $activePva->pivot->price,
                 ];
@@ -125,7 +134,7 @@ class ReturnController extends Controller
     }
     public function inventoryPdf($id)
     {
-        $shipment = Shipment::find($id);
+        $shipment = $this->accountShipmentsQuery()->find($id);
         if (!$shipment) {
             return response()->json([
                 'statut' => 0,
@@ -142,30 +151,46 @@ class ReturnController extends Controller
         }
 
         $deplacement = $returnShipment->mouvement;
-        $datas = [];
-        $datas['code'] = $shipment->code;
-        $beforeInventory = $deplacement->inventories()->where('warehouse_id', $deplacement->to_warehouse)->get();
-        if ($beforeInventory->isEmpty()) {
+        $inventories = $deplacement->inventories()
+            ->where('warehouse_id', $deplacement->to_warehouse)
+            ->with('inventoryPvas.productVariationAttribute.product', 'inventoryPvas.productVariationAttribute.variationAttribute.childVariationAttributes.attribute')
+            ->get();
+        if ($inventories->isEmpty()) {
             return response()->json([
                 'statut' => 0,
                 'data' => 'inventory not found'
             ], 404);
         }
-        $datas['toWarehouse']['title'] = $deplacement->toWarehouse->title;
-        foreach ($beforeInventory->first()->inventoryPvas as $inventoryPva) {
-            $variations = $inventoryPva->productVariationAttribute->variationAttribute->childVariationAttributes->map(function ($childVa) {
-                return $childVa->attribute->title;
-            });
+
+        $firstInventory = $inventories->first();
+        $lastInventory = $inventories->last();
+        if (!$firstInventory || !$lastInventory || $firstInventory->inventoryPvas->isEmpty()) {
+            return response()->json([
+                'statut' => 0,
+                'data' => 'inventory not found'
+            ], 404);
+        }
+
+        $datas = [];
+        $datas['code'] = $shipment->code;
+        $datas['toWarehouse']['title'] = $deplacement->toWarehouse?->title ?? '';
+        $datas['toWarehouse']['products'] = [];
+
+        foreach ($firstInventory->inventoryPvas as $inventoryPva) {
+            $pva = $inventoryPva->productVariationAttribute;
+            $variations = $pva?->variationAttribute?->childVariationAttributes
+                ?->map(fn ($childVa) => $childVa->attribute?->title)
+                ->filter()
+                ->values() ?? collect();
+            $title = ($pva?->product?->title ?? 'Produit') . ($variations->isNotEmpty() ? ' : ' . implode(", ", $variations->toArray()) : '');
             $datas['toWarehouse']['products'][$inventoryPva->product_variation_attribute_id] = [
-                "title" => $inventoryPva->productVariationAttribute->product->title . ' : ' . implode(", ", $variations->toArray()),
+                "title" => $title,
                 "before" => $inventoryPva->quantity,
             ];
         }
-        foreach ($beforeInventory->last()->inventoryPvas as $inventoryPva) {
+        foreach ($lastInventory->inventoryPvas as $inventoryPva) {
             $datas['toWarehouse']['products'][$inventoryPva->product_variation_attribute_id]['after'] = $inventoryPva->quantity;
         }
-        $afterInventory = $deplacement->inventories()->where('warehouse_id', $deplacement->to_warehouse)->get();
-
         foreach ($deplacement->mouvementPvas as $mouvementPva) {
             $datas['toWarehouse']['products'][$mouvementPva->product_variation_attribute_id]['quantity'] = $mouvementPva->quantity;
         }

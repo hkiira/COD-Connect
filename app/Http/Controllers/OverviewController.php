@@ -2,9 +2,11 @@
 
 namespace App\Http\Controllers;
 
+use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Cache;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 use App\Models\Order;
 use App\Services\CatalogOverviewService;
 use App\Services\OperationsOverviewService;
@@ -50,10 +52,89 @@ class OverviewController extends Controller
         $accountId = (int) getAccountUser()->account_id;
         $filters = OperationsOverviewService::logisticsFilters($request->query());
         $stuckDays = (int) $request->query('stuck_days', OperationsOverviewService::DEFAULT_STUCK_DAYS);
+        $options = [
+            'tab'      => (string) $request->query('tab', 'stuck'),
+            'search'   => (string) $request->query('search', ''),
+            'sort_by'  => (string) $request->query('sort_by', 'days'),
+            'sort_dir' => (string) $request->query('sort_dir', 'desc'),
+            'page'     => (int) $request->query('page', 1),
+            'per_page' => (int) $request->query('per_page', 25),
+        ];
 
         return response()->json([
             'status' => 'success',
-            'data'   => $this->operations->logisticsExceptions($accountId, $filters, $stuckDays),
+            'data'   => $this->operations->logisticsExceptions($accountId, $filters, $stuckDays, $options),
+        ]);
+    }
+
+    public function logisticsExceptionsExport(Request $request): StreamedResponse
+    {
+        $accountId = (int) getAccountUser()->account_id;
+        $filters = OperationsOverviewService::logisticsFilters($request->query());
+        $stuckDays = (int) $request->query('stuck_days', OperationsOverviewService::DEFAULT_STUCK_DAYS);
+        $tab = in_array($request->query('tab', 'stuck'), ['stuck', 'receivables', 'returns'], true)
+            ? (string) $request->query('tab', 'stuck')
+            : 'stuck';
+        $isInquiry = $request->query('format') === 'inquiry';
+
+        $rawIds = $request->query('order_ids');
+        $orderIds = [];
+        if (is_array($rawIds)) {
+            $orderIds = array_values(array_filter(array_map('intval', $rawIds)));
+        } elseif (is_string($rawIds) && trim($rawIds) !== '') {
+            $orderIds = array_values(array_filter(array_map('intval', explode(',', $rawIds))));
+        }
+
+        $options = [
+            'search'    => (string) $request->query('search', ''),
+            'sort_by'   => (string) $request->query('sort_by', 'days'),
+            'sort_dir'  => (string) $request->query('sort_dir', 'desc'),
+            'order_ids' => $orderIds,
+        ];
+
+        $query = $this->operations->buildExceptionsTabQuery($accountId, $filters, $stuckDays, $tab, $options, $isInquiry);
+        $filename = "logistics-exceptions-{$tab}-" . now()->format('Ymd-His') . '.csv';
+
+        return response()->streamDownload(function () use ($query, $isInquiry) {
+            $handle = fopen('php://output', 'w');
+            fwrite($handle, "\xEF\xBB\xBF");
+
+            $headers = [
+                'Order Code', 'Tracking Code', 'Status', 'Customer', 'City',
+                'Carrier', 'Pickup Code', 'Amount', 'Fee', 'Days', 'Order Date',
+            ];
+            if ($isInquiry) {
+                $headers[] = 'Phone';
+                $headers[] = 'Address';
+            }
+            fputcsv($handle, $headers);
+
+            $query->chunk(500, function ($rows) use ($handle, $isInquiry) {
+                foreach ($rows as $r) {
+                    $line = [
+                        OperationsOverviewService::csvCell($r->code),
+                        OperationsOverviewService::csvCell($r->shipping_code),
+                        OperationsOverviewService::csvCell(OverviewLabels::orderStatus((int) $r->order_status_id)),
+                        OperationsOverviewService::csvCell($r->customer),
+                        OperationsOverviewService::csvCell($r->city),
+                        OperationsOverviewService::csvCell($r->carrier),
+                        OperationsOverviewService::csvCell($r->pickup_code),
+                        OperationsOverviewService::csvCell(round((float) $r->amount, 2)),
+                        OperationsOverviewService::csvCell(round((float) $r->fee, 2)),
+                        OperationsOverviewService::csvCell((int) $r->days),
+                        OperationsOverviewService::csvCell(Carbon::parse($r->created_at)->toDateString()),
+                    ];
+                    if ($isInquiry) {
+                        $line[] = OperationsOverviewService::csvCell($r->customer_phone ?? '');
+                        $line[] = OperationsOverviewService::csvCell($r->customer_address ?? '');
+                    }
+                    fputcsv($handle, $line);
+                }
+            });
+
+            fclose($handle);
+        }, $filename, [
+            'Content-Type' => 'text/csv; charset=UTF-8',
         ]);
     }
 
@@ -69,6 +150,63 @@ class OverviewController extends Controller
         $filters = OperationsOverviewService::logisticsFilters($request->query());
 
         return $this->buildResponse($request, 'logistics_billing', fn ($dates, $accountId) => $this->operations->logisticsBilling($dates['current'], (int) $accountId, $filters), $filters);
+    }
+
+    public function logisticsBillingOrders(Request $request)
+    {
+        $dates = $this->getDateRanges($request);
+        $accountId = (int) getAccountUser()->account_id;
+        $filters = OperationsOverviewService::logisticsFilters($request->query());
+        $options = $request->only(['carrier_id', 'city_id', 'kind', 'status', 'tariff', 'billed', 'page', 'per_page']);
+
+        return response()->json([
+            'status' => 'success',
+            'data'   => $this->operations->logisticsBillingOrders($dates['current'], $accountId, $filters, $options),
+        ]);
+    }
+
+    public function logisticsBillingDisputeExport(Request $request): StreamedResponse
+    {
+        $dates = $this->getDateRanges($request);
+        $accountId = (int) getAccountUser()->account_id;
+        $filters = OperationsOverviewService::logisticsFilters($request->query());
+        $options = $request->only(['carrier_id', 'city_id', 'kind', 'status', 'tariff', 'billed']);
+        $options['disputes_only'] = empty($options['status']);
+
+        $query = $this->operations->buildBillingOrdersQuery($dates['current'], $accountId, $filters, $options);
+        $filename = 'logistics-billing-disputes-' . now()->format('Ymd-His') . '.csv';
+
+        return response()->streamDownload(function () use ($query) {
+            $handle = fopen('php://output', 'w');
+            fwrite($handle, "\xEF\xBB\xBF");
+
+            fputcsv($handle, [
+                'Order Code', 'Tracking Code', 'Carrier', 'City', 'Kind', 'Status',
+                'Pickup Code', 'Order Date', 'Agreed Tariff', 'Billed Fee', 'Variance',
+            ]);
+
+            $query->chunk(500, function ($rows) use ($handle) {
+                foreach ($rows as $r) {
+                    fputcsv($handle, [
+                        OperationsOverviewService::csvCell($r->code),
+                        OperationsOverviewService::csvCell($r->shipping_code),
+                        OperationsOverviewService::csvCell($r->carrier),
+                        OperationsOverviewService::csvCell($r->city),
+                        OperationsOverviewService::csvCell($r->kind),
+                        OperationsOverviewService::csvCell($r->billing_status),
+                        OperationsOverviewService::csvCell($r->pickup_code),
+                        OperationsOverviewService::csvCell(Carbon::parse($r->created_at)->toDateString()),
+                        OperationsOverviewService::csvCell($r->tariff === null ? '' : round((float) $r->tariff, 2)),
+                        OperationsOverviewService::csvCell(round((float) $r->billed, 2)),
+                        OperationsOverviewService::csvCell($r->difference === null ? '' : round((float) $r->difference, 2)),
+                    ]);
+                }
+            });
+
+            fclose($handle);
+        }, $filename, [
+            'Content-Type' => 'text/csv; charset=UTF-8',
+        ]);
     }
 
     public function procurement(Request $request)
@@ -412,8 +550,11 @@ class OverviewController extends Controller
         $dates = $this->getDateRanges($request);
         $accountId = getAccountUser()->account_id;
         $filterKey = $filters ? '_' . md5(json_encode($filters)) : '';
+        $verKey = str_starts_with((string) $cacheKey, 'logistics')
+            ? '_v' . Cache::get("overview_logistics_ver_{$accountId}", 1)
+            : '';
 
-        $fullCacheKey = "overview_v6_{$cacheKey}_{$accountId}_{$dates['current'][0]->toIso8601String()}_{$dates['current'][1]->toIso8601String()}{$filterKey}";
+        $fullCacheKey = "overview_v6_{$cacheKey}_{$accountId}{$verKey}_{$dates['current'][0]->toIso8601String()}_{$dates['current'][1]->toIso8601String()}{$filterKey}";
 
         $data = Cache::remember($fullCacheKey, self::CACHE_TTL, fn() => $dataCallback($dates, $accountId));
 

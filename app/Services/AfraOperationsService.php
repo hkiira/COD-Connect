@@ -28,12 +28,13 @@ class AfraOperationsService
     {
     }
 
-    /** The account's Afra orders (in an Afra pickup), with what the lists show. */
+    /** The account's Afra orders (in an Afra pickup or direct-sent to Afra), with what the lists show. */
     private function afraOrders(int $accountId)
     {
-        return Order::where('orders.account_id', $accountId)
-            ->whereHas('pickup', fn ($q) => $q->where('carrier_id', AfraShippingClient::carrierId()))
+        $query = Order::where('orders.account_id', $accountId)
             ->with(['customer:id,name', 'city:id,title', 'activePvas']);
+
+        return AfraShippingService::scopeAfraLinked($query);
     }
 
     private function amount(Order $order): float

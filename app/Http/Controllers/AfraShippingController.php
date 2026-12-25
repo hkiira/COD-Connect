@@ -205,25 +205,46 @@ class AfraShippingController extends Controller
     /** Afra statuses, the status comments they can map to, and the current mapping. */
     public function statuses()
     {
-        return $this->attempt(fn () => [
-            'statuses' => $this->service->client($this->accountId())->getStatuses(),
-            'comments' => $this->statusComments(),
-            'mappings' => AfraStatusMapping::where('account_id', $this->accountId())
-                ->where(fn ($q) => $q->whereNotNull('comment_id')->orWhere('is_return', true))
-                ->get(['afra_status_id', 'comment_id', 'is_return']),
-        ]);
+        return $this->attempt(function () {
+            $remoteStatuses = collect($this->service->client($this->accountId())->getStatuses())
+                ->map(function ($status) {
+                    $label = (string) ($status['fr_name'] ?? $status['name'] ?? $status['en_name'] ?? '');
+
+                    return array_merge($status, [
+                        'suggested_category' => AfraStatusMapping::inferFailureCategory($label),
+                        'suggested_attempts' => AfraStatusMapping::parseAttemptCount($label),
+                    ]);
+                })
+                ->values();
+
+            return [
+                'statuses'           => $remoteStatuses,
+                'comments'           => $this->statusComments(),
+                'failure_categories' => AfraStatusMapping::FAILURE_CATEGORIES,
+                'mappings'           => AfraStatusMapping::where('account_id', $this->accountId())
+                    ->where(fn ($q) => $q->whereNotNull('comment_id')
+                        ->orWhere('is_return', true)
+                        ->orWhereNotNull('failure_category')
+                        ->orWhereNotNull('attempt_count'))
+                    ->get(['afra_status_id', 'comment_id', 'is_return', 'failure_category', 'attempt_count']),
+            ];
+        });
     }
 
     /**
-     * Sets what an Afra status does: the comment to apply (comment_id, null to remove) and/or whether
-     * it means the parcel is coming back (is_return). Only the fields sent are changed.
+     * Sets what an Afra status does: the comment to apply (comment_id, null to remove), whether
+     * it means the parcel is coming back (is_return), and optional failure_category / attempt_count.
+     * Only the fields sent are changed.
      */
     public function mapStatus(Request $request)
     {
+        $categoriesRule = implode(',', AfraStatusMapping::FAILURE_CATEGORIES);
         $data = $request->validate([
-            'afra_status_id' => 'required|integer|min:1',
-            'comment_id'     => 'sometimes|nullable|integer',
-            'is_return'      => 'sometimes|boolean',
+            'afra_status_id'   => 'required|integer|min:1',
+            'comment_id'       => 'sometimes|nullable|integer',
+            'is_return'        => 'sometimes|boolean',
+            'failure_category' => 'sometimes|nullable|string|in:'.$categoriesRule,
+            'attempt_count'    => 'sometimes|nullable|integer|min:1|max:20',
         ]);
 
         return $this->attempt(function () use ($data) {
@@ -244,8 +265,14 @@ class AfraShippingController extends Controller
             if (array_key_exists('is_return', $data)) {
                 $mapping->is_return = (bool) $data['is_return'];
             }
+            if (array_key_exists('failure_category', $data)) {
+                $mapping->failure_category = $data['failure_category'] ?: null;
+            }
+            if (array_key_exists('attempt_count', $data)) {
+                $mapping->attempt_count = $data['attempt_count'] !== null ? (int) $data['attempt_count'] : null;
+            }
 
-            if (!$mapping->comment_id && !$mapping->is_return) {
+            if (!$mapping->comment_id && !$mapping->is_return && !$mapping->failure_category && !$mapping->attempt_count) {
                 $mapping->exists && $mapping->delete();
             } else {
                 $mapping->save();
@@ -476,9 +503,10 @@ class AfraShippingController extends Controller
 
     private function afraOrder(int $id): Order
     {
-        return Order::where('account_id', $this->accountId())
-            ->whereHas('pickup', fn ($q) => $q->where('carrier_id', AfraShippingClient::carrierId()))
-            ->findOrFail($id);
+        $query = Order::where('orders.account_id', $this->accountId());
+        AfraShippingService::scopeAfraLinked($query);
+
+        return $query->findOrFail($id);
     }
 
     private function accountId(): int

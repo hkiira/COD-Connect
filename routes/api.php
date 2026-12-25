@@ -250,6 +250,7 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
     Route::resource('payment_types', PaymentTypeController::class);
     Route::resource('payment_methods', PaymentMethodController::class);
     Route::get('carriers/available/{cityId}', [CarrierController::class, 'availableForCity']);
+    Route::put('carriers/{carrierId}/tariffs', [AccountCarrierController::class, 'upsertCityTariff']);
     Route::resource('carriers', CarrierController::class);
     Route::resource('account_carriers', AccountCarrierController::class);
     Route::resource('commission_types', CommissionTypeController::class);
@@ -259,6 +260,9 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
     Route::get('orders/counts', [OrderController::class, 'counts']);
     Route::get('order-sync-settings', [OrderSyncSettingsController::class, 'show']);
     Route::put('order-sync-settings', [OrderSyncSettingsController::class, 'update']);
+    Route::get('order-sync-settings/failures', [OrderSyncSettingsController::class, 'failures']);
+    Route::post('order-sync-settings/failures/retry-bulk', [OrderSyncSettingsController::class, 'retryFailuresBulk']);
+    Route::post('order-sync-settings/failures/{orderId}/retry', [OrderSyncSettingsController::class, 'retryFailure']);
     Route::get('orders/duplicates', [OrderDuplicateController::class, 'index']);
     Route::post('orders/duplicates/bulk-delete', [OrderDuplicateController::class, 'bulkDelete']);
     Route::post('orders/duplicates/merge', [OrderDuplicateController::class, 'merge']);
@@ -305,8 +309,13 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
     Route::resource('image_types', ImageTypeController::class);
     Route::resource('role_types', RoleTypeController::class);
     Route::resource('permission_types', PermissionTypeController::class);
+    Route::get('pickups/lookup-order', [PickupController::class, 'lookupOrder']);
+    Route::post('pickups/preflight', [PickupController::class, 'preflight']);
+    Route::patch('pickups/{id}/status', [PickupController::class, 'updateStatus']);
     Route::resource('pickups', PickupController::class);
     Route::resource('transactions', TransactionController::class);
+    Route::get('shipments/lookup-return', [ShipmentController::class, 'lookupReturn']);
+    Route::post('shipments/{id}/document', [ShipmentController::class, 'uploadDocument']);
     Route::resource('shipments', ShipmentController::class);
     Route::get('shipments/{id}/document', [ShipmentController::class, 'downloadDocument']);
     Route::get('shipments/print/{id}', [ShipmentController::class, 'printShipment']);
@@ -385,8 +394,11 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
     Route::get('overviews/sales', [OverviewController::class, 'sales']);
     Route::get('overviews/logistics', [OverviewController::class, 'logistics']);
     Route::get('overviews/logistics/exceptions', [OverviewController::class, 'logisticsExceptions']);
+    Route::get('overviews/logistics/exceptions/export', [OverviewController::class, 'logisticsExceptionsExport']);
     Route::get('overviews/logistics/cities', [OverviewController::class, 'logisticsCities']);
     Route::get('overviews/logistics/billing', [OverviewController::class, 'logisticsBilling']);
+    Route::get('overviews/logistics/billing/orders', [OverviewController::class, 'logisticsBillingOrders']);
+    Route::get('overviews/logistics/billing/dispute-export', [OverviewController::class, 'logisticsBillingDisputeExport']);
     Route::get('overviews/procurement', [OverviewController::class, 'procurement']);
     Route::get('overviews/catalog', [OverviewController::class, 'catalog']);
     Route::get('overviews/catalog/quality', [OverviewController::class, 'catalogQuality']);

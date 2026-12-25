@@ -80,9 +80,9 @@ class AfraShippingTest extends TestCase
         Schema::create('orders', fn (Blueprint $t) => [$t->id(), $t->string('code')->nullable(), $t->unsignedBigInteger('account_id'), $t->unsignedBigInteger('customer_id'), $t->unsignedBigInteger('pickup_id')->nullable(), $t->unsignedBigInteger('city_id'), $t->unsignedBigInteger('order_status_id'), $t->unsignedBigInteger('shipment_id')->nullable(), $t->unsignedBigInteger('order_id')->nullable(), $t->string('type')->default('sale'), $t->string('shipping_code')->nullable(), $t->decimal('discount', 10, 2)->default(0), $t->decimal('carrier_price', 10, 2)->default(0), $t->decimal('real_carrier_price', 10, 2)->nullable(), $t->text('note')->nullable(), $t->softDeletes(), $t->timestamps()]);
         Schema::create('order_pva', fn (Blueprint $t) => [$t->id(), $t->unsignedBigInteger('order_id'), $t->unsignedBigInteger('product_variation_attribute_id'), $t->unsignedBigInteger('order_status_id'), $t->integer('quantity'), $t->decimal('damaged_quantity', 10, 2)->default(0), $t->decimal('price', 10, 2), $t->decimal('realprice', 10, 2)->nullable(), $t->decimal('initial_price', 10, 2)->nullable(), $t->decimal('discount', 10, 2)->nullable(), $t->softDeletes(), $t->timestamps()]);
         Schema::create('order_comment', fn (Blueprint $t) => [$t->id(), $t->unsignedBigInteger('order_id'), $t->unsignedBigInteger('comment_id')->nullable(), $t->unsignedBigInteger('account_user_id'), $t->unsignedBigInteger('order_status_id'), $t->string('title')->nullable(), $t->dateTime('postpone')->nullable(), $t->integer('score')->nullable(), $t->string('type')->default('comment'), $t->softDeletes(), $t->timestamps()]);
-        Schema::create('afra_status_mappings', fn (Blueprint $t) => [$t->id(), $t->unsignedBigInteger('account_id'), $t->unsignedBigInteger('afra_status_id'), $t->unsignedBigInteger('comment_id')->nullable(), $t->boolean('is_return')->default(false), $t->unsignedBigInteger('order_status_id')->nullable(), $t->timestamps()]);
+        Schema::create('afra_status_mappings', fn (Blueprint $t) => [$t->id(), $t->unsignedBigInteger('account_id'), $t->unsignedBigInteger('afra_status_id'), $t->unsignedBigInteger('comment_id')->nullable(), $t->boolean('is_return')->default(false), $t->string('failure_category', 32)->nullable(), $t->unsignedTinyInteger('attempt_count')->nullable(), $t->unsignedBigInteger('order_status_id')->nullable(), $t->timestamps()]);
         Schema::create('afra_sync_runs', fn (Blueprint $t) => [$t->id(), $t->unsignedBigInteger('account_id'), $t->unsignedBigInteger('account_user_id')->nullable(), $t->unsignedBigInteger('pickup_id')->nullable(), $t->string('kind'), $t->string('status'), $t->integer('processed')->default(0), $t->integer('synchronized')->default(0), $t->integer('skipped')->default(0), $t->integer('failed')->default(0), $t->text('message')->nullable(), $t->timestamps()]);
-        Schema::create('afra_order_operations', fn (Blueprint $t) => [$t->id(), $t->unsignedBigInteger('order_id')->unique(), $t->string('create_state')->nullable(), $t->timestamp('create_attempted_at')->nullable(), $t->string('return_state')->nullable(), $t->string('delete_state')->nullable(), $t->string('exchange_state')->nullable(), $t->string('remote_status')->nullable(), $t->timestamp('remote_status_at')->nullable(), $t->string('applied_status')->nullable(), $t->timestamp('missing_since')->nullable(), $t->text('last_error')->nullable(), $t->timestamps()]);
+        Schema::create('afra_order_operations', fn (Blueprint $t) => [$t->id(), $t->unsignedBigInteger('order_id')->unique(), $t->string('create_state')->nullable(), $t->timestamp('create_attempted_at')->nullable(), $t->string('return_state')->nullable(), $t->string('delete_state')->nullable(), $t->string('exchange_state')->nullable(), $t->string('remote_status')->nullable(), $t->timestamp('remote_status_at')->nullable(), $t->string('applied_status')->nullable(), $t->string('failure_category', 32)->nullable(), $t->unsignedTinyInteger('attempt_count')->nullable(), $t->timestamp('missing_since')->nullable(), $t->text('last_error')->nullable(), $t->timestamps()]);
     }
 
     private function makeOrder(int $id, int $city = 1): void
@@ -401,8 +401,8 @@ class AfraShippingTest extends TestCase
     public function test_status_sync_updates_only_orders_en_cours_and_applies_a_mapping_added_later(): void
     {
         DB::table('orders')->where('id', 1)->update(['shipping_code' => 'AF-1', 'order_status_id' => 6]);
-        $this->makeOrder(2); // "En souffrance": not updated from Afra
-        DB::table('orders')->where('id', 2)->update(['shipping_code' => 'AF-2', 'order_status_id' => 9]);
+        $this->makeOrder(2); // "Livrée" (terminal): not updated from Afra
+        DB::table('orders')->where('id', 2)->update(['shipping_code' => 'AF-2', 'order_status_id' => 7]);
         Http::fake(function ($request) {
             $url = $request->url();
             if (str_ends_with($url, '/login')) return Http::response(['access_token' => 'token']);
@@ -425,7 +425,7 @@ class AfraShippingTest extends TestCase
         DB::table('afra_status_mappings')->insert(['account_id' => 1, 'afra_status_id' => 5, 'comment_id' => 25]);
         $service->syncStatuses($run());
         $this->assertSame(7, (int) Order::find(1)->order_status_id);
-        $this->assertSame(9, (int) Order::find(2)->order_status_id);
+        $this->assertSame(7, (int) Order::find(2)->order_status_id);
         $this->assertDatabaseMissing('afra_order_operations', ['order_id' => 2, 'remote_status' => 'Livré']);
     }
 

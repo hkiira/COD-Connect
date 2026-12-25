@@ -17,6 +17,7 @@ use App\Notifications\AppAlert;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Notification;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 
 /**
@@ -28,14 +29,20 @@ class AfraShippingService
     /** Status that makes the app ask Afra to send the parcel back (chosen by the business). */
     public const RETURN_STATUS = 9;
 
-    /** Only orders "En cours" (in delivery) are updated from Afra's statuses (business choice). */
-    public const SYNCED_STATUSES = [6];
+    /** Statuses pulled from Afra even when the order has no Afra number yet. */
+    public const SYNCED_STATUSES = [6, 9];
+
+    /** Statuses synced from Afra when the order already has a tracking number (direct-sent confirmed/prep included). */
+    public const CODED_SYNCED_STATUSES = [4, 5, 6, 9];
 
     public const DELIVERED_STATUS = 7;
     public const CANCELLED_STATUS = 8;
     /** Only a payment slip (FL) / a return slip (FR) may set these: they carry the money / the stock. */
     public const PAID_STATUS = 10;
     public const RETURNED_STATUS = 11;
+
+    /** Statuses owned by delivery/payment/return slips that remote Afra sync must never overwrite. */
+    public const TERMINAL_SLIP_STATUSES = [self::DELIVERED_STATUS, self::PAID_STATUS, self::RETURNED_STATUS];
 
     /** Afra statuses before the parcel is picked up: the order can still be deleted at Afra. */
     private const BEFORE_PICKUP = ['en attente', 'confirmation en attente', 'confirme', 'reconfirme', 'en preparation'];
@@ -60,6 +67,35 @@ class AfraShippingService
     public static function isAfraOrder(Order $order): bool
     {
         return (int) $order->pickup?->carrier_id === AfraShippingClient::carrierId();
+    }
+
+    /**
+     * Scopes an Order query to orders linked to Afra either via an Afra pickup,
+     * or (when pickup_id is NULL) via an afra_order_operations record — or, if the
+     * orders table exposes a carrier_id column, explicit Afra carrier_id + shipping_code.
+     * Bare non-empty shipping_code alone is never matched for pickup-less orders.
+     */
+    public static function scopeAfraLinked($query)
+    {
+        $afraId = AfraShippingClient::carrierId();
+        $hasCarrierColumn = Schema::hasColumn('orders', 'carrier_id');
+
+        return $query->where(function ($q) use ($afraId, $hasCarrierColumn) {
+            $q->whereHas('pickup', fn ($p) => $p->where('carrier_id', $afraId))
+                ->orWhere(function ($direct) use ($afraId, $hasCarrierColumn) {
+                    $direct->whereNull('orders.pickup_id')
+                        ->where(function ($match) use ($afraId, $hasCarrierColumn) {
+                            $match->whereHas('afraOperation');
+                            if ($hasCarrierColumn) {
+                                $match->orWhere(function ($c) use ($afraId) {
+                                    $c->where('orders.carrier_id', $afraId)
+                                        ->whereNotNull('orders.shipping_code')
+                                        ->where('orders.shipping_code', '!=', '');
+                                });
+                            }
+                        });
+                });
+        });
     }
 
     // region settings
@@ -407,7 +443,8 @@ class AfraShippingService
     /** Asks Afra to send the parcel back. Sent once; a refused request can be retried by hand. */
     public function requestReturn(Order $order, int $actorId, bool $manualRetry = false): array
     {
-        if (!$order->shipping_code || !self::isAfraOrder($order)) {
+        $isDirectAfra = $order->pickup_id === null && $order->afraOperation()->exists();
+        if (!$order->shipping_code || (!self::isAfraOrder($order) && !$isDirectAfra)) {
             return ['success' => false, 'message' => 'Commande Afra non éligible.'];
         }
 
@@ -675,11 +712,21 @@ class AfraShippingService
         $accountId = (int) $run->account_id;
         $client = $this->client($accountId);
 
-        $inProgress = fn () => Order::where('account_id', $accountId)
-            ->whereIn('order_status_id', self::SYNCED_STATUSES)->whereNull('shipment_id')
-            ->whereHas('pickup', fn ($q) => $q->where('carrier_id', AfraShippingClient::carrierId()));
-        $open = $inProgress()->whereNotNull('shipping_code')->pluck('id', 'shipping_code');
-        $withoutNumber = $inProgress()->whereNull('shipping_code')->pluck('id', 'code')
+        $baseQuery = function () use ($accountId) {
+            $q = Order::where('orders.account_id', $accountId)->whereNull('orders.shipment_id');
+            self::scopeAfraLinked($q);
+
+            return $q;
+        };
+        $open = $baseQuery()
+            ->whereIn('orders.order_status_id', self::CODED_SYNCED_STATUSES)
+            ->whereNotNull('orders.shipping_code')
+            ->where('orders.shipping_code', '!=', '')
+            ->pluck('orders.id', 'orders.shipping_code');
+        $withoutNumber = $baseQuery()
+            ->whereIn('orders.order_status_id', self::SYNCED_STATUSES)
+            ->where(fn ($q) => $q->whereNull('orders.shipping_code')->orWhere('orders.shipping_code', ''))
+            ->pluck('orders.id', 'orders.code')
             ->mapWithKeys(fn ($id, $code) => [mb_strtolower((string) $code) => $id]);
         if ($open->isEmpty() && $withoutNumber->isEmpty()) {
             $run->update(['message' => 'Aucune commande Afra en cours.']);
@@ -690,7 +737,7 @@ class AfraShippingService
 
         $statusIds = collect($client->getStatuses())
             ->mapWithKeys(fn ($s) => [self::normalize((string) ($s['fr_name'] ?? '')) => (int) ($s['id'] ?? 0)]);
-        $comments = AfraStatusMapping::where('account_id', $accountId)->whereNotNull('comment_id')
+        $mappings = AfraStatusMapping::where('account_id', $accountId)
             ->with('comment.parentComment')->get()->keyBy('afra_status_id');
 
         $remaining = $open->keys()->flip();
@@ -744,8 +791,8 @@ class AfraShippingService
 
                 $run->increment('processed');
                 $status = trim((string) ($remote['status'] ?? ''));
-                $comment = $comments->get($statusIds->get(self::normalize($status)))?->comment;
-                $outcome = $this->applyRemoteStatus(Order::find($orderId), $status, $comment, (int) $run->account_user_id);
+                $mapping = $mappings->get($statusIds->get(self::normalize($status)));
+                $outcome = $this->applyRemoteStatus(Order::find($orderId), $status, $mapping, (int) $run->account_user_id);
                 if ($outcome === 'unmapped') {
                     $unmapped[$status ?: '(vide)'] = ($unmapped[$status ?: '(vide)'] ?? 0) + 1;
                     $outcome = 'skipped';
@@ -804,14 +851,34 @@ class AfraShippingService
     /**
      * Keeps the last Afra status of the order (used by the returns list and the order page), and applies
      * the mapped comment when this status was not applied yet: a status that had no mapping when it was
-     * first seen is applied as soon as it gets one.
+     * first seen is applied as soon as it gets one. Never overwrites terminal slip statuses (7/10/11).
      */
-    private function applyRemoteStatus(Order $order, string $status, ?Comment $comment, int $actorId): string
+    private function applyRemoteStatus(Order $order, string $status, ?AfraStatusMapping $mapping, int $actorId): string
     {
         $operation = AfraOrderOperation::firstOrCreate(['order_id' => $order->id]);
+        $failureCategory = $mapping?->failure_category ?? AfraStatusMapping::inferFailureCategory($status);
+        $attemptCount = $mapping?->attempt_count ?? AfraStatusMapping::parseAttemptCount($status);
+
+        $opUpdates = [];
         if ($operation->remote_status !== $status) {
-            $operation->update(['remote_status' => $status, 'remote_status_at' => now()]);
+            $opUpdates['remote_status'] = $status;
+            $opUpdates['remote_status_at'] = now();
         }
+        if ($operation->failure_category !== $failureCategory) {
+            $opUpdates['failure_category'] = $failureCategory;
+        }
+        if ($operation->attempt_count !== $attemptCount) {
+            $opUpdates['attempt_count'] = $attemptCount;
+        }
+        if ($opUpdates) {
+            $operation->update($opUpdates);
+        }
+
+        if (in_array((int) $order->order_status_id, self::TERMINAL_SLIP_STATUSES, true)) {
+            return 'skipped';
+        }
+
+        $comment = $mapping?->comment;
         if (!$comment) {
             return 'unmapped';
         }
@@ -819,7 +886,9 @@ class AfraShippingService
             return 'skipped';
         }
 
-        $this->addStatusComment($order, $comment, 'Afra: '.$status, $actorId);
+        if (!$this->addStatusComment($order, $comment, 'Afra: '.$status, $actorId)) {
+            return 'skipped';
+        }
         $operation->update(['applied_status' => $status]);
 
         return 'synchronized';
@@ -829,9 +898,14 @@ class AfraShippingService
      * Same effect as an agent choosing this comment (OrderController::changeStatus): the comment is
      * added to the history and the order takes the comment's status. Done here so that statuses
      * coming from Afra never trigger the outgoing Afra calls (update / return request).
+     * Guards against overwriting terminal slip statuses (7/10/11) or writing slip-only 10/11.
      */
-    private function addStatusComment(Order $order, Comment $comment, string $title, int $actorId): void
+    private function addStatusComment(Order $order, Comment $comment, string $title, int $actorId): bool
     {
+        if (in_array((int) $order->order_status_id, self::TERMINAL_SLIP_STATUSES, true)) {
+            return false;
+        }
+
         if (!function_exists('calculateDayBasedScore')) {
             require_once app_path('Helpers/OrderScoreHelper.php');
         }
@@ -839,6 +913,10 @@ class AfraShippingService
         $statusId = (int) $comment->statut === 2
             ? (int) $order->order_status_id
             : (int) ($comment->new_statut ?: $comment->parentComment?->current_statut ?: $order->order_status_id);
+
+        if (in_array($statusId, [self::PAID_STATUS, self::RETURNED_STATUS], true)) {
+            return false;
+        }
 
         $comment->orders()->attach($order->id, [
             'title'           => mb_substr($title, 0, 255),
@@ -854,6 +932,8 @@ class AfraShippingService
             $order->update(['order_status_id' => $statusId]);
             $order->orderPvas()->where('order_status_id', $oldStatus)->update(['order_status_id' => $statusId]);
         }
+
+        return true;
     }
 
     // endregion

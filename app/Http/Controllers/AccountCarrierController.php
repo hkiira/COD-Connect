@@ -13,6 +13,7 @@ use App\Models\User;
 use App\Models\Image;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Cache;
 
 class AccountCarrierController extends Controller
 {
@@ -257,6 +258,66 @@ class AccountCarrierController extends Controller
         ]);
     }
 
+
+    /**
+     * Upserts an account-specific carrier city tariff and immediately busts logistics overview caches.
+     */
+    public function upsertCityTariff(Request $request, $carrierId)
+    {
+        $accountId = (int) getAccountUser()->account_id;
+        $accountCarrier = AccountCarrier::where([
+            'account_id' => $accountId,
+            'carrier_id' => (int) $carrierId,
+            'statut'     => 1,
+        ])->first();
+
+        if (!$accountCarrier) {
+            return response()->json([
+                'statut'  => 0,
+                'message' => 'Transporteur actif introuvable pour ce compte.',
+            ], 404);
+        }
+
+        $data = $request->validate([
+            'city_id'       => ['required', 'integer', 'exists:cities,id'],
+            'price'         => ['required', 'numeric', 'min:0'],
+            'return'        => ['required', 'numeric', 'min:0'],
+            'delivery_time' => ['nullable', 'integer', 'min:0', 'max:720'],
+        ]);
+
+        $cityId = (int) $data['city_id'];
+        $existing = AccountCarrierCity::where([
+            'account_carrier_id' => $accountCarrier->id,
+            'city_id'            => $cityId,
+        ])->first();
+
+        $tariff = AccountCarrierCity::updateOrCreate(
+            [
+                'account_carrier_id' => $accountCarrier->id,
+                'city_id'            => $cityId,
+            ],
+            [
+                'price'         => (float) $data['price'],
+                'return'        => (float) $data['return'],
+                'delivery_time' => array_key_exists('delivery_time', $data) && $data['delivery_time'] !== null
+                    ? (int) $data['delivery_time']
+                    : ($existing?->delivery_time ?? 24),
+                'statut'        => 1,
+            ]
+        );
+
+        $verKey = "overview_logistics_ver_{$accountId}";
+        if (!Cache::has($verKey)) {
+            Cache::forever($verKey, 2);
+        } else {
+            Cache::increment($verKey);
+        }
+
+        return response()->json([
+            'statut' => 1,
+            'data'   => $tariff,
+        ]);
+    }
 
     public function destroy($id)
     {
