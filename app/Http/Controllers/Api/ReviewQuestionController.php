@@ -15,7 +15,8 @@ class ReviewQuestionController extends Controller
      */
     public function index()
     {
-        $questions = ReviewQuestion::with('options')->orderBy('id')->get();
+        $accountId = (int) getAccountUser()->account_id;
+        $questions = ReviewQuestion::forAccount($accountId)->with('options')->orderBy('id')->get();
         return response()->json(['data' => $questions]);
     }
 
@@ -24,10 +25,13 @@ class ReviewQuestionController extends Controller
      */
     public function store(Request $request)
     {
+        $accountId = (int) getAccountUser()->account_id;
+
         $validator = Validator::make($request->all(), [
             'text' => 'required|string|max:255',
             'type' => 'required|string|in:stars,multiselect,text',
             'is_active' => 'required|boolean',
+            'is_required' => 'sometimes|boolean',
             'options' => 'nullable|array|required_if:type,multiselect',
             'options.*.label' => 'required|string|max:255',
             'options.*.value' => 'required|string|max:255',
@@ -37,8 +41,14 @@ class ReviewQuestionController extends Controller
             return response()->json(['errors' => $validator->errors()], 422);
         }
 
-        $question = DB::transaction(function () use ($request) {
-            $question = ReviewQuestion::create($request->only(['text', 'type', 'is_active']));
+        $question = DB::transaction(function () use ($request, $accountId) {
+            $question = ReviewQuestion::create([
+                'account_id' => $accountId,
+                'text' => $request->input('text'),
+                'type' => $request->input('type'),
+                'is_active' => $request->boolean('is_active'),
+                'is_required' => $request->boolean('is_required', true),
+            ]);
 
             if ($request->type === 'multiselect' && $request->has('options')) {
                 $question->options()->createMany($request->options);
@@ -52,20 +62,33 @@ class ReviewQuestionController extends Controller
     /**
      * Display the specified review question.
      */
-    public function show(ReviewQuestion $question)
+    public function show(ReviewQuestion $reviewQuestion)
     {
-        return response()->json(['data' => $question->load('options')]);
+        $accountId = (int) getAccountUser()->account_id;
+
+        if ($reviewQuestion->account_id !== null && (int) $reviewQuestion->account_id !== $accountId) {
+            return response()->json(['message' => 'Question not found.'], 404);
+        }
+
+        return response()->json(['data' => $reviewQuestion->load('options')]);
     }
 
     /**
      * Update the specified review question in storage.
      */
-    public function update(Request $request, ReviewQuestion $question)
+    public function update(Request $request, ReviewQuestion $reviewQuestion)
     {
+        $accountId = (int) getAccountUser()->account_id;
+
+        if ($reviewQuestion->account_id === null || (int) $reviewQuestion->account_id !== $accountId) {
+            return response()->json(['message' => 'You are not authorized to modify this question.'], 403);
+        }
+
         $validator = Validator::make($request->all(), [
             'text' => 'required|string|max:255',
             'type' => 'required|string|in:stars,multiselect,text',
             'is_active' => 'required|boolean',
+            'is_required' => 'sometimes|boolean',
             'options' => 'nullable|array|required_if:type,multiselect',
             'options.*.id' => 'nullable|integer|exists:review_question_options,id',
             'options.*.label' => 'required|string|max:255',
@@ -76,8 +99,12 @@ class ReviewQuestionController extends Controller
             return response()->json(['errors' => $validator->errors()], 422);
         }
 
-        DB::transaction(function () use ($request, $question) {
-            $question->update($request->only(['text', 'type', 'is_active']));
+        DB::transaction(function () use ($request, $reviewQuestion) {
+            $data = $request->only(['text', 'type', 'is_active']);
+            if ($request->has('is_required')) {
+                $data['is_required'] = $request->boolean('is_required');
+            }
+            $reviewQuestion->update($data);
 
             if ($request->type === 'multiselect') {
                 $optionIdsToKeep = [];
@@ -85,33 +112,39 @@ class ReviewQuestionController extends Controller
                 if ($request->has('options')) {
                     foreach ($request->options as $optionData) {
                         if (isset($optionData['id'])) {
-                            $option = $question->options()->find($optionData['id']);
+                            $option = $reviewQuestion->options()->find($optionData['id']);
                             if ($option) {
                                 $option->update($optionData);
                                 $optionIdsToKeep[] = $option->id;
                             }
                         } else {
-                            $newOption = $question->options()->create($optionData);
+                            $newOption = $reviewQuestion->options()->create($optionData);
                             $optionIdsToKeep[] = $newOption->id;
                         }
                     }
                 }
                 
-                $question->options()->whereNotIn('id', $optionIdsToKeep)->delete();
+                $reviewQuestion->options()->whereNotIn('id', $optionIdsToKeep)->delete();
             } else {
-                $question->options()->delete();
+                $reviewQuestion->options()->delete();
             }
         });
 
-        return response()->json(['data' => $question->load('options'), 'message' => 'Question updated successfully.']);
+        return response()->json(['data' => $reviewQuestion->load('options'), 'message' => 'Question updated successfully.']);
     }
 
     /**
      * Remove the specified review question from storage.
      */
-    public function destroy(ReviewQuestion $question)
+    public function destroy(ReviewQuestion $reviewQuestion)
     {
-        $question->delete();
+        $accountId = (int) getAccountUser()->account_id;
+
+        if ($reviewQuestion->account_id === null || (int) $reviewQuestion->account_id !== $accountId) {
+            return response()->json(['message' => 'You are not authorized to delete this question.'], 403);
+        }
+
+        $reviewQuestion->delete();
         return response()->json(null, 204);
     }
 }

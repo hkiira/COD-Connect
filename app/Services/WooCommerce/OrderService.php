@@ -9,6 +9,7 @@ use App\Models\Warehouse;
 use App\Models\WooCommerce\OrderLink;
 use App\Models\WooCommerce\Store;
 use App\Models\WooCommerce\SyncLog;
+use App\Models\WooCommerce\VariationLink;
 use App\Support\AccountContext;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -107,7 +108,7 @@ class OrderService
      */
     public function import(array $inputs, ?string $wcUpdateStatus = null): array
     {
-        $wcUpdateStatus ??= $this->store->wc_status_after_import ?: 'completed';
+        $wcUpdateStatus ??= $this->store->wc_status_after_import ?: 'processing';
         $accountId = (int) $this->store->account_id;
 
         return AccountContext::run($accountId, function () use ($inputs, $wcUpdateStatus, $accountId) {

@@ -10,6 +10,7 @@ use App\Services\CatalogOverviewService;
 use App\Services\OperationsOverviewService;
 use App\Support\OverviewLabels;
 use App\Support\DateRangeNormalizer;
+use App\Support\Orders\OrderStatus;
 
 class OverviewController extends Controller
 {
@@ -107,38 +108,112 @@ class OverviewController extends Controller
     //region Data Fetching (Sales)
     private function getSalesSummary($dates, $accountId)
     {
-        $currentRevenue = $this->getRevenueQuery($dates['current'], $accountId)->sum(DB::raw('order_pva.price * order_pva.quantity'));
-        $prevRevenue = $this->getRevenueQuery($dates['previous'], $accountId)->sum(DB::raw('order_pva.price * order_pva.quantity'));
+        $currentMetrics = $this->getRevenueMetrics($dates['current'], (int) $accountId);
+        $prevMetrics = $this->getRevenueMetrics($dates['previous'], (int) $accountId);
+
+        $currentRevenue = $currentMetrics['revenue'];
+        $prevRevenue = $prevMetrics['revenue'];
+        $currentEligibleOrders = $currentMetrics['eligible_orders'];
+        $prevEligibleOrders = $prevMetrics['eligible_orders'];
 
         $currentOrders = Order::where('account_id', $accountId)->whereBetween('created_at', $dates['current'])->count();
         $prevOrders = Order::where('account_id', $accountId)->whereBetween('created_at', $dates['previous'])->count();
         
-        $currentAvgOrderValue = $currentOrders > 0 ? $currentRevenue / $currentOrders : 0;
-        $prevAvgOrderValue = $prevOrders > 0 ? $prevRevenue / $prevOrders : 0;
+        $currentAvgOrderValue = $currentEligibleOrders > 0 ? $currentRevenue / $currentEligibleOrders : 0;
+        $prevAvgOrderValue = $prevEligibleOrders > 0 ? $prevRevenue / $prevEligibleOrders : 0;
         
         $currentOffers = DB::table('offers')->where('account_id', $accountId)->whereBetween('created_at', $dates['current'])->whereNull('deleted_at')->count();
         $prevOffers = DB::table('offers')->where('account_id', $accountId)->whereBetween('created_at', $dates['previous'])->whereNull('deleted_at')->count();
 
+        $currConvStats = $this->getConversionStats($dates['current'], (int) $accountId);
+        $prevConvStats = $this->getConversionStats($dates['previous'], (int) $accountId);
+        $currConv = $currConvStats['conversion_rate'];
+        $prevConv = $prevConvStats['conversion_rate'];
+        $currDeliveryRate = $currConvStats['delivery_rate'];
+        $currConfirmed = $currConvStats['confirmed_count'];
+        $currDecided = $currConvStats['decided_count'];
+
         return [
-            'total_revenue'         => $this->formatMetric($currentRevenue, $prevRevenue, true),
-            'total_orders'          => $this->formatMetric($currentOrders, $prevOrders),
-            'avg_order_value'       => $this->formatMetric($currentAvgOrderValue, $prevAvgOrderValue, true),
-            'total_offers'          => $this->formatMetric($currentOffers, $prevOffers),
+            'total_revenue'          => $this->formatMetric($currentRevenue, $prevRevenue, true),
+            'total_orders'           => $this->formatMetric($currentOrders, $prevOrders),
+            'avg_order_value'        => $this->formatMetric($currentAvgOrderValue, $prevAvgOrderValue, true),
+            'total_offers'           => $this->formatMetric($currentOffers, $prevOffers),
+            'conversion_rate'        => [
+                'value'           => round($currConv, 1),
+                'trend'           => round($currConv - $prevConv, 1),
+                'delivery_rate'   => round($currDeliveryRate, 1),
+                'confirmed_count' => $currConfirmed,
+                'decided_count'   => $currDecided,
+            ],
             'customer_satisfaction'  => $this->getCustomerSatisfaction($dates, $accountId),
             'reviewed_shipped_ratio' => $this->getReviewedShippedRatio($dates, $accountId),
         ];
     }
 
+    private function getConversionStats(array $dates, int $accountId): array
+    {
+        $row = DB::table('orders')
+            ->where('account_id', $accountId)
+            ->where('type', 'sale')
+            ->whereNull('deleted_at')
+            ->whereBetween('created_at', $dates)
+            ->selectRaw('
+                SUM(CASE WHEN order_status_id IN (?, ?, ?, ?, ?, ?, ?) THEN 1 ELSE 0 END) as confirmed_count,
+                SUM(CASE WHEN order_status_id IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) THEN 1 ELSE 0 END) as decided_count,
+                SUM(CASE WHEN order_status_id IN (?, ?) THEN 1 ELSE 0 END) as delivered_count,
+                SUM(CASE WHEN order_status_id = ? THEN 1 ELSE 0 END) as returned_count
+            ', [
+                OrderStatus::CONFIRMED,
+                OrderStatus::IN_PREPARATION,
+                OrderStatus::IN_DELIVERY,
+                OrderStatus::DELIVERED,
+                OrderStatus::IN_TROUBLE,
+                OrderStatus::PAID,
+                OrderStatus::RETURNED,
+                OrderStatus::ABANDONED,
+                OrderStatus::OUT_OF_STOCK,
+                OrderStatus::CONFIRMED,
+                OrderStatus::IN_PREPARATION,
+                OrderStatus::IN_DELIVERY,
+                OrderStatus::DELIVERED,
+                OrderStatus::CANCELLED,
+                OrderStatus::IN_TROUBLE,
+                OrderStatus::PAID,
+                OrderStatus::RETURNED,
+                OrderStatus::DELIVERED,
+                OrderStatus::PAID,
+                OrderStatus::RETURNED,
+            ])
+            ->first();
+
+        $confirmed = (int) ($row->confirmed_count ?? 0);
+        $decided = (int) ($row->decided_count ?? 0);
+        $delivered = (int) ($row->delivered_count ?? 0);
+        $returned = (int) ($row->returned_count ?? 0);
+
+        $conv = $decided > 0 ? ($confirmed / $decided) * 100 : 0.0;
+        $deliveryRate = ($delivered + $returned) > 0 ? ($delivered / ($delivered + $returned)) * 100 : 0.0;
+
+        return [
+            'confirmed_count' => $confirmed,
+            'decided_count'   => $decided,
+            'conversion_rate' => $conv,
+            'delivery_rate'   => $deliveryRate,
+        ];
+    }
+
     private function getReviewedShippedRatio($dates, $accountId)
     {
-        $shippedStatuses = [6, 7, 9, 10, 11];
+        $shippedStatuses = [OrderStatus::DELIVERED, OrderStatus::PAID];
 
         $currentShippedCount = Order::where('account_id', $accountId)
+            ->where('type', 'sale')
             ->whereIn('order_status_id', $shippedStatuses)
             ->whereBetween('created_at', $dates['current'])
             ->count();
 
         $currentReviewedCount = Order::where('account_id', $accountId)
+            ->where('type', 'sale')
             ->whereIn('order_status_id', $shippedStatuses)
             ->whereBetween('created_at', $dates['current'])
             ->whereHas('review')
@@ -147,11 +222,13 @@ class OverviewController extends Controller
         $currentRatio = $currentShippedCount > 0 ? ($currentReviewedCount / $currentShippedCount) * 100 : 0;
 
         $prevShippedCount = Order::where('account_id', $accountId)
+            ->where('type', 'sale')
             ->whereIn('order_status_id', $shippedStatuses)
             ->whereBetween('created_at', $dates['previous'])
             ->count();
 
         $prevReviewedCount = Order::where('account_id', $accountId)
+            ->where('type', 'sale')
             ->whereIn('order_status_id', $shippedStatuses)
             ->whereBetween('created_at', $dates['previous'])
             ->whereHas('review')
@@ -170,11 +247,35 @@ class OverviewController extends Controller
         return DB::table('order_pva')
             ->join('orders', 'order_pva.order_id', '=', 'orders.id')
             ->where('orders.account_id', $accountId)
+            ->where('orders.type', 'sale')
             ->whereBetween('orders.created_at', $dates)
             ->whereNull('orders.deleted_at')
-            ->whereNotIn('order_pva.order_status_id', [2, 3])
+            ->whereNull('order_pva.deleted_at')
+            ->whereNotIn('order_pva.order_status_id', [OrderStatus::ABANDONED, OrderStatus::OUT_OF_STOCK])
             // abandoned, out of stock, cancelled and returned orders are not revenue
-            ->whereNotIn('orders.order_status_id', [2, 3, 8, 11]);
+            ->whereNotIn('orders.order_status_id', [
+                OrderStatus::ABANDONED,
+                OrderStatus::OUT_OF_STOCK,
+                OrderStatus::CANCELLED,
+                OrderStatus::RETURNED,
+            ]);
+    }
+
+    private function getRevenueMetrics(array $dates, int $accountId): array
+    {
+        $perOrderSub = $this->getRevenueQuery($dates, $accountId)
+            ->selectRaw('orders.id, GREATEST(0, SUM(order_pva.price * order_pva.quantity) - COALESCE(orders.discount, 0)) as order_revenue')
+            ->groupBy('orders.id', 'orders.discount');
+
+        $row = DB::query()
+            ->fromSub($perOrderSub, 'order_totals')
+            ->selectRaw('COALESCE(SUM(order_revenue), 0) as revenue, COUNT(*) as eligible_orders')
+            ->first();
+
+        return [
+            'revenue'         => (float) ($row->revenue ?? 0),
+            'eligible_orders' => (int) ($row->eligible_orders ?? 0),
+        ];
     }
     
     private function getOrdersByStatus($dates, $accountId)
@@ -188,8 +289,9 @@ class OverviewController extends Controller
             ->groupBy('order_statuses.id', 'order_statuses.title')
             ->get()
             ->map(fn ($row) => (object) [
-                'status' => OverviewLabels::orderStatus($row->id, $row->title),
-                'count'  => $row->count,
+                'status_id' => (int) $row->id,
+                'status'    => OverviewLabels::orderStatus($row->id, $row->title),
+                'count'     => $row->count,
             ]);
     }
     
@@ -211,7 +313,12 @@ class OverviewController extends Controller
         return $this->getRevenueQuery($dates['current'], $accountId)
             ->join('product_variation_attribute', 'order_pva.product_variation_attribute_id', '=', 'product_variation_attribute.id')
             ->join('products', 'product_variation_attribute.product_id', '=', 'products.id')
-            ->select('products.id', 'products.title as name', DB::raw('SUM(order_pva.quantity) as quantity_sold'))
+            ->select(
+                'products.id',
+                'products.title as name',
+                DB::raw('SUM(order_pva.quantity) as quantity_sold'),
+                DB::raw('SUM(order_pva.price * order_pva.quantity) as revenue')
+            )
             ->groupBy('products.id', 'products.title')
             ->orderByDesc('quantity_sold')
             ->limit(5)
@@ -231,6 +338,7 @@ class OverviewController extends Controller
                 'code'       => $order->code,
                 'customer'   => $order->customer?->name ?? 'N/A',
                 'amount'     => $order->calculateActivePvasTotalValue(),
+                'status_id'  => (int) $order->order_status_id,
                 'status'     => OverviewLabels::orderStatus($order->order_status_id, $order->orderStatus?->title) ?? 'N/A',
                 'created_at' => $order->created_at->toDateString(),
             ]);
@@ -305,7 +413,7 @@ class OverviewController extends Controller
         $accountId = getAccountUser()->account_id;
         $filterKey = $filters ? '_' . md5(json_encode($filters)) : '';
 
-        $fullCacheKey = "overview_v5_{$cacheKey}_{$accountId}_{$dates['current'][0]->toIso8601String()}_{$dates['current'][1]->toIso8601String()}{$filterKey}";
+        $fullCacheKey = "overview_v6_{$cacheKey}_{$accountId}_{$dates['current'][0]->toIso8601String()}_{$dates['current'][1]->toIso8601String()}{$filterKey}";
 
         $data = Cache::remember($fullCacheKey, self::CACHE_TTL, fn() => $dataCallback($dates, $accountId));
 

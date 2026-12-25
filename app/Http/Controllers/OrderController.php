@@ -217,20 +217,24 @@ class OrderController extends Controller
                     'delivered_count' => 0,
                     'returned_count' => 0,
                     'pending_count' => 0,
+                    'cancelled_count' => 0,
                     'total_orders' => 0,
                     'lifetime_value' => 0.0,
                     'delivery_rate' => null,
                     'return_rate' => 0.0,
                     'tier' => 'Regular',
+                    'is_high_value_risky' => false,
                     'trust_level' => 'new',
                 ];
                 $orderData['customer'] = $data->customer->only('id', 'name', 'note');
                 $orderData['customer']['is_blacklisted'] = (bool) $data->customer->is_blacklisted;
                 $orderData['customer']['tier'] = $cm['tier'];
+                $orderData['customer']['is_high_value_risky'] = $cm['is_high_value_risky'];
                 $orderData['customer']['trust_level'] = $cm['trust_level'];
                 $orderData['customer']['delivered_count'] = $cm['delivered_count'];
                 $orderData['customer']['returned_count'] = $cm['returned_count'];
                 $orderData['customer']['pending_count'] = $cm['pending_count'];
+                $orderData['customer']['cancelled_count'] = $cm['cancelled_count'];
                 $orderData['customer']['total_orders'] = $cm['total_orders'];
                 $orderData['customer']['lifetime_value'] = $cm['lifetime_value'];
                 $orderData['customer']['delivery_rate'] = $cm['delivery_rate'];
@@ -245,7 +249,7 @@ class OrderController extends Controller
                     return $address->only('id', 'title', 'city');
                 });
             } else {
-                $orderData['customer'] = ['id' => null, 'name' => null, 'note' => null, 'is_blacklisted' => false, 'tier' => 'Regular', 'trust_level' => 'new', 'delivered_count' => 0, 'returned_count' => 0, 'pending_count' => 0, 'total_orders' => 0, 'lifetime_value' => 0, 'delivery_rate' => null, 'first_name' => '', 'last_name' => '', 'images' => [], 'phones' => [], 'address' => []];
+                $orderData['customer'] = ['id' => null, 'name' => null, 'note' => null, 'is_blacklisted' => false, 'tier' => 'Regular', 'is_high_value_risky' => false, 'trust_level' => 'new', 'delivered_count' => 0, 'returned_count' => 0, 'pending_count' => 0, 'cancelled_count' => 0, 'total_orders' => 0, 'lifetime_value' => 0, 'delivery_rate' => null, 'first_name' => '', 'last_name' => '', 'images' => [], 'phones' => [], 'address' => []];
             }
             $totalOrder = 0;
             $orderData['products'] = (in_array($data->order_status_id, [2, 3]) ? $data->inactiveOrderPvas : $data->activeOrderPvas)->map(function ($actfOrderPva) use (&$totalOrder, $pagePvaStocks) {
@@ -1499,10 +1503,12 @@ class OrderController extends Controller
                 ? array_merge($orderCustomer->only('id', 'name', 'note'), [
                     'is_blacklisted' => (bool) $orderCustomer->is_blacklisted,
                     'tier' => $customerMetrics['tier'] ?? 'Regular',
+                    'is_high_value_risky' => $customerMetrics['is_high_value_risky'] ?? false,
                     'trust_level' => $customerMetrics['trust_level'] ?? 'new',
                     'delivered_count' => $customerMetrics['delivered_count'] ?? 0,
                     'returned_count' => $customerMetrics['returned_count'] ?? 0,
                     'pending_count' => $customerMetrics['pending_count'] ?? 0,
+                    'cancelled_count' => $customerMetrics['cancelled_count'] ?? 0,
                     'total_orders' => $customerMetrics['total_orders'] ?? 0,
                     'lifetime_value' => $customerMetrics['lifetime_value'] ?? 0.0,
                     'delivery_rate' => $customerMetrics['delivery_rate'] ?? null,
@@ -1514,10 +1520,12 @@ class OrderController extends Controller
                     'note' => null,
                     'is_blacklisted' => false,
                     'tier' => 'Regular',
+                    'is_high_value_risky' => false,
                     'trust_level' => 'new',
                     'delivered_count' => 0,
                     'returned_count' => 0,
                     'pending_count' => 0,
+                    'cancelled_count' => 0,
                     'total_orders' => 0,
                     'lifetime_value' => 0.0,
                     'delivery_rate' => null,

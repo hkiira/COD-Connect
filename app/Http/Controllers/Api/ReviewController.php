@@ -7,6 +7,7 @@ use App\Models\Order;
 use App\Models\Review;
 use App\Models\ReviewAnswer;
 use App\Models\ReviewQuestion;
+use App\Support\Orders\OrderOwnership;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
@@ -18,9 +19,16 @@ class ReviewController extends Controller
      * Get the list of active review questions.
      * Your Next.js app will call this endpoint to dynamically build the review form.
      */
-    public function index()
+    public function index(Order $order)
     {
-        $questions = ReviewQuestion::where('is_active', true)
+        if (!OrderOwnership::ownsOrder($order->id)) {
+            return response()->json(['message' => 'You are not authorized to access reviews for this order.'], 403);
+        }
+
+        $accountId = (int) getAccountUser()->account_id;
+
+        $questions = ReviewQuestion::forAccount($accountId)
+            ->where('is_active', true)
             ->with('options') // Eager load options for questions that have them
             ->get();
 
@@ -33,11 +41,19 @@ class ReviewController extends Controller
      */
     public function store(Request $request, Order $order)
     {
-        // Dynamically build validation rules from the questions in the database
-        $questions = ReviewQuestion::where('is_active', true)->get();
-        $validationRules = [];
+        if (!OrderOwnership::ownsOrder($order->id)) {
+            return response()->json(['message' => 'You are not authorized to review this order.'], 403);
+        }
+
+        $accountId = (int) getAccountUser()->account_id;
+
+        // Dynamically build validation rules from the questions available to this account
+        $questions = ReviewQuestion::forAccount($accountId)->where('is_active', true)->get();
+        $validationRules = [
+            'answers' => 'present|array',
+        ];
         foreach ($questions as $question) {
-            $validationRules['answers.' . $question->id] = 'required';
+            $validationRules['answers.' . $question->id] = $question->is_required ? 'required' : 'nullable';
         }
 
         $validator = Validator::make($request->all(), $validationRules, [
@@ -48,31 +64,41 @@ class ReviewController extends Controller
             return response()->json(['errors' => $validator->errors()], 422);
         }
 
-        // Optional but recommended: Check if the user is authorized to review this order
-        // if ($order->user_id !== Auth::id()) {
-        //     return response()->json(['message' => 'You are not authorized to review this order.'], 403);
-        // }
-
         // Prevent duplicate reviews
         if (Review::where('order_id', $order->id)->exists()) {
             return response()->json(['message' => 'A review for this order has already been submitted.'], 409); // 409 Conflict
         }
 
+        $allowedQuestions = $questions->keyBy('id');
+
         // Use a database transaction to ensure all data is saved or none at all
         try {
-            $review = DB::transaction(function () use ($request, $order) {
+            $review = DB::transaction(function () use ($request, $order, $allowedQuestions) {
                 $review = Review::create([
                     'order_id' => $order->id,
                     'user_id'  => Auth::id(), // Assumes the user is authenticated
                 ]);
 
-                foreach ($request->input('answers') as $questionId => $answerValue) {
+                foreach ($request->input('answers', []) as $questionId => $answerValue) {
+                    $question = $allowedQuestions->get((int) $questionId);
+                    if (!$question) {
+                        continue;
+                    }
+
+                    $isEmpty = $answerValue === null
+                        || $answerValue === ''
+                        || (is_array($answerValue) && count($answerValue) === 0);
+
+                    if (!$question->is_required && $isEmpty) {
+                        continue;
+                    }
+
                     // For multiselect answers, the value will be an array. We'll store it as JSON.
                     $storedValue = is_array($answerValue) ? json_encode($answerValue) : $answerValue;
-                    
+
                     ReviewAnswer::create([
                         'review_id'          => $review->id,
-                        'review_question_id' => $questionId,
+                        'review_question_id' => $question->id,
                         'answer_value'       => $storedValue,
                     ]);
                 }

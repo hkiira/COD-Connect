@@ -47,6 +47,44 @@ final class OrderListFilters
             $hasReviews ? $query->whereHas('review') : $query->whereDoesntHave('review');
         }
 
+        $ratingRaw = $request['rating'] ?? ($request['filter']['rating'] ?? null);
+        if ($ratingRaw !== null && is_numeric($ratingRaw)) {
+            $rating = (int) $ratingRaw;
+            if ($rating >= 1 && $rating <= 5) {
+                $query->whereHas('review', function ($q) use ($rating) {
+                    $q->whereIn('reviews.id', function ($sub) use ($rating) {
+                        $sub->select('ra.review_id')
+                            ->from('review_answers as ra')
+                            ->join('review_questions as rq', 'rq.id', '=', 'ra.review_question_id')
+                            ->where('rq.type', 'stars')
+                            ->whereNotNull('ra.answer_value')
+                            ->where('ra.answer_value', '!=', '')
+                            ->groupBy('ra.review_id')
+                            ->havingRaw('ROUND(AVG(CAST(ra.answer_value AS DECIMAL(3,2)))) = ?', [$rating]);
+                    });
+                });
+            }
+        }
+
+        $maxRatingRaw = $request['max_rating'] ?? ($request['filter']['max_rating'] ?? null);
+        if ($maxRatingRaw !== null && is_numeric($maxRatingRaw)) {
+            $maxRating = (int) $maxRatingRaw;
+            if ($maxRating >= 1 && $maxRating <= 5) {
+                $query->whereHas('review', function ($q) use ($maxRating) {
+                    $q->whereIn('reviews.id', function ($sub) use ($maxRating) {
+                        $sub->select('ra.review_id')
+                            ->from('review_answers as ra')
+                            ->join('review_questions as rq', 'rq.id', '=', 'ra.review_question_id')
+                            ->where('rq.type', 'stars')
+                            ->whereNotNull('ra.answer_value')
+                            ->where('ra.answer_value', '!=', '')
+                            ->groupBy('ra.review_id')
+                            ->havingRaw('AVG(CAST(ra.answer_value AS DECIMAL(3,2))) <= ?', [$maxRating]);
+                    });
+                });
+            }
+        }
+
         $productFilters = ProductFilter::fromInput($request);
         if ($productFilters !== []) {
             ProductFilter::applyToLineRelation(

@@ -6,6 +6,7 @@ use App\Models\Customer;
 use App\Models\CustomerCall;
 use App\Models\Order;
 use App\Models\Phone;
+use App\Support\Orders\OrderStatus;
 use Illuminate\Support\Facades\DB;
 
 class CustomerIdentityService
@@ -84,12 +85,14 @@ class CustomerIdentityService
      *   delivered_count: int,
      *   returned_count: int,
      *   pending_count: int,
+     *   cancelled_count: int,
      *   total_orders: int,
      *   lifetime_value: float,
      *   average_order_value: float,
      *   delivery_rate: float|null,
      *   return_rate: float,
      *   tier: string,
+     *   is_high_value_risky: bool,
      *   trust_level: string
      * }>
      */
@@ -103,7 +106,7 @@ class CustomerIdentityService
         $lineTotalsSub = DB::table('order_pva')
             ->selectRaw('order_id, COALESCE(SUM(price * quantity), 0) as line_total')
             ->whereNull('deleted_at')
-            ->whereNotIn('order_status_id', [2, 3])
+            ->whereNotIn('order_status_id', [OrderStatus::ABANDONED, OrderStatus::OUT_OF_STOCK])
             ->groupBy('order_id');
 
         $rows = DB::table('orders')
@@ -117,11 +120,18 @@ class CustomerIdentityService
             ->selectRaw('
                 orders.customer_id,
                 COUNT(orders.id) as total_orders,
-                SUM(CASE WHEN orders.order_status_id IN (7, 10) THEN 1 ELSE 0 END) as delivered_count,
-                SUM(CASE WHEN orders.order_status_id = 11 THEN 1 ELSE 0 END) as returned_count,
-                SUM(CASE WHEN orders.order_status_id IN (1, 4, 5, 6, 8, 9) THEN 1 ELSE 0 END) as pending_count,
-                COALESCE(SUM(CASE WHEN orders.order_status_id IN (7, 10) THEN COALESCE(lt.line_total, 0) ELSE 0 END), 0) as lifetime_value
-            ')
+                SUM(CASE WHEN orders.order_status_id IN (?, ?) THEN 1 ELSE 0 END) as delivered_count,
+                SUM(CASE WHEN orders.order_status_id = ? THEN 1 ELSE 0 END) as returned_count,
+                SUM(CASE WHEN orders.order_status_id IN (?, ?, ?, ?, ?) THEN 1 ELSE 0 END) as pending_count,
+                SUM(CASE WHEN orders.order_status_id = ? THEN 1 ELSE 0 END) as cancelled_count,
+                COALESCE(SUM(CASE WHEN orders.order_status_id IN (?, ?) THEN COALESCE(lt.line_total, 0) ELSE 0 END), 0) as lifetime_value
+            ', [
+                OrderStatus::DELIVERED, OrderStatus::PAID,
+                OrderStatus::RETURNED,
+                OrderStatus::PENDING, OrderStatus::CONFIRMED, OrderStatus::IN_PREPARATION, OrderStatus::IN_DELIVERY, OrderStatus::IN_TROUBLE,
+                OrderStatus::CANCELLED,
+                OrderStatus::DELIVERED, OrderStatus::PAID,
+            ])
             ->get()
             ->keyBy('customer_id');
 
@@ -132,19 +142,24 @@ class CustomerIdentityService
             $delivered = (int) ($row->delivered_count ?? 0);
             $returned = (int) ($row->returned_count ?? 0);
             $pending = (int) ($row->pending_count ?? 0);
+            $cancelled = (int) ($row->cancelled_count ?? 0);
             $ltv = round((float) ($row->lifetime_value ?? 0), 2);
 
+            $resolved = $delivered + $returned;
             $aov = $delivered > 0 ? round($ltv / $delivered, 2) : 0.0;
-            $deliveryRate = ($delivered + $returned) > 0
-                ? round($delivered / ($delivered + $returned), 4)
+            $deliveryRate = $resolved > 0
+                ? round($delivered / $resolved, 4)
                 : null;
-            $returnRate = $totalOrders > 0
-                ? round(($returned / $totalOrders) * 100, 1)
+            $returnRate = $resolved > 0
+                ? round(($returned / $resolved) * 100, 1)
                 : 0.0;
 
-            $tier = ($delivered >= 3 || $ltv >= 2500) ? 'VIP' : 'Regular';
+            $isHighValue = ($delivered >= 3 || $ltv >= 2500);
+            $meetsReliability = $deliveryRate !== null && $deliveryRate >= 0.70;
+            $tier = ($isHighValue && $meetsReliability) ? 'VIP' : 'Regular';
+            $isHighValueRisky = $isHighValue && ! $meetsReliability;
 
-            if (($delivered + $returned) === 0) {
+            if ($resolved === 0) {
                 $trustLevel = 'new';
             } elseif ($deliveryRate !== null && $deliveryRate >= 0.7) {
                 $trustLevel = 'trusted';
@@ -158,12 +173,14 @@ class CustomerIdentityService
                 'delivered_count' => $delivered,
                 'returned_count' => $returned,
                 'pending_count' => $pending,
+                'cancelled_count' => $cancelled,
                 'total_orders' => $totalOrders,
                 'lifetime_value' => $ltv,
                 'average_order_value' => $aov,
                 'delivery_rate' => $deliveryRate,
                 'return_rate' => $returnRate,
                 'tier' => $tier,
+                'is_high_value_risky' => $isHighValueRisky,
                 'trust_level' => $trustLevel,
             ];
         }

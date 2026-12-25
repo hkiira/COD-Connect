@@ -273,8 +273,9 @@ class OrderWorkspaceController extends Controller
                 SUM(c.postponed = 1) as postponed,
                 COUNT(DISTINCT CASE WHEN oc.order_status_id = ? AND oc.comment_id NOT IN ($noAnswer) THEN oc.order_id END) as abandoned,
                 COUNT(DISTINCT CASE WHEN oc.order_status_id = ? THEN oc.order_id END) as cancelled,
+                COUNT(DISTINCT CASE WHEN oc.order_status_id = ? AND COALESCE(c.postponed, 0) = 0 THEN oc.order_id END) as out_of_stock,
                 COUNT(DISTINCT CASE WHEN oc.order_status_id IN (?, ?, ?) THEN oc.order_id END) as decided",
-                [OrderStatus::CONFIRMED, OrderStatus::ABANDONED, OrderStatus::CANCELLED,
+                [OrderStatus::CONFIRMED, OrderStatus::ABANDONED, OrderStatus::CANCELLED, OrderStatus::OUT_OF_STOCK,
                     OrderStatus::CONFIRMED, OrderStatus::ABANDONED, OrderStatus::CANCELLED])
             ->get()->keyBy('agent_id');
 
@@ -288,7 +289,8 @@ class OrderWorkspaceController extends Controller
             ->groupBy('confirmed.account_user_id')
             ->selectRaw('confirmed.account_user_id as agent_id,
                 SUM(o.order_status_id IN (?, ?)) as delivered,
-                SUM(o.order_status_id IN (?, ?)) as returned', [
+                SUM(o.order_status_id = ?) as returned,
+                SUM(o.order_status_id = ?) as in_trouble', [
                 OrderStatus::DELIVERED, OrderStatus::PAID, OrderStatus::RETURNED, OrderStatus::IN_TROUBLE,
             ])
             ->get()->keyBy('agent_id');
@@ -309,6 +311,7 @@ class OrderWorkspaceController extends Controller
             $outcome = $outcomes[$agentId] ?? null;
             $delivered = (int) ($outcome->delivered ?? 0);
             $returned = (int) ($outcome->returned ?? 0);
+            $inTrouble = (int) ($outcome->in_trouble ?? 0);
 
             return [
                 'agent' => OrderController::agentSummary($agents[$agentId] ?? null) ?? ['id' => (int) $agentId, 'name' => "#$agentId"],
@@ -319,9 +322,11 @@ class OrderWorkspaceController extends Controller
                 'postponed' => (int) ($row->postponed ?? 0),
                 'abandoned' => (int) ($row->abandoned ?? 0),
                 'cancelled' => (int) ($row->cancelled ?? 0),
+                'out_of_stock' => (int) ($row->out_of_stock ?? 0),
                 'confirmation_rate' => $rate((int) ($row->confirmed ?? 0), (int) ($row->decided ?? 0)),
                 'delivered' => $delivered,
                 'returned' => $returned,
+                'in_trouble' => $inTrouble,
                 'delivery_rate' => $rate($delivered, $delivered + $returned),
                 'open_orders' => (int) ($loads[$agentId] ?? 0),
                 'callbacks_due' => (int) ($callbacks[$agentId] ?? 0),
@@ -353,6 +358,8 @@ class OrderWorkspaceController extends Controller
                     'postponed' => $sum('postponed'),
                     'abandoned' => $sum('abandoned'),
                     'cancelled' => $sum('cancelled'),
+                    'out_of_stock' => $sum('out_of_stock'),
+                    'in_trouble' => $sum('in_trouble'),
                     'confirmation_rate' => $rate($sum('confirmed'), $rows->sum('decided')),
                     'delivery_rate' => $rate($sum('delivered'), $sum('delivered') + $sum('returned')),
                     'first_response_minutes' => $firstResponse !== null ? (int) round((float) $firstResponse) : null,

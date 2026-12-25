@@ -19,18 +19,7 @@ class OrderDuplicateService
         OrderStatus::PENDING,      // 1
         OrderStatus::ABANDONED,    // 2
         OrderStatus::OUT_OF_STOCK, // 3
-        OrderStatus::DELIVERED,    // 7
         OrderStatus::CANCELLED,    // 8
-        OrderStatus::PAID,         // 10
-        OrderStatus::RETURNED,     // 11
-    ];
-
-    /** Completed carrier cycles may be removed even when a pickup or shipment is attached. */
-    private const LINKED_DELETABLE_STATUSES = [
-        OrderStatus::DELIVERED,
-        OrderStatus::CANCELLED,
-        OrderStatus::PAID,
-        OrderStatus::RETURNED,
     ];
 
     /**
@@ -41,14 +30,14 @@ class OrderDuplicateService
         OrderStatus::PAID           => 1,
         OrderStatus::DELIVERED      => 2,
         OrderStatus::IN_DELIVERY    => 3,
-        OrderStatus::IN_PREPARATION => 4,
-        OrderStatus::CONFIRMED      => 5,
-        OrderStatus::PENDING        => 6,
-        OrderStatus::OUT_OF_STOCK   => 7,
-        OrderStatus::ABANDONED      => 8,
-        OrderStatus::CANCELLED      => 9,
-        OrderStatus::RETURNED       => 10,
-        OrderStatus::IN_TROUBLE     => 11,
+        OrderStatus::IN_TROUBLE     => 4,
+        OrderStatus::IN_PREPARATION => 5,
+        OrderStatus::CONFIRMED      => 6,
+        OrderStatus::PENDING        => 7,
+        OrderStatus::OUT_OF_STOCK   => 8,
+        OrderStatus::ABANDONED      => 9,
+        OrderStatus::CANCELLED      => 10,
+        OrderStatus::RETURNED       => 11,
     ];
 
     /**
@@ -372,6 +361,7 @@ class OrderDuplicateService
             OrderStatus::CONFIRMED => 'info',
             OrderStatus::IN_PREPARATION => 'primary',
             OrderStatus::IN_DELIVERY => 'secondary',
+            OrderStatus::IN_TROUBLE => 'error',
             OrderStatus::DELIVERED => 'success',
             OrderStatus::PAID => 'success',
             OrderStatus::CANCELLED => 'error',
@@ -388,13 +378,18 @@ class OrderDuplicateService
             return null;
         }
 
+        $statusId = (int) $order->order_status_id;
+
         if (!empty($order->shipment_id)) {
-            return 'Expédition active associée';
+            return 'Expédition associée';
         }
         if (!empty($order->pickup_id)) {
             return 'Bon de ramassage associé';
         }
-        if (!in_array((int) $order->order_status_id, self::DELETABLE_STATUSES, true)) {
+        if (in_array($statusId, [OrderStatus::PAID, OrderStatus::DELIVERED, OrderStatus::RETURNED], true)) {
+            return 'Commande finalisée/réglée (' . ($order->orderStatus?->title ?? 'Clôturée') . ')';
+        }
+        if (!in_array($statusId, self::DELETABLE_STATUSES, true)) {
             return 'Statut protégé (' . ($order->orderStatus?->title ?? 'Avancé') . ')';
         }
 
@@ -405,14 +400,8 @@ class OrderDuplicateService
     {
         $statusId = (int) $order->order_status_id;
 
-        if (!in_array($statusId, self::DELETABLE_STATUSES, true)) {
-            return false;
-        }
-
-        $hasNoShipment = empty($order->shipment_id);
-        $hasNoPickup = empty($order->pickup_id);
-
-        return ($hasNoShipment && $hasNoPickup)
-            || in_array($statusId, self::LINKED_DELETABLE_STATUSES, true);
+        return in_array($statusId, self::DELETABLE_STATUSES, true)
+            && empty($order->pickup_id)
+            && empty($order->shipment_id);
     }
 }
