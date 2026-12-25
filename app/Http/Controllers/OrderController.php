@@ -878,54 +878,6 @@ class OrderController extends Controller
         // This array stores the resolved PVA rows per order index.
         $resolvedPvas = [];
 
-        // Resolve the pivot id of each offer relation (product, brand, city, etc.).
-        $resolveOfferablePivotIds = function (array $offerIds) {
-            return collect($offerIds)->map(function ($offerId) {
-                $offer = Offer::find($offerId);
-                if (!$offer) {
-                    return null;
-                }
-                if ($offer->productVariationAttributes->count() > 0) {
-                    return $offer->productVariationAttributes->first()->pivot->id;
-                }
-                if ($offer->products->count() > 0) {
-                    return $offer->products->first()->pivot->id;
-                }
-                if ($offer->taxonomies->count() > 0) {
-                    return $offer->taxonomies->first()->pivot->id;
-                }
-                if ($offer->sources->count() > 0) {
-                    return $offer->sources->first()->pivot->id;
-                }
-                if ($offer->brands->count() > 0) {
-                    return $offer->brands->first()->pivot->id;
-                }
-                if ($offer->brandSources->count() > 0) {
-                    return $offer->brandSources->first()->pivot->id;
-                }
-                if ($offer->customers->count() > 0) {
-                    return $offer->customers->first()->pivot->id;
-                }
-                if ($offer->customerTypes->count() > 0) {
-                    return $offer->customerTypes->first()->pivot->id;
-                }
-                if ($offer->cities->count() > 0) {
-                    return $offer->cities->first()->pivot->id;
-                }
-                if ($offer->countries->count() > 0) {
-                    return $offer->countries->first()->pivot->id;
-                }
-                if ($offer->regions->count() > 0) {
-                    return $offer->regions->first()->pivot->id;
-                }
-                if ($offer->sectors->count() > 0) {
-                    return $offer->sectors->first()->pivot->id;
-                }
-
-                return null;
-            })->filter()->values()->all();
-        };
-
         // Generate order code and append brand/source initials when available.
         $generateOrderCode = function (array $orderData) use ($accountId) {
             $suffix = '';
@@ -1072,7 +1024,7 @@ class OrderController extends Controller
                         'id' => $matchedPva->id,
                         'price' => $productData['price'] ?? null,
                         'discount' => $productData['discount'] ?? 0,
-                        'offerables' => $resolveOfferablePivotIds($productData['offers'] ?? []),
+                        'offerables' => self::resolveOfferablePivotIds((int) $accountId, (array) ($productData['offers'] ?? [])),
                         'quantity' => $productData['quantity'],
                     ];
                 }
@@ -1278,7 +1230,9 @@ class OrderController extends Controller
                         // Use optional() so ->first() on null returns null safely instead of throwing.
                         $realPrice = optional($product?->orderPvas)->first()?->price ?? 0;
 
-                        $productVariationAttribute->orders()->attach($order->id, [
+                        $createdOrderPva = OrderPva::create([
+                            'order_id' => $order->id,
+                            'product_variation_attribute_id' => $productVariationAttribute->id,
                             'quantity' => $pvaData['quantity'],
                             'price' => $productPrice,
                             'realprice' => $realPrice,
@@ -1290,13 +1244,9 @@ class OrderController extends Controller
                             'updated_at' => now(),
                         ]);
 
-                        // Persist offer variation links when provided.
+                        // Persist offer variation links idempotently when provided.
                         if (!empty($pvaData['offerables'])) {
-                            VariationOfferableController::store(new Request([
-                                'order_id' => $order->id,
-                                'pva' => $productVariationAttribute,
-                                'variations' => $pvaData['offerables'],
-                            ]));
+                            self::attachOfferablesIdempotent($createdOrderPva, (array) $pvaData['offerables'], (int) $accountId);
                         }
                     }
 
@@ -1623,6 +1573,18 @@ class OrderController extends Controller
             }
             $data['orderInfo']['reviews'] = $reviewsList;
             $data['orderInfo']['review_score'] = count($starAnswers) > 0 ? (float) round(array_sum($starAnswers) / count($starAnswers), 2) : null;
+
+            $orderOfferLines = $order->relationLoaded('activeOrderPvas')
+                ? $order->activeOrderPvas
+                : $order->orderPvas()->whereNotIn('order_status_id', [2, 3])->get(['id', 'order_id', 'offerable_variation_id']);
+            $orderAppliedMap = self::resolveAppliedOfferIdsByOrderPva($orderOfferLines);
+            $data['orderInfo']['applied_offer_ids'] = collect($orderAppliedMap)
+                ->flatten()
+                ->map(fn ($oid) => (int) $oid)
+                ->filter(fn (int $oid) => $oid > 0)
+                ->unique()
+                ->values()
+                ->all();
         }
         if (isset($request['products']['active'])) {
             // Récupérer les produits du fournisseur avec leurs attributs de variation et types d'attributs
@@ -1659,6 +1621,7 @@ class OrderController extends Controller
             $pvaStocks = self::pvaStockAndTrouble($pvaIds, $order->account_id);
 
             $orderPvaIds = $orderPvasList->pluck('id')->filter()->unique()->values()->all();
+            $appliedOfferIdsByPva = self::resolveAppliedOfferIdsByOrderPva($orderPvasList);
             $offersByOrderPvaId = !empty($orderPvaIds)
                 ? \App\Models\Offer::select(['id', 'title'])
                     ->whereIn('id', $orderPvaIds)
@@ -1671,7 +1634,7 @@ class OrderController extends Controller
                 : [];
             $productAttributesCache = [];
 
-            $orderPvasList->map(function ($orderPva) use (&$orderDataProducts, &$productAttributesCache, $returnLines, $pvaStocks, $offersByOrderPvaId) {
+            $orderPvasList->map(function ($orderPva) use (&$orderDataProducts, &$productAttributesCache, $returnLines, $pvaStocks, $offersByOrderPvaId, $appliedOfferIdsByPva) {
                 // Créer un tableau avec les données de base du produit
                 if (!$orderPva->productVariationAttribute || !$orderPva->productVariationAttribute->product) {
                     return;
@@ -1705,6 +1668,7 @@ class OrderController extends Controller
                         "souffrance" => $pvaStockInfo['souffrance'],
                         "arriving_stock" => $pvaStockInfo['arriving_stock'],
                         "incoming_stock" => $pvaStockInfo['incoming_stock'],
+                        "applied_offer_ids" => $appliedOfferIdsByPva[$orderPva->id] ?? [],
                     ];
                 $orderDataProducts[$orderPva->id]['productVariations'][$orderPva->id] = [
                     "id" => $orderPva->id,
@@ -1722,14 +1686,20 @@ class OrderController extends Controller
                     "souffrance" => $pvaStockInfo['souffrance'],
                     "arriving_stock" => $pvaStockInfo['arriving_stock'],
                     "incoming_stock" => $pvaStockInfo['incoming_stock'],
+                    "applied_offer_ids" => $appliedOfferIdsByPva[$orderPva->id] ?? [],
                 ];
                 $orderDataProducts[$orderPva->id]['productVariations'][$orderPva->id]['offers'] = $offersByOrderPvaId[$orderPva->id] ?? [];
                 $orderDataProducts[$orderPva->id]['productVariations'][$orderPva->id]['selectedOffer'] = null;
-                if ($orderPva->offer_variation_id && $orderPva->offerableVariation && $orderPva->offerableVariation->childOfferableVariations->first())
+                $firstOffer = $orderPva->offerable_variation_id
+                    ? ($orderPva->offerableVariation?->childOfferableVariations?->first()?->offerable?->offer
+                        ?? $orderPva->offerableVariation?->offerable?->offer)
+                    : null;
+                if ($firstOffer) {
                     $orderDataProducts[$orderPva->id]['productVariations'][$orderPva->id]['selectedOffer'] = [
-                        "id" => $orderPva->offerableVariation->childOfferableVariations->first()->offerable->offer->id,
-                        "title" => $orderPva->offerableVariation->childOfferableVariations->first()->offerable->offer->title,
+                        "id" => $firstOffer->id,
+                        "title" => $firstOffer->title,
                     ];
+                }
                 $orderDataProducts[$orderPva->id]['productVariations'][$orderPva->id]['selectedAttributes'] = $variationAttribute?->childVariationAttributes ? $variationAttribute->childVariationAttributes->map(function ($childVariationAttribute) {
                     // Vérifier si l'attribut a un type
                     if ($childVariationAttribute->attribute && $childVariationAttribute->attribute->typeAttribute) {
@@ -1895,7 +1865,10 @@ class OrderController extends Controller
                 fn ($attribute, $value, $fail) => OrderOwnership::lineBelongsToOrder($value, $requests->input(explode('.', $attribute)[0] . '.id')) ?: $fail('not exist'),
             ],
             '*.productsToUpdate.*.quantity' => 'required|numeric',
-            '*.productsToActive.*.offers' => 'exists:offers,id|max:255',
+            '*.productsToUpdate.*.offers' => 'nullable|array',
+            '*.productsToUpdate.*.offers.*' => 'exists:offers,id',
+            '*.productsToActive.*.offers' => 'nullable|array',
+            '*.productsToActive.*.offers.*' => 'exists:offers,id',
             '*.productsToActive.*.attributes' => 'required|exists:attributes,id|max:255',
             '*.productsToActive.*.quantity' => 'required|numeric',
             '*.productsToActive.*.price' => 'numeric',
@@ -1903,60 +1876,39 @@ class OrderController extends Controller
                 'required',
                 'int',
                 function ($attribute, $value, $fail) use ($requests, &$productsToActive) {
-                    $account = getAccountUser()->account_id;
+                    $account = (int) getAccountUser()->account_id;
                     // Extract index from attribute name
                     $index = str_replace(['*', '.id'], '', $attribute);
                     // Get the ID and title from the request
                     $dataProduct = [
-                        'attributes' => $requests->input("{$index}.attributes"),
-                        'offers' => $requests->input("{$index}.offers"),
+                        'attributes' => (array) ($requests->input("{$index}.attributes") ?? []),
+                        'offers' => (array) ($requests->input("{$index}.offers") ?? []),
                         'quantity' => $requests->input("{$index}.quantity"),
                         'price' => $requests->input("{$index}.price"),
                         'discount' => $requests->input("{$index}.discount"),
                     ]; // Get ID from request
-                    $accountUsers = Account::find($account)->accountUsers->pluck('id')->toArray();
+                    $accountUsers = Account::find($account)?->accountUsers->pluck('id')->toArray() ?? [];
                     $productAttributes = Product::with([
                         'productVariationAttributes.variationAttribute.childVariationAttributes' => function ($vattributes) use ($dataProduct) {
                             $vattributes->whereIn('attribute_id', $dataProduct['attributes']);
                         }
                     ])->where(['id' => $value])->whereIn("account_user_id", $accountUsers)->first();
-                    $productAttributes->productVariationAttributes->map(function ($pva) use (&$productsToActive, $dataProduct, $index) {
-                        $childs = $pva->variationAttribute->childVariationAttributes->map(function ($child) use (&$productsToActive) {
+
+                    if (!$productAttributes) {
+                        $fail("not exist");
+                        return;
+                    }
+
+                    $productAttributes->productVariationAttributes->map(function ($pva) use (&$productsToActive, $dataProduct, $index, $account) {
+                        $childs = $pva->variationAttribute->childVariationAttributes->map(function ($child) {
                             return $child->attribute_id;
                         });
                         $childPvas = $childs->toArray();
                         sort($childPvas);
-                        sort($dataProduct['attributes']);
-                        if ($childPvas == $dataProduct['attributes']) {
-                            $offerIds = collect($dataProduct["offers"])->map(function ($offerId) {
-                                $offer = Offer::find($offerId);
-                                if (count($offer->productVariationAttributes) > 0) {
-                                    $data = $offer->productVariationAttributes->first()->pivot->id;
-                                } elseif (count($offer->products) > 0) {
-                                    $data = $offer->products->first()->pivot->id;
-                                } elseif (count($offer->taxonomies) > 0) {
-                                    $data = $offer->taxonomies->first()->pivot->id;
-                                } elseif (count($offer->sources) > 0) {
-                                    $data = $offer->sources->first()->pivot->id;
-                                } elseif (count($offer->brands) > 0) {
-                                    $data = $offer->brands->first()->pivot->id;
-                                } elseif (count($offer->brandSources) > 0) {
-                                    $data = $offer->brandSources->first()->pivot->id;
-                                } elseif (count($offer->customers) > 0) {
-                                    $data = $offer->customers->first()->pivot->id;
-                                } elseif (count($offer->customerTypes) > 0) {
-                                    $data = $offer->customerTypes->first()->pivot->id;
-                                } elseif (count($offer->cities) > 0) {
-                                    $data = $offer->cities->first()->pivot->id;
-                                } elseif (count($offer->countries) > 0) {
-                                    $data = $offer->countries->first()->pivot->id;
-                                } elseif (count($offer->regions) > 0) {
-                                    $data = $offer->regions->first()->pivot->id;
-                                } elseif (count($offer->sectors) > 0) {
-                                    $data = $offer->sectors->first()->pivot->id;
-                                }
-                                return $data;
-                            })->toArray();
+                        $expectedAttrs = $dataProduct['attributes'];
+                        sort($expectedAttrs);
+                        if ($childPvas == $expectedAttrs) {
+                            $offerIds = self::resolveOfferablePivotIds($account, $dataProduct['offers']);
                             $productsToActive[$index] = ['id' => $pva->id, 'discount' => $dataProduct['discount'], 'price' => $dataProduct['price'], 'offerables' => $offerIds, 'quantity' => $dataProduct['quantity']];
                         }
                     })->toArray();
@@ -2090,22 +2042,21 @@ class OrderController extends Controller
                     $productPrice = isset($pvaData['price']) ? $pvaData['price'] : $initial_price;
                     $discount = isset($pvaData['discount']) ? $pvaData['discount'] : 0;
                     $realPrice = $product?->orderPvas?->first()?->price ?? 0;
-                    $productVariationAttribute->orders()->attach(
-                        $order->id,
-                        [
-                            'quantity' => $pvaData['quantity'],
-                            'price' => $productPrice,
-                            'realprice' => $realPrice,
-                            'initial_price' => $initial_price,
-                            'discount' => $discount,
-                            'order_status_id' => $order->order_status_id,
-                            'account_user_id' => getAccountUser()->id,
-                            'created_at' => now(),
-                            'updated_at' => now()
-                        ]
-                    );
-                    if (isset($pvaData['offerables']) && count($pvaData['offerables']) > 0) {
-                        VariationOfferableController::store(new Request(['order_id' => $order->id, 'pva' => $productVariationAttribute, 'variations' => $pvaData['offerables']]));
+                    $createdOrderPva = OrderPva::create([
+                        'order_id' => $order->id,
+                        'product_variation_attribute_id' => $productVariationAttribute->id,
+                        'quantity' => $pvaData['quantity'],
+                        'price' => $productPrice,
+                        'realprice' => $realPrice,
+                        'initial_price' => $initial_price,
+                        'discount' => $discount,
+                        'order_status_id' => $order->order_status_id,
+                        'account_user_id' => getAccountUser()->id,
+                        'created_at' => now(),
+                        'updated_at' => now()
+                    ]);
+                    if (!empty($pvaData['offerables'])) {
+                        self::attachOfferablesIdempotent($createdOrderPva, (array) $pvaData['offerables'], (int) $order->account_id);
                     }
                 }
             }
@@ -2144,8 +2095,13 @@ class OrderController extends Controller
                             ]
                         );
                     }
-                    if (isset($pvaData['offerables']) && count($pvaData['offerables']) > 0) {
-                        VariationOfferableController::store(new Request(['order_pva' => $orderPva, 'variations' => $pvaData['offerables']]));
+                    if (!empty($pvaData['offers']) && is_array($pvaData['offers'])) {
+                        $resolvedOfferables = self::resolveOfferablePivotIds((int) $order->account_id, $pvaData['offers']);
+                        if (!empty($resolvedOfferables)) {
+                            self::attachOfferablesIdempotent($orderPva, $resolvedOfferables, (int) $order->account_id);
+                        }
+                    } elseif (!empty($pvaData['offerables']) && is_array($pvaData['offerables'])) {
+                        self::attachOfferablesIdempotent($orderPva, $pvaData['offerables'], (int) $order->account_id);
                     }
                 }
             }
@@ -2815,6 +2771,670 @@ class OrderController extends Controller
                 'message' => 'Google Sheets sync failed: ' . $e->getMessage()
             ], 500);
         }
+    }
+
+    /**
+     * Resolve account-scoped offerable pivot IDs for the given offer IDs.
+     *
+     * @param  int  $accountId
+     * @param  array<int|string>  $offerIds
+     * @return array<int>
+     */
+    private static function resolveOfferablePivotIds(int $accountId, array $offerIds): array
+    {
+        $cleanIds = array_values(array_unique(array_filter(
+            array_map('intval', $offerIds),
+            fn (int $id) => $id > 0
+        )));
+
+        if (empty($cleanIds)) {
+            return [];
+        }
+
+        $relations = [
+            'productVariationAttributes',
+            'products',
+            'taxonomies',
+            'sources',
+            'brands',
+            'brandSources',
+            'customers',
+            'customerTypes',
+            'cities',
+            'countries',
+            'regions',
+            'sectors',
+        ];
+
+        $offers = Offer::withoutGlobalScopes()
+            ->whereNull('deleted_at')
+            ->where('account_id', $accountId)
+            ->whereIn('id', $cleanIds)
+            ->with(array_merge($relations, ['offerable']))
+            ->get()
+            ->keyBy('id');
+
+        $pivotIds = [];
+        foreach ($cleanIds as $offerId) {
+            $offer = $offers->get($offerId);
+            if (!$offer) {
+                continue;
+            }
+
+            $matchedPivotId = null;
+            foreach ($relations as $relation) {
+                $first = $offer->{$relation}->first();
+                if ($first && isset($first->pivot->id)) {
+                    $matchedPivotId = (int) $first->pivot->id;
+                    break;
+                }
+            }
+
+            if ($matchedPivotId === null) {
+                $fallback = $offer->offerable->firstWhere('statut', 1) ?? $offer->offerable->first();
+                $matchedPivotId = $fallback ? (int) $fallback->id : null;
+            }
+
+            if ($matchedPivotId) {
+                $pivotIds[] = $matchedPivotId;
+            }
+        }
+
+        return array_values(array_unique($pivotIds));
+    }
+
+    /**
+     * Idempotently attach offerable pivot IDs to an OrderPva row.
+     * Skips attaching if order_pva.offerable_variation_id already points to the same offer.
+     *
+     * @param  array<int|string>  $offerableIds
+     */
+    private static function attachOfferablesIdempotent(OrderPva $orderPva, array $offerableIds, int $accountId): void
+    {
+        $cleanOfferableIds = array_values(array_unique(array_filter(
+            array_map('intval', $offerableIds),
+            fn (int $id) => $id > 0
+        )));
+
+        if (empty($cleanOfferableIds)) {
+            return;
+        }
+
+        $targetOffersByOfferable = DB::table('offerables')
+            ->whereIn('id', $cleanOfferableIds)
+            ->whereNull('deleted_at')
+            ->pluck('offer_id', 'id')
+            ->all();
+
+        $existingOfferIds = [];
+        if ($orderPva->offerable_variation_id) {
+            $existingOfferIds = self::resolveAppliedOfferIdsByOrderPva(collect([$orderPva]))[$orderPva->id] ?? [];
+        }
+
+        foreach ($cleanOfferableIds as $offerableId) {
+            $targetOfferId = isset($targetOffersByOfferable[$offerableId])
+                ? (int) $targetOffersByOfferable[$offerableId]
+                : null;
+
+            if ($targetOfferId && in_array($targetOfferId, $existingOfferIds, true)) {
+                continue;
+            }
+
+            $existingVariation = \App\Models\OfferableVariation::where('offerable_id', $offerableId)
+                ->where('account_id', $accountId)
+                ->where('statut', 1)
+                ->first();
+
+            if ($existingVariation) {
+                $variationId = $existingVariation->offerable_variation_id ?: $existingVariation->id;
+            } else {
+                $parent = \App\Models\OfferableVariation::create([
+                    'account_id' => $accountId,
+                    'statut' => 1,
+                ]);
+                \App\Models\OfferableVariation::create([
+                    'offerable_id' => $offerableId,
+                    'offerable_variation_id' => $parent->id,
+                    'account_id' => $accountId,
+                    'statut' => 1,
+                ]);
+                $variationId = $parent->id;
+            }
+
+            $orderPva->update(['offerable_variation_id' => $variationId]);
+            if ($targetOfferId) {
+                $existingOfferIds[] = $targetOfferId;
+            }
+        }
+    }
+
+    /**
+     * Resolve applied offer IDs per order_pva.id from:
+     * order_pva.offerable_variation_id -> offerable_variations -> offerables.offer_id
+     *
+     * @param  \Illuminate\Support\Collection<int, \App\Models\OrderPva>  $orderPvas
+     * @return array<int, array<int>>
+     */
+    private static function resolveAppliedOfferIdsByOrderPva($orderPvas): array
+    {
+        $variationIds = collect($orderPvas)
+            ->pluck('offerable_variation_id')
+            ->filter()
+            ->map(fn ($id) => (int) $id)
+            ->unique()
+            ->values()
+            ->all();
+
+        if (empty($variationIds)) {
+            return [];
+        }
+
+        $rows = DB::table('offerable_variations as ov')
+            ->leftJoin('offerable_variations as child', function ($join) {
+                $join->on('child.offerable_variation_id', '=', 'ov.id')
+                    ->whereNull('child.deleted_at');
+            })
+            ->join('offerables as o', function ($join) {
+                $join->on('o.id', '=', DB::raw('COALESCE(child.offerable_id, ov.offerable_id)'))
+                    ->whereNull('o.deleted_at');
+            })
+            ->whereIn('ov.id', $variationIds)
+            ->whereNull('ov.deleted_at')
+            ->select('ov.id as variation_id', 'o.offer_id')
+            ->get();
+
+        $offersByVariation = [];
+        foreach ($rows as $row) {
+            if ($row->offer_id) {
+                $offersByVariation[(int) $row->variation_id][] = (int) $row->offer_id;
+            }
+        }
+
+        $result = [];
+        foreach ($orderPvas as $orderPva) {
+            $vid = $orderPva->offerable_variation_id ? (int) $orderPva->offerable_variation_id : null;
+            $result[(int) $orderPva->id] = $vid && isset($offersByVariation[$vid])
+                ? array_values(array_unique($offersByVariation[$vid]))
+                : [];
+        }
+
+        return $result;
+    }
+
+    private static function escapeCsvCell(mixed $value): string
+    {
+        if ($value === null) {
+            return '';
+        }
+        $str = (string) $value;
+        if ($str === '') {
+            return '';
+        }
+        $dangerous = ['=', '+', '-', '@', "\t", "\r"];
+        $trimmed = ltrim($str);
+        if (in_array($str[0], $dangerous, true) || ($trimmed !== '' && in_array($trimmed[0], $dangerous, true))) {
+            return "'" . $str;
+        }
+        return $str;
+    }
+
+    /**
+     * Bulk update status for multiple orders in isolated per-order transactions,
+     * wrapped in a single OrderNotificationContext batch so teammates receive 1 summary alert.
+     */
+    public function bulkStatus(Request $request)
+    {
+        $validator = Validator::make($request->all(), [
+            'order_ids' => 'required|array|min:1|max:200',
+            'order_ids.*' => 'integer',
+            'comment_id' => 'required|exists:comments,id',
+            'title' => 'nullable|string|max:500',
+            'postponed' => 'nullable|date',
+            'carrier_price' => 'nullable|numeric|min:0',
+            'discount' => 'nullable|numeric|min:0',
+        ]);
+
+        if ($validator->fails()) {
+            return response()->json([
+                'statut' => 0,
+                'data' => $validator->errors(),
+            ], 422);
+        }
+
+        $accountUser = getAccountUser();
+        $accountId = (int) $accountUser->account_id;
+        $actorId = (int) $accountUser->id;
+
+        $orderIds = array_values(array_unique(array_map('intval', $request->input('order_ids', []))));
+        $commentId = (int) $request->input('comment_id');
+        $title = $request->input('title');
+        $postponed = $request->input('postponed');
+        $hasCarrierPrice = $request->has('carrier_price') && $request->input('carrier_price') !== null && $request->input('carrier_price') !== '';
+        $carrierPrice = $hasCarrierPrice ? (float) $request->input('carrier_price') : null;
+        $hasDiscount = $request->has('discount') && $request->input('discount') !== null && $request->input('discount') !== '';
+        $discount = $hasDiscount ? (float) $request->input('discount') : null;
+
+        $succeeded = [];
+        $failed = [];
+        $afterCommit = [];
+
+        \App\Services\Notifications\OrderNotificationContext::batch(
+            function () use (
+                $orderIds,
+                $accountId,
+                $accountUser,
+                $actorId,
+                $commentId,
+                $title,
+                $postponed,
+                $hasCarrierPrice,
+                $carrierPrice,
+                $hasDiscount,
+                $discount,
+                &$succeeded,
+                &$failed,
+                &$afterCommit
+            ) {
+                $afraService = app(AfraShippingService::class);
+
+                foreach ($orderIds as $orderId) {
+                    $orderCode = null;
+                    try {
+                        $result = DB::transaction(function () use (
+                            $orderId,
+                            $accountId,
+                            $accountUser,
+                            $actorId,
+                            $commentId,
+                            $title,
+                            $postponed,
+                            $hasCarrierPrice,
+                            $carrierPrice,
+                            $hasDiscount,
+                            $discount,
+                            $afraService,
+                            &$orderCode,
+                            &$afterCommit
+                        ) {
+                            $orderQuery = Order::where('orders.account_id', $accountId);
+                            OrderListFilters::applyVisibility($orderQuery, $accountUser);
+                            $order = $orderQuery->lockForUpdate()->find($orderId);
+
+                            if (!$order) {
+                                throw new \RuntimeException('Order not found or access denied.');
+                            }
+
+                            $orderCode = $order->code;
+                            $previousStatus = (int) $order->order_status_id;
+                            $afraEligible = AfraShippingService::isAfraOrder($order) && (bool) $order->shipping_code;
+                            $previousAfraCode = (string) $order->shipping_code;
+                            $previousFingerprint = $afraEligible ? $afraService->fingerprint($order) : null;
+
+                            $commentResult = self::changeStatus(new Request([
+                                'id' => $commentId,
+                                'title' => $title,
+                                'postponed' => $postponed,
+                            ]), $order);
+
+                            if ($commentResult instanceof \Illuminate\Http\JsonResponse) {
+                                $errPayload = $commentResult->getData(true);
+                                throw new \RuntimeException(is_string($errPayload['data'] ?? null) ? $errPayload['data'] : json_encode($errPayload['data'] ?? 'Status change rejected.'));
+                            }
+
+                            $newStatusId = (int) $commentResult['statut'];
+                            $updates = [
+                                'order_status_id' => $newStatusId,
+                            ];
+
+                            if (!empty($commentResult['postponed'])) {
+                                $order->callback_at = $commentResult['postponed'];
+                            }
+                            if ($newStatusId === 2) {
+                                $updates['shipping_code'] = null;
+                                $updates['pickup_id'] = null;
+                            } elseif ($newStatusId === 3) {
+                                $updates['pickup_id'] = null;
+                            }
+                            if ($hasCarrierPrice) {
+                                $updates['carrier_price'] = $carrierPrice;
+                            }
+                            if ($hasDiscount) {
+                                $updates['discount'] = $discount;
+                            }
+
+                            $order->update($updates);
+                            $order->orderPvas()
+                                ->where('order_status_id', $previousStatus)
+                                ->update(['order_status_id' => $newStatusId]);
+
+                            CompensationableController::edit($order->id);
+
+                            if ($afraEligible) {
+                                $afterCommit[] = function () use ($order, $afraService, $previousStatus, $previousAfraCode, $previousFingerprint, $actorId) {
+                                    $updatedOrder = Order::find($order->id);
+                                    if (!$updatedOrder) {
+                                        return;
+                                    }
+                                    $leftAfraPickup = !AfraShippingService::isAfraOrder($updatedOrder);
+                                    $cancelled = $previousStatus !== AfraShippingService::CANCELLED_STATUS
+                                        && (int) $updatedOrder->order_status_id === AfraShippingService::CANCELLED_STATUS;
+                                    if ($leftAfraPickup || $cancelled) {
+                                        $afraService->cancelAtAfra($updatedOrder, $previousAfraCode, $actorId);
+                                    } elseif ($updatedOrder->shipping_code) {
+                                        if ($previousFingerprint !== $afraService->fingerprint($updatedOrder)) {
+                                            $afraService->update($updatedOrder, $actorId);
+                                        }
+                                        if ($previousStatus !== AfraShippingService::RETURN_STATUS
+                                            && (int) $updatedOrder->order_status_id === AfraShippingService::RETURN_STATUS) {
+                                            $afraService->requestReturn($updatedOrder, $actorId);
+                                        }
+                                    }
+                                };
+                            }
+
+                            if ($previousStatus !== OrderStatusId::CONFIRMED && $newStatusId === OrderStatusId::CONFIRMED) {
+                                $syncTarget = app(\App\Services\OrderConfirmationSyncService::class)
+                                    ->prepareConfirmation($order, $actorId);
+                                if ($syncTarget) {
+                                    $pickupId = $syncTarget['pickup_id'];
+                                    $syncOrderId = $syncTarget['order_id'];
+                                    $afterCommit[] = function () use ($accountId, $pickupId, $actorId, $syncOrderId) {
+                                        \App\Jobs\SyncOrderConfirmationJob::dispatch($accountId, $pickupId, $actorId, $syncOrderId);
+                                    };
+                                }
+                            }
+
+                            return [
+                                'order_id' => (int) $order->id,
+                                'code' => $order->code,
+                                'status_id' => $newStatusId,
+                            ];
+                        });
+
+                        $succeeded[] = $result;
+                    } catch (\Illuminate\Http\Exceptions\HttpResponseException $e) {
+                        $payload = json_decode((string) $e->getResponse()->getContent(), true);
+                        $message = $payload['data']['status'][0]
+                            ?? $payload['message']
+                            ?? (is_string($payload['data'] ?? null) ? $payload['data'] : 'Transition not allowed.');
+                        $failed[] = [
+                            'order_id' => $orderId,
+                            'code' => $orderCode,
+                            'message' => $message,
+                        ];
+                    } catch (\Throwable $e) {
+                        $failed[] = [
+                            'order_id' => $orderId,
+                            'code' => $orderCode,
+                            'message' => $e->getMessage(),
+                        ];
+                    }
+                }
+            },
+            excludeActorId: $actorId > 0 ? $actorId : null,
+            external: false,
+        );
+
+        foreach ($afterCommit as $callback) {
+            try {
+                $callback();
+            } catch (\Throwable $e) {
+                Log::warning('Bulk status afterCommit callback failed: ' . $e->getMessage());
+            }
+        }
+
+        return response()->json([
+            'statut' => 1,
+            'data' => [
+                'succeeded' => $succeeded,
+                'failed' => $failed,
+            ],
+        ]);
+    }
+
+    /**
+     * Render a multi-order shipping label PDF via mPDF and return Base64-encoded content.
+     */
+    public function generateBulkPdf(Request $request)
+    {
+        $validator = Validator::make($request->all(), [
+            'order_ids' => 'required|array|min:1|max:100',
+            'order_ids.*' => 'integer',
+        ]);
+
+        if ($validator->fails()) {
+            return response()->json([
+                'statut' => 0,
+                'data' => $validator->errors(),
+            ], 422);
+        }
+
+        $orderIds = array_values(array_unique(array_map('intval', $request->input('order_ids', []))));
+        $accountUser = getAccountUser();
+
+        $orderQuery = Order::where('orders.account_id', $accountUser->account_id)
+            ->whereIn('orders.id', $orderIds)
+            ->with([
+                'activePvas.variationAttribute.childVariationAttributes.attribute',
+                'activePvas.product',
+                'brandSource.brand',
+                'customer',
+                'addresses',
+                'city',
+                'phones',
+            ]);
+        OrderListFilters::applyVisibility($orderQuery, $accountUser);
+
+        $ordersById = $orderQuery->get()->keyBy('id');
+        $orders = collect($orderIds)
+            ->map(fn (int $id) => $ordersById->get($id))
+            ->filter()
+            ->values();
+
+        if ($orders->isEmpty()) {
+            return response()->json([
+                'statut' => 0,
+                'message' => 'No accessible orders found.',
+            ], 404);
+        }
+
+        $qrDir = public_path('qrcodes');
+        if (!is_dir($qrDir)) {
+            mkdir($qrDir, 0755, true);
+        }
+
+        $tempFiles = [];
+
+        try {
+            $datas = ['datas' => []];
+
+            foreach ($orders as $order) {
+                $safeCode = preg_replace('/[^A-Za-z0-9_-]/', '_', (string) ($order->code ?: $order->id));
+                $qrFileName = $safeCode . '-' . $order->id . '.png';
+                $qrPath = $qrDir . DIRECTORY_SEPARATOR . $qrFileName;
+                QrCode::size(100)->generate((string) ($order->code ?: $order->id), $qrPath);
+                $tempFiles[] = $qrPath;
+
+                $total = 0.0;
+                $products = $order->activePvas->map(function ($activePva) use (&$total) {
+                    $qty = (float) ($activePva->pivot->quantity ?? 0);
+                    $price = (float) ($activePva->pivot->price ?? 0);
+                    $total += $qty * $price;
+
+                    $variations = $activePva->variationAttribute?->childVariationAttributes
+                        ? $activePva->variationAttribute->childVariationAttributes
+                            ->map(fn ($childVa) => $childVa->attribute?->title)
+                            ->filter()
+                            ->toArray()
+                        : [];
+
+                    $title = $activePva->product?->title ?? 'Produit';
+                    return $qty . ' x ' . $title . (!empty($variations) ? ' : ' . implode(', ', $variations) : '');
+                })->values();
+
+                $addressTitle = $order->addresses->first()?->title ?? '';
+                $cityTitle = $order->city?->title ?? '';
+                $fullAddress = trim($addressTitle . ($addressTitle !== '' && $cityTitle !== '' ? ' - ' : '') . $cityTitle);
+
+                $datas['datas'][] = [
+                    'code' => $order->code ?? (string) $order->id,
+                    'sender' => $order->brandSource?->brand?->title ?? '',
+                    'sender_mail' => $order->brandSource?->brand?->email ?? '',
+                    'sender_phone' => $order->brandSource?->brand,
+                    'customer' => $order->customer?->name ?? '',
+                    'address' => $fullAddress,
+                    'phones' => $order->phones->map(fn ($phone) => $phone->title)->filter()->values(),
+                    'products' => $products,
+                    'discount' => (float) ($order->discount ?? 0),
+                    'total' => $total . ' DH ',
+                    'qr_code' => $qrFileName,
+                ];
+            }
+
+            $html = view('pdf.tickets', $datas)->render();
+
+            $mpdf = new \Mpdf\Mpdf([
+                'mode' => 'utf-8',
+                'orientation' => 'P',
+                'margin_left' => 10,
+                'margin_right' => 10,
+                'margin_top' => 10,
+                'margin_bottom' => 10,
+                'autoScriptToLang' => true,
+                'autoLangToFont' => true,
+            ]);
+
+            $mpdf->WriteHTML($html);
+            $pdfContent = $mpdf->Output('', 'S');
+
+            return response()->json([
+                'statut' => 1,
+                'data' => base64_encode($pdfContent),
+            ]);
+        } finally {
+            foreach ($tempFiles as $file) {
+                if (is_file($file)) {
+                    @unlink($file);
+                }
+            }
+        }
+    }
+
+    /**
+     * Stream filtered orders as UTF-8 BOM CSV with formula-injection protection.
+     */
+    public function export(Request $request)
+    {
+        $queryParams = collect($request->query())->toArray();
+
+        $queue = $queryParams['queue'] ?? null;
+        if ($queue !== null && $queue !== '' && !OrderQueues::exists($queue)) {
+            return response()->json(['statut' => 0, 'message' => 'Unknown queue.'], 422);
+        }
+
+        $ordersQuery = OrderListFilters::query($queryParams);
+
+        if ($queue !== null && $queue !== '') {
+            OrderQueues::apply($ordersQuery, $queue, OrderListFilters::ageOptions($queryParams));
+        }
+
+        $rawIds = $request->query('ids');
+        if ($rawIds !== null && $rawIds !== '') {
+            $ids = is_string($rawIds) ? explode(',', $rawIds) : (is_array($rawIds) ? $rawIds : []);
+            $ids = array_values(array_unique(array_filter(array_map('intval', $ids), fn (int $id) => $id > 0)));
+            if (!empty($ids)) {
+                $ordersQuery->whereIn('orders.id', $ids);
+            }
+        }
+
+        $ordersQuery->with([
+            'customer.phones',
+            'customer.addresses.city',
+            'city',
+            'orderStatus',
+            'brandSource.brand',
+            'brandSource.source',
+            'pickup.carrier',
+            'assignee.user',
+            'activeOrderPvas',
+        ]);
+
+        $filename = 'orders-' . now()->format('Ymd-Hi') . '.csv';
+
+        return response()->streamDownload(function () use ($ordersQuery) {
+            $handle = fopen('php://output', 'w');
+            // UTF-8 BOM so Excel opens accented/Arabic characters cleanly.
+            fwrite($handle, "\xEF\xBB\xBF");
+
+            fputcsv($handle, [
+                'ID',
+                'Code',
+                'Code suivi',
+                'Statut',
+                'Type',
+                'Client',
+                'Téléphone',
+                'Ville',
+                'Adresse',
+                'Marque',
+                'Source',
+                'Transporteur',
+                'Agent',
+                'Sous-total (DH)',
+                'Livraison (DH)',
+                'Remise (DH)',
+                'Total (DH)',
+                'Rappel',
+                'Créée le',
+                'Note',
+            ]);
+
+            $ordersQuery->chunkById(250, function ($orders) use ($handle) {
+                foreach ($orders as $order) {
+                    $subtotal = (float) $order->activeOrderPvas->sum(
+                        fn ($line) => (float) $line->price * (float) $line->quantity
+                    );
+                    $carrierPrice = (float) ($order->carrier_price ?? 0);
+                    $discount = (float) ($order->discount ?? 0);
+                    $total = $subtotal + $carrierPrice - $discount;
+
+                    $primaryAddress = $order->customer?->addresses?->first();
+                    $cityTitle = $order->city?->title ?? $primaryAddress?->city?->title ?? '';
+                    $agentName = $order->assignee?->user
+                        ? trim(($order->assignee->user->firstname ?? '') . ' ' . ($order->assignee->user->lastname ?? ''))
+                        : '';
+
+                    $row = [
+                        $order->id,
+                        $order->code ?? '',
+                        $order->shipping_code ?? '',
+                        $order->orderStatus?->title ?? '',
+                        $order->type ?? 'sale',
+                        $order->customer?->name ?? '',
+                        $order->customer?->phones?->first()?->title ?? '',
+                        $cityTitle,
+                        $primaryAddress?->title ?? '',
+                        $order->brandSource?->brand?->title ?? '',
+                        $order->brandSource?->source?->title ?? '',
+                        $order->pickup?->carrier?->title ?? '',
+                        $agentName,
+                        number_format($subtotal, 2, '.', ''),
+                        number_format($carrierPrice, 2, '.', ''),
+                        number_format($discount, 2, '.', ''),
+                        number_format($total, 2, '.', ''),
+                        $order->callback_at?->format('Y-m-d H:i') ?? '',
+                        $order->created_at?->format('Y-m-d H:i') ?? '',
+                        $order->note ?? '',
+                    ];
+
+                    fputcsv($handle, array_map([self::class, 'escapeCsvCell'], $row));
+                }
+            }, 'orders.id', 'id');
+
+            fclose($handle);
+        }, $filename, [
+            'Content-Type' => 'text/csv; charset=UTF-8',
+        ]);
     }
 
     public static function formatWooCommerce(Order $order): ?array

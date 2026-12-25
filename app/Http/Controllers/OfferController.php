@@ -20,12 +20,54 @@ use App\Models\ProductVariationAttribute;
 use App\Models\Image;
 use App\Models\AccountUser;
 use App\Http\Resources\OfferCreateDataResource;
+use App\Services\OfferEligibilityService;
 use App\Support\Products\ProductFilter;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Validator;
 
 class OfferController extends Controller
 {
+    public function eligible(Request $request)
+    {
+        $accountId = getAccountUser()?->account_id;
+        if (!$accountId) {
+            return response()->json([
+                'statut' => 0,
+                'message' => 'Account ID not found.',
+            ], 422);
+        }
+
+        $rawProductIds = $request->query('product_ids', $request->input('product_ids', []));
+        if (is_string($rawProductIds)) {
+            $productIds = array_values(array_unique(array_filter(
+                array_map('intval', explode(',', $rawProductIds)),
+                fn (int $id) => $id > 0
+            )));
+        } elseif (is_array($rawProductIds)) {
+            $productIds = array_values(array_unique(array_filter(
+                array_map('intval', $rawProductIds),
+                fn (int $id) => $id > 0
+            )));
+        } else {
+            $productIds = [];
+        }
+
+        $context = [
+            'product_ids' => $productIds,
+            'city_id' => $request->query('city_id'),
+            'brand_source_id' => $request->query('brand_source_id'),
+            'customer_id' => $request->query('customer_id'),
+            'subtotal' => $request->query('subtotal'),
+        ];
+
+        $offers = OfferEligibilityService::eligible((int) $accountId, $context);
+
+        return response()->json([
+            'statut' => 1,
+            'data' => $offers,
+        ]);
+    }
+
     public static function index(Request $request)
     {
         $request = $request->query();

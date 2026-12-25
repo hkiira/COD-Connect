@@ -238,6 +238,7 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
     Route::resource('warehouses', WarehouseController::class);
     Route::resource('partitions', PartitionController::class);
     Route::resource('rays', RayController::class);
+    Route::get('offers/eligible', [OfferController::class, 'eligible']);
     Route::get('offers/create', [OfferController::class, 'createData']);
     Route::resource('offers', OfferController::class)->except(['create']);
     Route::post('products/{id}/variation-images', [ProductController::class, 'updateVariationImages']);
@@ -297,6 +298,7 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
     Route::post('customers/{id}/toggle-blacklist', [CustomerController::class, 'toggleBlacklist']);
     Route::get('customers/{id}/timeline', [CustomerController::class, 'timeline']);
     Route::get('customers/counts', [CustomerController::class, 'counts']);
+    Route::get('customers/export', [CustomerController::class, 'export']);
 
     Route::apiResource('customers', CustomerController::class);
     Route::resource('payment_types', PaymentTypeController::class);
@@ -313,6 +315,11 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
     Route::put('order-sync-settings', [OrderSyncSettingsController::class, 'update']);
     Route::get('orders/duplicates', [OrderDuplicateController::class, 'index']);
     Route::post('orders/duplicates/bulk-delete', [OrderDuplicateController::class, 'bulkDelete']);
+    Route::post('orders/duplicates/merge', [OrderDuplicateController::class, 'merge']);
+    Route::post('orders/duplicates/dismiss', [OrderDuplicateController::class, 'dismiss']);
+    Route::post('orders/bulk-status', [OrderController::class, 'bulkStatus']);
+    Route::post('orders/print-labels', [OrderController::class, 'generateBulkPdf']);
+    Route::get('orders/export', [OrderController::class, 'export']);
     // order workspaces: queue counters, assignment, focus mode, team figures, WhatsApp messages
     // (declared before the resource: PUT orders/message-templates must not reach PUT orders/{order})
     Route::get('orders/queues/counts', [OrderWorkspaceController::class, 'queueCounts']);

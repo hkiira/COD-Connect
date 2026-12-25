@@ -142,21 +142,10 @@ class CustomerController extends Controller
     }
 
     /**
-     * Display a paginated and searchable list of customers.
+     * Build the filtered Customer query shared by index() and export().
      */
-    public function index(Request $request)
+    private static function buildFilteredQuery(Request $request, int $accountId)
     {
-        $perPage = max(1, min(200, (int) $request->input('pagination.per_page', 15)));
-        $currentPage = max(1, (int) $request->input('pagination.page', $request->input('pagination.current_page', 1)));
-
-        $accountId = getAccountUser()?->account_id
-            ?? $request->input('account_id')
-            ?? ($data[0]['account_id'] ?? null)
-            ?? (class_exists(\App\Support\AccountContext::class) ? \App\Support\AccountContext::id() : null);
-
-        if (!$accountId) {
-            return response()->json(['statut' => 0, 'data' => 'Account ID not found.'], 422);
-        }
         $query = Customer::query()->where('customers.account_id', $accountId);
         self::applyVisibility($query);
 
@@ -228,6 +217,164 @@ class CustomerController extends Controller
                 });
             }
         }
+
+        return $query;
+    }
+
+    private static function escapeCsvCell(mixed $value): string
+    {
+        if ($value === null) {
+            return '';
+        }
+        $str = (string) $value;
+        if ($str === '') {
+            return '';
+        }
+        $dangerous = ['=', '+', '-', '@', "\t", "\r"];
+        $trimmed = ltrim($str);
+        if (in_array($str[0], $dangerous, true) || ($trimmed !== '' && in_array($trimmed[0], $dangerous, true))) {
+            return "'" . $str;
+        }
+        return $str;
+    }
+
+    /**
+     * Stream filtered customers as UTF-8 BOM CSV with formula-injection protection.
+     */
+    public function export(Request $request)
+    {
+        $accountId = getAccountUser()?->account_id
+            ?? $request->input('account_id')
+            ?? (class_exists(\App\Support\AccountContext::class) ? \App\Support\AccountContext::id() : null);
+
+        if (!$accountId) {
+            return response()->json(['statut' => 0, 'data' => 'Account ID not found.'], 422);
+        }
+
+        $query = self::buildFilteredQuery($request, (int) $accountId);
+
+        $rawIds = $request->input('ids');
+        if ($rawIds !== null && $rawIds !== '') {
+            $ids = is_string($rawIds) ? explode(',', $rawIds) : (is_array($rawIds) ? $rawIds : []);
+            $ids = array_values(array_unique(array_filter(array_map('intval', $ids), fn (int $id) => $id > 0)));
+            if (!empty($ids)) {
+                $query->whereIn('customers.id', $ids);
+            }
+        }
+
+        $query->with([
+            'phones',
+            'addresses.city',
+            'customerType',
+            'latestOrder' => function ($q) {
+                $q->where('type', 'sale');
+            },
+        ]);
+
+        $filename = 'customers-' . now()->format('Ymd-Hi') . '.csv';
+
+        return response()->streamDownload(function () use ($query) {
+            $handle = fopen('php://output', 'w');
+            // UTF-8 BOM so Excel opens accented/Arabic characters cleanly.
+            fwrite($handle, "\xEF\xBB\xBF");
+
+            fputcsv($handle, [
+                'ID',
+                'Code',
+                'Nom',
+                'Téléphone',
+                'Ville',
+                'Adresse',
+                'Type',
+                'Segment',
+                'Niveau de confiance',
+                'Liste noire',
+                'Commandes',
+                'Livrées',
+                'Retournées',
+                'En attente',
+                'Annulées',
+                'Taux de livraison (%)',
+                'Taux de retour (%)',
+                'Valeur totale (DH)',
+                'Panier moyen (DH)',
+                'Dernière commande',
+                'Créé le',
+                'Note',
+            ]);
+
+            $query->chunkById(250, function ($customers) use ($handle) {
+                $chunkIds = $customers->pluck('id')->all();
+                $metricsMap = CustomerIdentityService::batchCustomerMetrics($chunkIds);
+
+                foreach ($customers as $customer) {
+                    $primaryAddress = $customer->addresses->first();
+                    $m = $metricsMap[$customer->id] ?? [
+                        'delivered_count' => 0,
+                        'returned_count' => 0,
+                        'pending_count' => 0,
+                        'cancelled_count' => 0,
+                        'total_orders' => 0,
+                        'lifetime_value' => 0.0,
+                        'average_order_value' => 0.0,
+                        'delivery_rate' => null,
+                        'return_rate' => 0.0,
+                        'tier' => 'Regular',
+                        'trust_level' => 'new',
+                    ];
+
+                    $row = [
+                        $customer->id,
+                        $customer->code ?? '',
+                        $customer->name ?? '',
+                        $customer->phones->first()?->title ?? '',
+                        $primaryAddress?->city?->title ?? '',
+                        $primaryAddress?->title ?? '',
+                        $customer->customerType?->title ?? '',
+                        $m['tier'] ?? 'Regular',
+                        $m['trust_level'] ?? 'new',
+                        $customer->is_blacklisted ? 'Oui' : 'Non',
+                        $m['total_orders'] ?? 0,
+                        $m['delivered_count'] ?? 0,
+                        $m['returned_count'] ?? 0,
+                        $m['pending_count'] ?? 0,
+                        $m['cancelled_count'] ?? 0,
+                        $m['delivery_rate'] !== null ? round((float) $m['delivery_rate'] * 100, 1) : '',
+                        round((float) ($m['return_rate'] ?? 0), 1),
+                        number_format((float) ($m['lifetime_value'] ?? 0), 2, '.', ''),
+                        number_format((float) ($m['average_order_value'] ?? 0), 2, '.', ''),
+                        $customer->latestOrder?->created_at?->format('Y-m-d H:i') ?? '',
+                        $customer->created_at?->format('Y-m-d H:i') ?? '',
+                        $customer->note ?? '',
+                    ];
+
+                    fputcsv($handle, array_map([self::class, 'escapeCsvCell'], $row));
+                }
+            }, 'customers.id', 'id');
+
+            fclose($handle);
+        }, $filename, [
+            'Content-Type' => 'text/csv; charset=UTF-8',
+        ]);
+    }
+
+    /**
+     * Display a paginated and searchable list of customers.
+     */
+    public function index(Request $request)
+    {
+        $perPage = max(1, min(200, (int) $request->input('pagination.per_page', 15)));
+        $currentPage = max(1, (int) $request->input('pagination.page', $request->input('pagination.current_page', 1)));
+
+        $accountId = getAccountUser()?->account_id
+            ?? $request->input('account_id')
+            ?? ($data[0]['account_id'] ?? null)
+            ?? (class_exists(\App\Support\AccountContext::class) ? \App\Support\AccountContext::id() : null);
+
+        if (!$accountId) {
+            return response()->json(['statut' => 0, 'data' => 'Account ID not found.'], 422);
+        }
+        $query = self::buildFilteredQuery($request, (int) $accountId);
 
         // Eager load relationships and order by newest or latest activity
         $query->with(['phones', 'addresses.city', 'customerType', 'images'])
@@ -645,6 +792,7 @@ class CustomerController extends Controller
             '*.addresses.*.id' => 'nullable|exists:addresses,id',
             '*.addresses.*.title' => 'required|string',
             '*.addresses.*.city_id' => 'nullable|exists:cities,id',
+            '*.order_id' => 'sometimes|nullable|integer',
         ]);
 
         if ($validator->fails()) {
@@ -783,6 +931,20 @@ class CustomerController extends Controller
                     $toDetachAddresses = $customer->addresses()->whereNotIn('addresses.id', $addressIds)->pluck('addresses.id')->all();
                     if (!empty($toDetachAddresses)) {
                         $customer->addresses()->detach($toDetachAddresses);
+                    }
+                }
+
+                // When optional order_id is provided alongside updated addresses[0].city_id,
+                // sync the order's city_id if it belongs to this account and has not shipped yet.
+                $syncOrderId = $item['order_id'] ?? null;
+                $primaryCityId = $item['addresses'][0]['city_id'] ?? null;
+                if ($syncOrderId && is_numeric($syncOrderId) && $primaryCityId && is_numeric($primaryCityId)) {
+                    $orderToSync = \App\Models\Order::where('account_id', $customer->account_id)
+                        ->whereNull('pickup_id')
+                        ->whereNull('shipment_id')
+                        ->find((int) $syncOrderId);
+                    if ($orderToSync) {
+                        $orderToSync->update(['city_id' => (int) $primaryCityId]);
                     }
                 }
             }
