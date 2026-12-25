@@ -2,11 +2,13 @@
 
 namespace App\Http\Controllers;
 
+use App\Models\MouvementType;
 use App\Models\Pickup;
 use App\Models\Product;
 use App\Models\ProductVariationAttribute;
 use App\Models\Shipment;
 use App\Models\SupplierReceipt;
+use App\Support\DeliveryMetrics;
 use App\Support\ProductOwnership;
 use App\Support\DateRangeNormalizer;
 use Illuminate\Http\JsonResponse;
@@ -48,7 +50,7 @@ class ProductAnalyticsController extends Controller
             return response()->json([
                 'statut' => 1,
                 'data' => [
-                    'summary' => ['total_in' => 0, 'total_out' => 0, 'net_quantity' => 0, 'total_records' => 0],
+                    'summary' => ['total_in' => 0, 'total_out' => 0, 'total_transferred' => 0, 'net_quantity' => 0, 'total_records' => 0],
                     'items' => [],
                 ],
             ]);
@@ -67,8 +69,8 @@ class ProductAnalyticsController extends Controller
             ->where('m.statut', 1)
             ->where('mp.statut', 1)
             ->where(function ($q) {
-                $q->whereNull('m.description')
-                    ->orWhere('m.description', 'NOT LIKE', "Ajustement d'inventaire:%");
+                $q->whereNull('m.mouvement_type_id')
+                    ->orWhere('m.mouvement_type_id', '!=', MouvementType::ADJUSTMENT);
             })
             ->whereNull('mp.deleted_at')
             ->whereNull('m.deleted_at');
@@ -293,8 +295,9 @@ class ProductAnalyticsController extends Controller
             $all = $all->filter(fn ($item) => $item['type'] === $filterType)->values();
         }
 
-        $totalIn = $all->where('quantity', '>', 0)->sum('quantity');
-        $totalOut = abs($all->where('quantity', '<', 0)->sum('quantity'));
+        $totalIn = $all->where('direction', 'in')->sum('quantity');
+        $totalOut = abs($all->where('direction', 'out')->sum('quantity'));
+        $totalTransferred = $all->where('direction', 'transfer')->sum(fn ($item) => abs((float) $item['quantity']));
 
         return response()->json([
             'statut' => 1,
@@ -302,6 +305,7 @@ class ProductAnalyticsController extends Controller
                 'summary' => [
                     'total_in' => round($totalIn, 2),
                     'total_out' => round($totalOut, 2),
+                    'total_transferred' => round($totalTransferred, 2),
                     'net_quantity' => round($totalIn - $totalOut, 2),
                     'total_records' => $all->count(),
                 ],
@@ -339,9 +343,10 @@ class ProductAnalyticsController extends Controller
                         'cancelled_orders' => 0,
                         'out_of_stock_orders' => 0,
                         'in_transit_orders' => 0,
+                        'in_trouble_orders' => 0,
                         'total_revenue' => 0,
-                        'delivery_rate' => 0,
-                        'return_rate' => 0,
+                        'delivery_rate' => null,
+                        'return_rate' => null,
                         'current_real_stock' => 0,
                         'daily_velocity' => 0,
                         'days_of_cover' => null,
@@ -385,14 +390,15 @@ class ProductAnalyticsController extends Controller
 
         $kpisRaw = (clone $ordersQuery)->selectRaw("
             COUNT(DISTINCT o.id) as total_orders,
-            COALESCE(SUM(op.quantity), 0) as total_units_sold,
+            COALESCE(SUM(CASE WHEN o.type = 'sale' AND o.order_status_id IN (4, 5, 6, 7, 9, 10) AND op.order_status_id NOT IN (2, 3) THEN op.quantity ELSE 0 END), 0) as total_units_sold,
             COUNT(DISTINCT CASE WHEN o.order_status_id IN (7, 10) THEN o.id END) as delivered_orders,
             COALESCE(SUM(CASE WHEN o.order_status_id IN (7, 10) THEN op.quantity ELSE 0 END), 0) as delivered_units,
             COUNT(DISTINCT CASE WHEN o.order_status_id = 11 THEN o.id END) as returned_orders,
             COALESCE(SUM(CASE WHEN o.order_status_id = 11 THEN op.quantity ELSE 0 END), 0) as returned_units,
             COUNT(DISTINCT CASE WHEN o.order_status_id IN (2, 8) THEN o.id END) as cancelled_orders,
             COUNT(DISTINCT CASE WHEN o.order_status_id = 3 THEN o.id END) as out_of_stock_orders,
-            COUNT(DISTINCT CASE WHEN o.order_status_id IN (4, 5, 6, 9) THEN o.id END) as in_transit_orders,
+            COUNT(DISTINCT CASE WHEN o.order_status_id IN (4, 5, 6) THEN o.id END) as in_transit_orders,
+            COUNT(DISTINCT CASE WHEN o.order_status_id = 9 THEN o.id END) as in_trouble_orders,
             COALESCE(SUM(CASE WHEN o.order_status_id IN (7, 10) THEN op.price * op.quantity ELSE 0 END), 0) as total_revenue
         ")->first();
 
@@ -408,13 +414,9 @@ class ProductAnalyticsController extends Controller
         $deliveredUnits = (float) ($kpisRaw->delivered_units ?? 0);
         $totalUnitsSold = (float) ($kpisRaw->total_units_sold ?? 0);
 
-        // Effective delivery rate: delivered / (total - cancelled)
-        $effectiveOrders = max(1, $totalOrders - $cancelledOrders);
-        $deliveryRate = $totalOrders > 0 ? round(($deliveredOrders / $effectiveOrders) * 100, 1) : 0;
-
-        // Return rate: returned / (delivered + returned)
-        $shippedFinished = $deliveredOrders + $returnedOrders;
-        $returnRate = $shippedFinished > 0 ? round(($returnedOrders / $shippedFinished) * 100, 1) : 0;
+        // Delivery and return rates strictly use resolved outcomes (delivered + returned)
+        $deliveryRate = DeliveryMetrics::deliveryRate($deliveredOrders, $returnedOrders);
+        $returnRate = DeliveryMetrics::returnRate($deliveredOrders, $returnedOrders);
 
         if ($isCustomRange) {
             $calcDays = max(1, $dateFrom && $dateTo ? DateRangeNormalizer::days($dateFrom, $dateTo) : 1);
@@ -475,8 +477,6 @@ class ProductAnalyticsController extends Controller
             $uReturned = (float) ($sales->units_returned ?? 0);
             $revenue = (float) ($sales->revenue ?? 0);
 
-            $delRate = $uOrdered > 0 ? round(($uDelivered / $uOrdered) * 100, 1) : 0;
-
             return [
                 'pva_id' => $row->pva_id,
                 'pva_code' => $row->pva_code,
@@ -487,13 +487,15 @@ class ProductAnalyticsController extends Controller
                 'units_delivered' => $uDelivered,
                 'units_returned' => $uReturned,
                 'revenue' => round($revenue, 2),
-                'delivery_rate' => $delRate,
+                'delivery_rate' => DeliveryMetrics::deliveryRate($uDelivered, $uReturned),
+                'return_rate' => DeliveryMetrics::returnRate($uDelivered, $uReturned),
             ];
         })->all();
 
         $statusDistribution = [
             'delivered'    => $deliveredOrders,
             'in_transit'   => (int) ($kpisRaw->in_transit_orders ?? 0),
+            'in_trouble'   => (int) ($kpisRaw->in_trouble_orders ?? 0),
             'returned'     => $returnedOrders,
             'out_of_stock' => (int) ($kpisRaw->out_of_stock_orders ?? 0),
             'cancelled'    => $cancelledOrders,
@@ -515,6 +517,7 @@ class ProductAnalyticsController extends Controller
                     'cancelled_orders' => $cancelledOrders,
                     'out_of_stock_orders' => (int) ($kpisRaw->out_of_stock_orders ?? 0),
                     'in_transit_orders' => (int) ($kpisRaw->in_transit_orders ?? 0),
+                    'in_trouble_orders' => (int) ($kpisRaw->in_trouble_orders ?? 0),
                     'total_revenue' => round((float) ($kpisRaw->total_revenue ?? 0), 2),
                     'avg_order_value' => $deliveredOrders > 0 ? round((float) ($kpisRaw->total_revenue ?? 0) / $deliveredOrders, 2) : 0,
                     'delivery_rate' => $deliveryRate,

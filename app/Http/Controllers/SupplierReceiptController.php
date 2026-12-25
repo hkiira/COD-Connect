@@ -18,6 +18,15 @@ use Illuminate\Support\Facades\Validator;
 
 class SupplierReceiptController extends Controller
 {
+    private function findOwnedReceipt($id): ?SupplierReceipt
+    {
+        $accountId = (int) getAccountUser()->account_id;
+
+        return SupplierReceipt::where('id', $id)
+            ->whereHas('accountUser', fn ($q) => $q->where('account_id', $accountId))
+            ->first();
+    }
+
     public function index(Request $request)
     {
         $requestData = collect($request->query())->toArray();
@@ -801,8 +810,8 @@ class SupplierReceiptController extends Controller
      */
     public function validateReceiptAction($id, SupplierProcurementService $procurementService)
     {
-        $supplierReceipt = SupplierReceipt::find($id);
-        if (!$supplierReceipt) {
+        $supplierReceipt = $this->findOwnedReceipt($id);
+        if (! $supplierReceipt) {
             return response()->json([
                 'statut' => 0,
                 'message' => 'Bon de réception introuvable',
@@ -810,10 +819,12 @@ class SupplierReceiptController extends Controller
         }
 
         $updated = $procurementService->validateReceipt($supplierReceipt);
+        $activatedDraftProducts = $updated->getAttribute('activated_draft_products') ?? [];
 
         return response()->json([
             'statut' => 1,
             'data' => $updated,
+            'activated_draft_products' => $activatedDraftProducts,
             'message' => 'Bon de réception validé : stock et commandes fournisseurs mis à jour',
         ]);
     }
@@ -823,8 +834,8 @@ class SupplierReceiptController extends Controller
      */
     public function unvalidateReceiptAction($id, SupplierProcurementService $procurementService)
     {
-        $supplierReceipt = SupplierReceipt::find($id);
-        if (!$supplierReceipt) {
+        $supplierReceipt = $this->findOwnedReceipt($id);
+        if (! $supplierReceipt) {
             return response()->json([
                 'statut' => 0,
                 'message' => 'Bon de réception introuvable',
@@ -847,13 +858,18 @@ class SupplierReceiptController extends Controller
 
     public function destroy($id, SupplierProcurementService $procurementService)
     {
-        $supplierReceipt = SupplierReceipt::find($id);
-        if ($supplierReceipt) {
-            if ((int) $supplierReceipt->statut >= SupplierReceipt::STATUS_VALIDATED) {
-                $procurementService->unvalidateReceipt($supplierReceipt);
-            }
-            $supplierReceipt->delete();
+        $supplierReceipt = $this->findOwnedReceipt($id);
+        if (! $supplierReceipt) {
+            return response()->json([
+                'statut' => 0,
+                'message' => 'Bon de réception introuvable',
+            ], 404);
         }
+
+        if ((int) $supplierReceipt->statut >= SupplierReceipt::STATUS_VALIDATED) {
+            $procurementService->unvalidateReceipt($supplierReceipt);
+        }
+        $supplierReceipt->delete();
 
         return response()->json([
             'statut' => 1,

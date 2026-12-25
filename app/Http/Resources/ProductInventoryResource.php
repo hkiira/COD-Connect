@@ -27,7 +27,12 @@ class ProductInventoryResource extends JsonResource
             }
         }
 
-        $variations = $this->productVariationAttributes->map(function ($pva) {
+        $defaultThreshold = (int) config('inventory.default_low_stock_threshold', 10);
+        $threshold = ($this->low_stock_threshold !== null && (int) $this->low_stock_threshold > 0)
+            ? (int) $this->low_stock_threshold
+            : $defaultThreshold;
+
+        $variations = $this->productVariationAttributes->map(function ($pva) use ($threshold) {
             // Extract size and color from child variation attributes
             $size = 'N/A';
             $color = 'N/A';
@@ -89,9 +94,11 @@ class ProductInventoryResource extends JsonResource
 
             // Determine status string
             $status = 'In Stock';
-            if ($availableStock <= 0) {
+            if ($availableStock < 0) {
+                $status = 'Negative Stock';
+            } elseif ($availableStock <= 0) {
                 $status = 'Out of Stock';
-            } elseif ($availableStock < 5) {
+            } elseif ($availableStock <= $threshold) {
                 $status = 'Low Stock';
             }
 

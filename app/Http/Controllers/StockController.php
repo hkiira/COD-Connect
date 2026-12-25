@@ -51,16 +51,20 @@ class StockController extends Controller
         // Status Filter
         if ($request->filled('status') && $request->input('status') !== 'All') {
             $status = $request->input('status');
-            
-            $query->whereHas('productVariationAttributes', function ($q) use ($status) {
-                $sumQuery = DB::raw('(SELECT COALESCE(SUM(quantity), 0) FROM warehouse_pva WHERE warehouse_pva.product_variation_attribute_id = product_variation_attribute.id AND warehouse_pva.statut = 1)');
-                
-                if ($status === 'Out of Stock') {
-                    $q->where($sumQuery, '<=', 0);
+            $defaultThreshold = (int) config('inventory.default_low_stock_threshold', 10);
+
+            $query->whereHas('productVariationAttributes', function ($q) use ($status, $defaultThreshold) {
+                $sumSql = '(SELECT COALESCE(SUM(quantity), 0) FROM warehouse_pva WHERE warehouse_pva.product_variation_attribute_id = product_variation_attribute.id AND warehouse_pva.statut = 1)';
+                $thresholdSql = 'COALESCE(NULLIF(products.low_stock_threshold, 0), ?)';
+
+                if ($status === 'Negative Stock') {
+                    $q->whereRaw("{$sumSql} < 0");
+                } elseif ($status === 'Out of Stock') {
+                    $q->whereRaw("{$sumSql} <= 0");
                 } elseif ($status === 'Low Stock') {
-                    $q->where($sumQuery, '>', 0)->where($sumQuery, '<', 5);
+                    $q->whereRaw("{$sumSql} > 0 AND {$sumSql} <= {$thresholdSql}", [$defaultThreshold]);
                 } elseif ($status === 'In Stock') {
-                    $q->where($sumQuery, '>=', 5);
+                    $q->whereRaw("{$sumSql} > {$thresholdSql}", [$defaultThreshold]);
                 }
             });
         }

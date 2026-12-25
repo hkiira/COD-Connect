@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Support\DeliveryMetrics;
 use App\Support\OverviewLabels;
 use App\Support\DateRangeNormalizer;
 use Carbon\CarbonImmutable;
@@ -402,21 +403,26 @@ class CatalogOverviewService
     {
         $delivered = (int) $row->delivered;
         $returned = (int) $row->returned;
-        $trouble = (int) $row->trouble;
-        $shipped = $delivered + $returned + $trouble;
-        $rate = $shipped > 0 ? round($delivered / $shipped * 100, 1) : null;
+        $inTrouble = (int) $row->trouble;
+        $inTransit = (int) $row->in_transit;
+        $resolved = DeliveryMetrics::resolved($delivered, $returned);
+        $rate = DeliveryMetrics::deliveryRate($delivered, $returned);
+        $returnRate = DeliveryMetrics::returnRate($delivered, $returned);
+        $shipped = $delivered + $returned + $inTrouble;
 
         return [
-            'quantity'   => (int) $row->quantity,
-            'delivered'  => $delivered,
-            'returned'   => $returned,
-            'trouble'    => $trouble,
-            'in_transit' => (int) $row->in_transit,
-            'shipped'    => $shipped,
-            'rate'       => $rate,
-            'return_rate' => $shipped > 0 ? round($returned / $shipped * 100, 1) : null,
-            'is_problem' => $overallRate !== null && $rate !== null
-                && $shipped >= self::MIN_SHIPPED_FOR_ALERT
+            'quantity'    => (int) $row->quantity,
+            'delivered'   => $delivered,
+            'returned'    => $returned,
+            'trouble'     => $inTrouble,
+            'in_trouble'  => $inTrouble,
+            'in_transit'  => $inTransit,
+            'resolved'    => $resolved,
+            'shipped'     => $shipped,
+            'rate'        => $rate,
+            'return_rate' => $returnRate,
+            'is_problem'  => $overallRate !== null && $rate !== null
+                && $resolved >= self::MIN_SHIPPED_FOR_ALERT
                 && $rate < $overallRate - self::ALERT_GAP_POINTS,
         ];
     }

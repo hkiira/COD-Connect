@@ -16,6 +16,7 @@ use App\Models\SupplierReceipt;
 use App\Models\Warehouse;
 use App\Models\User;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
 
 class ReceiptController extends Controller
@@ -118,29 +119,163 @@ class ReceiptController extends Controller
     }
     public function inventoryPdf($id)
     {
-        $supplierReceipt = SupplierReceipt::find($id);
-        $deplacement = $supplierReceipt->mouvement;
-        $datas = [];
-        $datas['code'] = $supplierReceipt->code;
-        $beforeInventory = $deplacement->inventories()->where('warehouse_id', $deplacement->to_warehouse)->get();
-        $datas['toWarehouse']['title'] = $deplacement->toWarehouse->title;
-        foreach ($beforeInventory->first()->inventoryPvas as $inventoryPva) {
-            $variations = $inventoryPva->productVariationAttribute->variationAttribute->childVariationAttributes->map(function ($childVa) {
-                return $childVa->attribute->title;
-            });
-            $datas['toWarehouse']['products'][$inventoryPva->product_variation_attribute_id] = [
-                "title" => $inventoryPva->productVariationAttribute->product->title . ' : ' . implode(", ", $variations->toArray()),
-                "before" => $inventoryPva->quantity,
-            ];
-        }
-        foreach ($beforeInventory->last()->inventoryPvas as $inventoryPva) {
-            $datas['toWarehouse']['products'][$inventoryPva->product_variation_attribute_id]['after'] = $inventoryPva->quantity;
-        }
-        $afterInventory = $deplacement->inventories()->where('warehouse_id', $deplacement->to_warehouse)->get();
+        $accountId = (int) getAccountUser()->account_id;
+        $supplierReceipt = SupplierReceipt::where('id', $id)
+            ->whereHas('accountUser', fn ($q) => $q->where('account_id', $accountId))
+            ->first();
 
-        foreach ($deplacement->mouvementPvas as $mouvementPva) {
-            $datas['toWarehouse']['products'][$mouvementPva->product_variation_attribute_id]['quantity'] = $mouvementPva->quantity;
+        if (! $supplierReceipt) {
+            return response()->json([
+                'statut' => 0,
+                'message' => 'Bon de réception introuvable',
+            ], 404);
         }
+
+        $deplacement = $supplierReceipt->mouvement;
+        if (! $deplacement) {
+            return response()->json([
+                'statut' => 0,
+                'message' => 'Aucun mouvement de stock associé à ce bon de réception (brouillon).',
+            ], 422);
+        }
+
+        $warehouseId = (int) $deplacement->to_warehouse;
+        $datas = [
+            'code' => $supplierReceipt->code,
+            'toWarehouse' => [
+                'title' => optional($deplacement->toWarehouse)->title ?? '',
+                'products' => [],
+            ],
+        ];
+
+        $formatTitle = function ($pva): string {
+            if (! $pva) {
+                return 'Produit inconnu';
+            }
+            $productTitle = optional($pva->product)->title ?? 'Produit';
+            $variations = [];
+            if ($pva->variationAttribute && $pva->variationAttribute->childVariationAttributes) {
+                $variations = $pva->variationAttribute->childVariationAttributes
+                    ->map(fn ($childVa) => optional($childVa->attribute)->title)
+                    ->filter()
+                    ->values()
+                    ->toArray();
+            }
+
+            return ! empty($variations)
+                ? $productTitle . ' : ' . implode(', ', $variations)
+                : $productTitle;
+        };
+
+        $inventories = $deplacement->inventories()
+            ->where('warehouse_id', $warehouseId)
+            ->with([
+                'inventoryPvas.productVariationAttribute.product',
+                'inventoryPvas.productVariationAttribute.variationAttribute.childVariationAttributes.attribute',
+            ])
+            ->orderBy('id')
+            ->get();
+
+        $mouvementPvas = $deplacement->mouvementPvas()
+            ->with([
+                'productVariationAttribute.product',
+                'productVariationAttribute.variationAttribute.childVariationAttributes.attribute',
+            ])
+            ->get();
+
+        if ($inventories->count() >= 2) {
+            foreach ($inventories->first()->inventoryPvas as $inventoryPva) {
+                $pvaId = $inventoryPva->product_variation_attribute_id;
+                $datas['toWarehouse']['products'][$pvaId] = [
+                    'title' => $formatTitle($inventoryPva->productVariationAttribute),
+                    'before' => $inventoryPva->quantity,
+                    'after' => 0,
+                    'quantity' => 0,
+                ];
+            }
+            foreach ($inventories->last()->inventoryPvas as $inventoryPva) {
+                $pvaId = $inventoryPva->product_variation_attribute_id;
+                if (! isset($datas['toWarehouse']['products'][$pvaId])) {
+                    $datas['toWarehouse']['products'][$pvaId] = [
+                        'title' => $formatTitle($inventoryPva->productVariationAttribute),
+                        'before' => 0,
+                        'after' => $inventoryPva->quantity,
+                        'quantity' => 0,
+                    ];
+                } else {
+                    $datas['toWarehouse']['products'][$pvaId]['after'] = $inventoryPva->quantity;
+                }
+            }
+            foreach ($mouvementPvas as $mouvementPva) {
+                $pvaId = $mouvementPva->product_variation_attribute_id;
+                if (! isset($datas['toWarehouse']['products'][$pvaId])) {
+                    $datas['toWarehouse']['products'][$pvaId] = [
+                        'title' => $formatTitle($mouvementPva->productVariationAttribute),
+                        'before' => 0,
+                        'after' => 0,
+                        'quantity' => $mouvementPva->quantity,
+                    ];
+                } else {
+                    $datas['toWarehouse']['products'][$pvaId]['quantity'] = $mouvementPva->quantity;
+                }
+            }
+        } else {
+            $pvaIds = $mouvementPvas->pluck('product_variation_attribute_id')->filter()->unique()->values()->all();
+
+            $currentStocks = ! empty($pvaIds)
+                ? WarehousePva::where('warehouse_id', $warehouseId)
+                    ->whereIn('product_variation_attribute_id', $pvaIds)
+                    ->pluck('quantity', 'product_variation_attribute_id')
+                : collect();
+
+            $laterEntries = ! empty($pvaIds)
+                ? DB::table('mouvement_pva as mp')
+                    ->join('mouvements as m', 'm.id', '=', 'mp.mouvement_id')
+                    ->whereIn('mp.product_variation_attribute_id', $pvaIds)
+                    ->where('m.to_warehouse', $warehouseId)
+                    ->where('m.id', '>', $deplacement->id)
+                    ->where('m.statut', 1)
+                    ->where('mp.statut', 1)
+                    ->whereNull('m.deleted_at')
+                    ->whereNull('mp.deleted_at')
+                    ->groupBy('mp.product_variation_attribute_id')
+                    ->selectRaw('mp.product_variation_attribute_id as pva_id, COALESCE(SUM(mp.quantity), 0) as total')
+                    ->pluck('total', 'pva_id')
+                : collect();
+
+            $laterExits = ! empty($pvaIds)
+                ? DB::table('mouvement_pva as mp')
+                    ->join('mouvements as m', 'm.id', '=', 'mp.mouvement_id')
+                    ->whereIn('mp.product_variation_attribute_id', $pvaIds)
+                    ->where('m.from_warehouse', $warehouseId)
+                    ->where('m.id', '>', $deplacement->id)
+                    ->where('m.statut', 1)
+                    ->where('mp.statut', 1)
+                    ->whereNull('m.deleted_at')
+                    ->whereNull('mp.deleted_at')
+                    ->groupBy('mp.product_variation_attribute_id')
+                    ->selectRaw('mp.product_variation_attribute_id as pva_id, COALESCE(SUM(mp.quantity), 0) as total')
+                    ->pluck('total', 'pva_id')
+                : collect();
+
+            foreach ($mouvementPvas as $mouvementPva) {
+                $pvaId = $mouvementPva->product_variation_attribute_id;
+                $qty = (float) $mouvementPva->quantity;
+                $currentStock = (float) ($currentStocks[$pvaId] ?? 0);
+                $entriesAfter = (float) ($laterEntries[$pvaId] ?? 0);
+                $exitsAfter = (float) ($laterExits[$pvaId] ?? 0);
+                $after = $currentStock - $entriesAfter + $exitsAfter;
+                $before = $after - $qty;
+
+                $datas['toWarehouse']['products'][$pvaId] = [
+                    'title' => $formatTitle($mouvementPva->productVariationAttribute),
+                    'before' => $before,
+                    'after' => $after,
+                    'quantity' => $qty,
+                ];
+            }
+        }
+
         $html = view('pdf.receiptInventory', $datas)->render();
 
         $mpdf = new \Mpdf\Mpdf([

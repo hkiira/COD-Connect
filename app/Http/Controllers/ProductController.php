@@ -575,7 +575,12 @@ class ProductController extends Controller
             $request["account_user_id"] = getAccountUser()->id;
             $request['code'] = DefaultCodeController::getAccountCode('Product', getAccountUser()->account_id);
             $request['product_type_id'] = $request['product_type_id'] ?? 1;
-            $product_only = collect($request)->only('code', 'title', 'reference', 'statut', 'account_user_id', 'product_type_id');
+            $product_only = collect($request)->only('code', 'title', 'reference', 'statut', 'account_user_id', 'product_type_id', 'cost_price', 'compare_at_price', 'low_stock_threshold');
+            foreach (['cost_price', 'compare_at_price', 'low_stock_threshold'] as $nullableField) {
+                if ($product_only->has($nullableField) && $product_only->get($nullableField) === '') {
+                    $product_only->put($nullableField, null);
+                }
+            }
 
             $product = Product::create($product_only->all());
             $accountProduct = AccountProduct::create([
@@ -979,6 +984,46 @@ class ProductController extends Controller
                 ];
             })->values()->toArray();
 
+            $info['default_low_stock_threshold'] = (int) config('inventory.default_low_stock_threshold', 10);
+            $latestSupplierCost = null;
+            if (! empty($pvas)) {
+                $latestOrderPrice = DB::table('supplier_order_pva as sop')
+                    ->leftJoin('supplier_orders as so', function ($join) {
+                        $join->on('so.id', '=', 'sop.supplier_order_id')->whereNull('so.deleted_at');
+                    })
+                    ->leftJoin('supplier_receipts as sr', function ($join) {
+                        $join->on('sr.id', '=', 'sop.supplier_receipt_id')->whereNull('sr.deleted_at');
+                    })
+                    ->leftJoin('suppliers as s', function ($join) {
+                        $join->on('s.id', '=', DB::raw('COALESCE(sr.supplier_id, so.supplier_id)'));
+                    })
+                    ->whereIn('sop.product_variation_attribute_id', $pvas)
+                    ->whereNull('sop.deleted_at')
+                    ->where('sop.price', '>', 0)
+                    ->where('s.account_id', $accountId)
+                    ->whereNull('s.deleted_at')
+                    ->orderByDesc('sop.id')
+                    ->value('sop.price');
+
+                if ($latestOrderPrice !== null) {
+                    $latestSupplierCost = (float) $latestOrderPrice;
+                } else {
+                    $catalogPrice = DB::table('supplier_pva as sp')
+                        ->join('suppliers as s', 's.id', '=', 'sp.supplier_id')
+                        ->whereIn('sp.product_variation_attribute_id', $pvas)
+                        ->where('sp.statut', 1)
+                        ->where('sp.price', '>', 0)
+                        ->where('s.account_id', $accountId)
+                        ->whereNull('s.deleted_at')
+                        ->orderByDesc('sp.id')
+                        ->value('sp.price');
+                    if ($catalogPrice !== null) {
+                        $latestSupplierCost = (float) $catalogPrice;
+                    }
+                }
+            }
+            $info['latest_supplier_cost'] = $latestSupplierCost;
+
             $data["productInfo"]['data'] = $info;
         }
         if (isset($request['taxonomies']['active'])) {
@@ -1243,7 +1288,12 @@ class ProductController extends Controller
             }
             // $request["reference"]=$product->reference;
             // $request["title"]=$product->title;
-            $product_only = collect($request)->only('title', 'reference', 'statut');
+            $product_only = collect($request)->only('title', 'reference', 'statut', 'cost_price', 'compare_at_price', 'low_stock_threshold');
+            foreach (['cost_price', 'compare_at_price', 'low_stock_threshold'] as $nullableField) {
+                if ($product_only->has($nullableField) && $product_only->get($nullableField) === '') {
+                    $product_only->put($nullableField, null);
+                }
+            }
             $attributeByTypes = [];
             $product->update($product_only->all());
             if (isset($request['price'])) {

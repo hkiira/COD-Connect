@@ -6,6 +6,7 @@ use App\Models\Customer;
 use App\Models\CustomerCall;
 use App\Models\Order;
 use App\Models\Phone;
+use App\Support\DeliveryMetrics;
 use App\Support\Orders\OrderStatus;
 use Illuminate\Support\Facades\DB;
 
@@ -145,14 +146,10 @@ class CustomerIdentityService
             $cancelled = (int) ($row->cancelled_count ?? 0);
             $ltv = round((float) ($row->lifetime_value ?? 0), 2);
 
-            $resolved = $delivered + $returned;
+            $resolved = DeliveryMetrics::resolved($delivered, $returned);
             $aov = $delivered > 0 ? round($ltv / $delivered, 2) : 0.0;
-            $deliveryRate = $resolved > 0
-                ? round($delivered / $resolved, 4)
-                : null;
-            $returnRate = $resolved > 0
-                ? round(($returned / $resolved) * 100, 1)
-                : 0.0;
+            $deliveryRate = DeliveryMetrics::deliveryRatio($delivered, $returned);
+            $returnRate = DeliveryMetrics::returnRate($delivered, $returned) ?? 0.0;
 
             $isHighValue = ($delivered >= 3 || $ltv >= 2500);
             $meetsReliability = $deliveryRate !== null && $deliveryRate >= 0.70;

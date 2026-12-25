@@ -6,6 +6,7 @@ use App\Models\AccountUser;
 use App\Models\MessageTemplate;
 use App\Models\Order;
 use App\Services\OrderConfirmationSettingsService;
+use App\Support\DeliveryMetrics;
 use App\Support\Orders\OrderAge;
 use App\Support\DateRangeNormalizer;
 use App\Support\Orders\OrderListFilters;
@@ -384,7 +385,7 @@ class OrderWorkspaceController extends Controller
                 'delivered' => $delivered,
                 'returned' => $returned,
                 'in_trouble' => $inTrouble,
-                'delivery_rate' => $rate($delivered, $delivered + $returned),
+                'delivery_rate' => DeliveryMetrics::deliveryRate($delivered, $returned),
                 'open_orders' => (int) ($loads[$agentId] ?? 0),
                 'callbacks_due' => (int) ($callbacks[$agentId] ?? 0),
             ];
@@ -418,7 +419,7 @@ class OrderWorkspaceController extends Controller
                     'out_of_stock' => $sum('out_of_stock'),
                     'in_trouble' => $sum('in_trouble'),
                     'confirmation_rate' => $rate($sum('confirmed'), $rows->sum('decided')),
-                    'delivery_rate' => $rate($sum('delivered'), $sum('delivered') + $sum('returned')),
+                    'delivery_rate' => DeliveryMetrics::deliveryRate($sum('delivered'), $sum('returned')),
                     'first_response_minutes' => $firstResponse !== null ? (int) round((float) $firstResponse) : null,
                 ],
                 'agents' => $list,

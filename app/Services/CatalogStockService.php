@@ -5,6 +5,8 @@ namespace App\Services;
 use App\Http\Controllers\DefaultCodeController;
 use App\Models\Mouvement;
 use App\Models\MouvementPva;
+use App\Models\MouvementType;
+use App\Support\DeliveryMetrics;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
@@ -15,8 +17,8 @@ use Illuminate\Validation\ValidationException;
  */
 class CatalogStockService
 {
-    /** Order statuses that represent real demand (not abandoned / out of stock / cancelled). */
-    private const DEMAND_STATUSES = [1, 4, 5, 6, 7, 9, 10, 11];
+    /** Order statuses that represent real demand (not abandoned / out of stock / cancelled / returned). */
+    private const DEMAND_STATUSES = [1, 4, 5, 6, 7, 9, 10];
 
     /** Human label of a variation: "size: 42 · color: black". */
     private const VARIATION_LABEL_SQL = "(SELECT GROUP_CONCAT(CONCAT(ta.title, ': ', a.title) ORDER BY ta.title SEPARATOR ' · ')
@@ -74,6 +76,14 @@ class CatalogStockService
                     AND o.created_at >= DATE_SUB(NOW(), INTERVAL $window DAY)) as sold,
                 (SELECT COALESCE(SUM(op.quantity), 0) FROM order_pva op JOIN orders o ON o.id = op.order_id
                     WHERE op.product_variation_attribute_id = pva.id AND op.deleted_at IS NULL AND o.deleted_at IS NULL
+                    AND o.account_id = ? AND o.order_status_id IN (7, 10)
+                    AND o.created_at >= DATE_SUB(NOW(), INTERVAL $window DAY)) as delivered_units,
+                (SELECT COALESCE(SUM(op.quantity), 0) FROM order_pva op JOIN orders o ON o.id = op.order_id
+                    WHERE op.product_variation_attribute_id = pva.id AND op.deleted_at IS NULL AND o.deleted_at IS NULL
+                    AND o.account_id = ? AND o.order_status_id = 11
+                    AND o.created_at >= DATE_SUB(NOW(), INTERVAL $window DAY)) as returned_units,
+                (SELECT COALESCE(SUM(op.quantity), 0) FROM order_pva op JOIN orders o ON o.id = op.order_id
+                    WHERE op.product_variation_attribute_id = pva.id AND op.deleted_at IS NULL AND o.deleted_at IS NULL
                     AND o.account_id = ? AND o.order_status_id IN (5, 6, 9)) as in_delivery,
                 (SELECT COALESCE(SUM(GREATEST(0, sop.quantity - COALESCE(sop.received_quantity, 0) - COALESCE(sop.cancelled_quantity, 0))), 0)
                     FROM supplier_order_pva sop
@@ -104,12 +114,20 @@ class CatalogStockService
                 $accountId,
                 $accountId,
                 $accountId,
+                $accountId,
+                $accountId,
             ])
             ->havingRaw('stock <= threshold')
             ->get();
 
         $items = $rows->map(function ($r) use ($window, $coverDays) {
-            $velocity = round($r->sold / $window, 2);
+            $sold = (float) $r->sold;
+            $deliveredUnits = (float) ($r->delivered_units ?? 0);
+            $returnedUnits = (float) ($r->returned_units ?? 0);
+            $netVelocity = round($sold / $window, 2);
+            $grossVelocity = round(($sold + $returnedUnits) / $window, 2);
+            $returnRate = DeliveryMetrics::returnRate($deliveredUnits, $returnedUnits);
+            $velocity = $netVelocity;
             $stock = (float) $r->stock;
             $threshold = (int) $r->threshold;
             $pendingOrder = (float) ($r->pending_supplier_order ?? 0);
@@ -135,7 +153,10 @@ class CatalogStockService
                 'pending_supplier_order' => $pendingOrder,
                 'open_order_codes'       => $openCodes,
                 'threshold'              => $threshold,
-                'daily_velocity'         => $velocity,
+                'daily_velocity'         => $netVelocity,
+                'net_velocity'           => $netVelocity,
+                'gross_velocity'         => $grossVelocity,
+                'return_rate'            => $returnRate,
                 'days_of_cover'          => $velocity > 0 && $stock > 0 ? round($stock / $velocity, 1) : null,
                 'raw_suggested_reorder'  => $rawSuggested,
                 'suggested_reorder'      => $suggestedAfterPending,
@@ -268,9 +289,12 @@ class CatalogStockService
 
             $mouvementId = null;
             if (abs($diff) > 0) {
+                $code = DefaultCodeController::getAccountCode('Mouvement', $accountId)
+                    ?? ('ADJ-' . $accountId . '-' . now()->format('YmdHis') . '-' . strtoupper(substr(uniqid(), -4)));
+
                 $mouvement = Mouvement::create([
-                    'code'              => DefaultCodeController::getAccountCode('Mouvement', $accountId),
-                    'mouvement_type_id' => 1,
+                    'code'              => $code,
+                    'mouvement_type_id' => MouvementType::ADJUSTMENT,
                     'from_warehouse'    => $diff < 0 ? $line->warehouse_id : null,
                     'to_warehouse'      => $diff > 0 ? $line->warehouse_id : null,
                     'description'       => "Ajustement d'inventaire: " . $reason . " ({$oldQuantity} -> {$newQuantity})",

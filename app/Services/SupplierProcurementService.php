@@ -33,7 +33,7 @@ class SupplierProcurementService
      * - If receipt is Draft (statut == 0): rolls back any previously applied movement and deactivates it.
      * - If receipt is Validated (statut >= 1): rolls back previous lines (if any) and applies current lines.
      */
-    public function syncStockForReceipt(SupplierReceipt $supplierReceipt, ?int $accountId = null, ?int $accountUserId = null): void
+    public function syncStockForReceipt(SupplierReceipt $supplierReceipt, ?int $accountId = null, ?int $accountUserId = null): array
     {
         $accountUser = function_exists('getAccountUser') ? getAccountUser() : null;
         $accountId = $accountId ?? ($accountUser?->account_id ?? $supplierReceipt->supplier?->account_id ?? 1);
@@ -67,7 +67,7 @@ class SupplierProcurementService
                 Mouvement::where('id', $supplierReceipt->mouvement_id)->update(['statut' => 0]);
                 MouvementPva::where('mouvement_id', $supplierReceipt->mouvement_id)->delete();
             }
-            return;
+            return [];
         }
 
         // 3. Receipt is Validated: fetch its receipt lines
@@ -76,13 +76,30 @@ class SupplierProcurementService
             ->get();
 
         // Activate any draft products included in this validated receipt
+        $activatedDraftProducts = [];
         $pvaIds = $receiptLines->pluck('product_variation_attribute_id')->filter()->unique()->values()->all();
         if (!empty($pvaIds)) {
             $productIds = ProductVariationAttribute::whereIn('id', $pvaIds)->pluck('product_id')->unique()->all();
             if (!empty($productIds)) {
-                Product::whereIn('id', $productIds)
+                $draftProducts = Product::whereIn('id', $productIds)
                     ->where('statut', Product::STATUS_DRAFT)
-                    ->update(['statut' => Product::STATUS_ACTIVE, 'updated_at' => now()]);
+                    ->get(['id', 'title', 'reference'])
+                    ->unique('id')
+                    ->values();
+
+                if ($draftProducts->isNotEmpty()) {
+                    Product::whereIn('id', $draftProducts->pluck('id')->all())
+                        ->where('statut', Product::STATUS_DRAFT)
+                        ->update(['statut' => Product::STATUS_ACTIVE, 'updated_at' => now()]);
+
+                    $activatedDraftProducts = $draftProducts
+                        ->map(fn ($p) => [
+                            'id' => (int) $p->id,
+                            'title' => $p->title,
+                            'reference' => $p->reference,
+                        ])
+                        ->all();
+                }
             }
         }
 
@@ -163,6 +180,8 @@ class SupplierProcurementService
                 app(BackInStockTriggerService::class)->handleStockEntered($hookAccountId, $hookPvaIds, $hookWarehouseId);
             });
         }
+
+        return $activatedDraftProducts;
     }
 
     /**
@@ -342,9 +361,11 @@ class SupplierProcurementService
     {
         return DB::transaction(function () use ($supplierReceipt) {
             $supplierReceipt->update(['statut' => SupplierReceipt::STATUS_VALIDATED]);
-            $this->syncStockForReceipt($supplierReceipt);
+            $activated = $this->syncStockForReceipt($supplierReceipt);
             $this->allocateReceiptFifo($supplierReceipt, true);
-            return $supplierReceipt->fresh();
+            $fresh = $supplierReceipt->fresh();
+            $fresh->setAttribute('activated_draft_products', $activated);
+            return $fresh;
         });
     }
 

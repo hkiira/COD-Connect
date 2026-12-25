@@ -39,6 +39,9 @@ class Product extends Model
         'link',
         'price',
         'sellingprice',
+        'cost_price',
+        'compare_at_price',
+        'low_stock_threshold',
         'account_user_id',
         'product_type_id',
     ];

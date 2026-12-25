@@ -9,11 +9,21 @@ use App\Models\SupplierOrderPva;
 use App\Models\SupplierPva;
 use App\Models\Warehouse;
 use App\Services\SupplierProcurementService;
+use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Validator;
 
 class SupplierOrderController extends Controller
 {
+    private function findOwnedOrder($id): ?SupplierOrder
+    {
+        $accountId = (int) getAccountUser()->account_id;
+
+        return SupplierOrder::where('id', $id)
+            ->whereHas('accountUser', fn ($q) => $q->where('account_id', $accountId))
+            ->first();
+    }
+
     public function index(Request $request)
     {
         $searchIds = [];
@@ -54,8 +64,6 @@ class SupplierOrderController extends Controller
                 'lastname' => $supplierOrder->accountUser->user->lastname,
                 'images' => $supplierOrder->accountUser->user->images,
             ] : null;
-
-            $productData['time'] = ['statut' => 0, 'data' => '3 Days'];
 
             $orderLines = $supplierOrder->supplierOrderPvas()
                 ->whereNull('supplier_receipt_id')
@@ -164,6 +172,32 @@ class SupplierOrderController extends Controller
                 ? (int) round(($receivedQty / $orderedQty) * 100)
                 : 0;
             $productData['receipts'] = array_values($receiptMap);
+
+            $createdAt = $supplierOrder->created_at ? Carbon::parse($supplierOrder->created_at) : now();
+            $shippingDate = $supplierOrder->shipping_date ? Carbon::parse($supplierOrder->shipping_date) : null;
+            $orderStatus = (int) $supplierOrder->statut;
+            $latestReceiptAt = collect($receiptMap)
+                ->pluck('created_at')
+                ->filter()
+                ->map(fn ($dt) => Carbon::parse($dt))
+                ->sortDesc()
+                ->first();
+
+            $formatDays = fn (int $d) => $d . ' ' . ($d === 1 ? 'Day' : 'Days');
+
+            if ($orderStatus === SupplierOrder::STATUS_CANCELLED) {
+                $productData['time'] = ['statut' => 0, 'data' => '—'];
+            } elseif ($orderStatus === SupplierOrder::STATUS_COMPLETED) {
+                $end = $latestReceiptAt ?? ($supplierOrder->updated_at ? Carbon::parse($supplierOrder->updated_at) : now());
+                $days = max(0, (int) $createdAt->copy()->startOfDay()->diffInDays($end->copy()->startOfDay(), false));
+                $isLate = $shippingDate !== null && $end->gt($shippingDate->copy()->endOfDay());
+                $productData['time'] = ['statut' => $isLate ? 2 : 1, 'data' => $formatDays($days)];
+            } else {
+                $days = max(0, (int) $createdAt->copy()->startOfDay()->diffInDays(now()->startOfDay(), false));
+                $isOverdue = $shippingDate !== null && now()->gt($shippingDate->copy()->endOfDay());
+                $productData['time'] = ['statut' => $isOverdue ? 2 : 0, 'data' => $formatDays($days)];
+            }
+
             $productData['supplier'] = $supplierOrder->supplier;
             if ($productData['supplier']) {
                 $productData['supplier']['images'] = $supplierOrder->supplier->images ?? [];
@@ -603,8 +637,8 @@ class SupplierOrderController extends Controller
      */
     public function closeRemaining(Request $request, $id, SupplierProcurementService $procurementService)
     {
-        $supplierOrder = SupplierOrder::find($id);
-        if (!$supplierOrder) {
+        $supplierOrder = $this->findOwnedOrder($id);
+        if (! $supplierOrder) {
             return response()->json([
                 'statut' => 0,
                 'message' => 'Commande fournisseur introuvable',
@@ -623,10 +657,28 @@ class SupplierOrderController extends Controller
 
     public function destroy($id)
     {
-        $supplierOrder = SupplierOrder::find($id);
-        if ($supplierOrder) {
-            $supplierOrder->delete();
+        $supplierOrder = $this->findOwnedOrder($id);
+        if (! $supplierOrder) {
+            return response()->json([
+                'statut' => 0,
+                'message' => 'Commande fournisseur introuvable',
+            ], 404);
         }
+
+        $hasReceived = $supplierOrder->supplierOrderPvas()
+            ->whereNull('supplier_receipt_id')
+            ->where('received_quantity', '>', 0)
+            ->exists();
+
+        if ($hasReceived || $supplierOrder->allocations()->exists()) {
+            return response()->json([
+                'statut' => 0,
+                'message' => 'Impossible de supprimer une commande ayant déjà des réceptions. Utilisez « Clôturer le reste ».',
+            ], 422);
+        }
+
+        $supplierOrder->delete();
+
         return response()->json([
             'statut' => 1,
             'data' => $supplierOrder,

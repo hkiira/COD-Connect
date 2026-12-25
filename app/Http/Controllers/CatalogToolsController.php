@@ -2,14 +2,18 @@
 
 namespace App\Http\Controllers;
 
+use App\Models\ProductVariationAttribute;
+use App\Models\Supplier;
 use App\Models\SupplierOrder;
 use App\Models\SupplierOrderPva;
+use App\Models\SupplierPva;
 use App\Models\Warehouse;
 use App\Http\Controllers\DefaultCodeController;
 use App\Services\CatalogImportExportService;
 use App\Services\CatalogStockService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 
 /**
@@ -58,24 +62,85 @@ class CatalogToolsController extends Controller
 
         $accountId = $this->accountId();
         $accountUserId = getAccountUser()->id;
-        $warehouseId = $data['warehouse_id'] ?? null;
-        if ($warehouseId && !Warehouse::where(['id' => $warehouseId, 'account_id' => $accountId])->exists()) {
-            $warehouseId = null;
-        }
-        $warehouseId = $warehouseId ?? Warehouse::where(['account_id' => $accountId, 'warehouse_type_id' => 1, 'statut' => 1])->value('id');
 
-        $order = \Illuminate\Support\Facades\DB::transaction(function () use ($data, $accountId, $accountUserId, $warehouseId) {
+        // Validate supplier belongs to this account
+        $supplierExists = Supplier::where('id', $data['supplier_id'])
+            ->where('account_id', $accountId)
+            ->whereNull('deleted_at')
+            ->exists();
+        if (! $supplierExists) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'Supplier not found for this account.',
+                'errors' => ['supplier_id' => ['Supplier not found for this account.']],
+            ], 422);
+        }
+
+        // Validate warehouse (no silent fallback on invalid warehouse_id)
+        if ($request->filled('warehouse_id')) {
+            $warehouseId = (int) $data['warehouse_id'];
+            $warehouseExists = Warehouse::where('id', $warehouseId)
+                ->where('account_id', $accountId)
+                ->whereNull('deleted_at')
+                ->exists();
+            if (! $warehouseExists) {
+                return response()->json([
+                    'status' => 'error',
+                    'message' => 'Warehouse not found for this account.',
+                    'errors' => ['warehouse_id' => ['Warehouse not found for this account.']],
+                ], 422);
+            }
+        } else {
+            $warehouseId = Warehouse::where(['account_id' => $accountId, 'warehouse_type_id' => 1, 'statut' => 1])
+                ->whereNull('deleted_at')
+                ->value('id');
+            if (! $warehouseId) {
+                return response()->json([
+                    'status' => 'error',
+                    'message' => 'No active root warehouse found for this account.',
+                    'errors' => ['warehouse_id' => ['No active root warehouse found for this account.']],
+                ], 422);
+            }
+            $warehouseId = (int) $warehouseId;
+        }
+
+        // Validate every pva_id belongs to this account
+        $itemPvaIds = array_values(array_unique(array_map(fn ($item) => (int) $item['pva_id'], $data['items'])));
+        $ownedPvaIds = ProductVariationAttribute::whereIn('id', $itemPvaIds)
+            ->whereNull('deleted_at')
+            ->where(function ($q) use ($accountId) {
+                $q->where('account_id', $accountId)
+                    ->orWhereIn('product_id', fn ($sub) => $sub->select('product_id')->from('account_product')->where('account_id', $accountId));
+            })
+            ->pluck('id')
+            ->map(fn ($id) => (int) $id)
+            ->all();
+
+        $invalidPvaIds = array_values(array_diff($itemPvaIds, $ownedPvaIds));
+        if ($invalidPvaIds !== []) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'One or more variations do not belong to this account.',
+                'errors' => ['items' => ['Invalid variation IDs: ' . implode(', ', $invalidPvaIds)]],
+            ], 422);
+        }
+
+        $warnings = [];
+        $wasMerged = false;
+
+        $order = DB::transaction(function () use ($data, $accountId, $accountUserId, $warehouseId, &$warnings, &$wasMerged) {
             $order = null;
-            if (!empty($data['merge_open_order'])) {
+            if (! empty($data['merge_open_order'])) {
                 $order = SupplierOrder::where('supplier_id', $data['supplier_id'])
                     ->where('warehouse_id', $warehouseId)
-                    ->where('statut', SupplierOrder::STATUS_PENDING)
+                    ->whereIn('statut', [SupplierOrder::STATUS_PENDING, SupplierOrder::STATUS_PARTIAL])
                     ->whereNull('deleted_at')
                     ->orderByDesc('id')
                     ->first();
+                $wasMerged = $order !== null;
             }
 
-            if (!$order) {
+            if (! $order) {
                 $order = SupplierOrder::create([
                     'code' => DefaultCodeController::getAccountCode('SupplierOrder', $accountId),
                     'supplier_id' => $data['supplier_id'],
@@ -86,27 +151,56 @@ class CatalogToolsController extends Controller
             }
 
             foreach ($data['items'] as $item) {
+                $pvaId = (int) $item['pva_id'];
+                $incomingPrice = isset($item['price']) ? (float) $item['price'] : 0.0;
+
+                $catalogPrice = (float) (SupplierPva::where('supplier_id', $data['supplier_id'])
+                    ->where('product_variation_attribute_id', $pvaId)
+                    ->where('statut', 1)
+                    ->value('price') ?? 0);
+
+                if ($incomingPrice > 0 && $catalogPrice > 0 && abs($incomingPrice - $catalogPrice) >= 0.01) {
+                    $warnings[] = [
+                        'pva_id' => $pvaId,
+                        'existing_price' => $catalogPrice,
+                        'incoming_price' => $incomingPrice,
+                        'source' => 'supplier_catalog',
+                        'message' => "Price mismatch vs supplier catalog ({$catalogPrice} vs {$incomingPrice}) for variation #{$pvaId}.",
+                    ];
+                }
+
                 $existingLine = SupplierOrderPva::where('supplier_order_id', $order->id)
-                    ->where('product_variation_attribute_id', $item['pva_id'])
+                    ->where('product_variation_attribute_id', $pvaId)
                     ->whereNull('supplier_receipt_id')
                     ->whereNull('deleted_at')
                     ->first();
 
                 if ($existingLine) {
+                    $existingPrice = (float) $existingLine->price;
+                    if ($incomingPrice > 0 && $existingPrice > 0 && abs($incomingPrice - $existingPrice) >= 0.01) {
+                        $warnings[] = [
+                            'pva_id' => $pvaId,
+                            'existing_price' => $existingPrice,
+                            'incoming_price' => $incomingPrice,
+                            'source' => 'order_line',
+                            'message' => "Price mismatch vs existing order line ({$existingPrice} vs {$incomingPrice}) for variation #{$pvaId}.",
+                        ];
+                    }
+
                     $existingLine->update([
                         'quantity' => (float) $existingLine->quantity + (float) $item['quantity'],
-                        'price' => isset($item['price']) && (float) $item['price'] > 0 ? $item['price'] : $existingLine->price,
+                        'price' => $incomingPrice > 0 ? $incomingPrice : $existingLine->price,
                     ]);
                 } else {
                     SupplierOrderPva::create([
                         'supplier_order_id' => $order->id,
                         'supplier_receipt_id' => null,
-                        'product_variation_attribute_id' => $item['pva_id'],
+                        'product_variation_attribute_id' => $pvaId,
                         'quantity' => $item['quantity'],
                         'received_quantity' => 0,
                         'cancelled_quantity' => 0,
                         'hors_commande_quantity' => 0,
-                        'price' => $item['price'] ?? 0,
+                        'price' => $incomingPrice,
                         'sop_type_id' => 1,
                         'statut' => 1,
                         'account_user_id' => $accountUserId,
@@ -120,6 +214,8 @@ class CatalogToolsController extends Controller
         return response()->json([
             'status' => 'success',
             'data' => $order->load('supplier'),
+            'merged' => $wasMerged,
+            'warnings' => $warnings,
             'message' => 'Supplier order generated successfully',
         ]);
     }

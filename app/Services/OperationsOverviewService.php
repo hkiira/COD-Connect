@@ -3,6 +3,8 @@
 namespace App\Services;
 
 use App\Models\AfraCityChange;
+use App\Models\MouvementType;
+use App\Models\SupplierOrder;
 use App\Support\OverviewLabels;
 use App\Support\Orders\OrderAge;
 use App\Support\DateRangeNormalizer;
@@ -931,7 +933,10 @@ class OperationsOverviewService
             'summary' => [
                 'total_suppliers'       => $this->metric($suppliers()->count(), $suppliers()->where('created_at', '<', $current[0])->count()),
                 'total_purchase_orders' => $this->metric($orders($current)->count(), $orders($previous)->count()),
-                'pending_orders'        => $this->metric($orders($current)->where('statut', 0)->count(), $orders($previous)->where('statut', 0)->count()),
+                'pending_orders'        => $this->metric(
+                    $orders($current)->whereIn('statut', [SupplierOrder::STATUS_PENDING, SupplierOrder::STATUS_PARTIAL])->count(),
+                    $orders($previous)->whereIn('statut', [SupplierOrder::STATUS_PENDING, SupplierOrder::STATUS_PARTIAL])->count()
+                ),
                 'total_receipts'        => $this->metric($receipts($current)->count(), $receipts($previous)->count()),
                 'total_inventory_value' => $this->metric($this->inventoryValue($accountId), 0, 2),
                 'inventory_value_at_cost' => $this->metric($this->inventoryValue($accountId, true), 0, 2),
@@ -985,21 +990,36 @@ class OperationsOverviewService
             ->sum('op.quantity');
     }
 
-    /** Average days between a purchase order and the next receipt from the same supplier. */
+    /** Average days between purchase orders and their allocated receipts, deduplicated per (order, receipt). */
     private function supplierLeadDays(array $range, int $accountId): ?float
     {
-        $hours = DB::table('supplier_receipts as sr')
+        $pairs = DB::table('supplier_order_receipt_allocations as sora')
+            ->join('supplier_orders as so', 'so.id', '=', 'sora.supplier_order_id')
+            ->join('supplier_receipts as sr', 'sr.id', '=', 'sora.supplier_receipt_id')
             ->whereIn('sr.account_user_id', $this->accountUserIds($accountId))
-            ->whereNull('sr.deleted_at')->whereBetween('sr.created_at', $range)
-            ->avg(DB::raw('TIMESTAMPDIFF(HOUR, (SELECT MAX(so.created_at) FROM supplier_orders so
-                WHERE so.supplier_id = sr.supplier_id AND so.deleted_at IS NULL AND so.created_at <= sr.created_at), sr.created_at)'));
+            ->whereNull('so.deleted_at')
+            ->whereNull('sr.deleted_at')
+            ->whereBetween('sr.created_at', $range)
+            ->whereColumn('sr.created_at', '>=', 'so.created_at')
+            ->groupBy('so.id', 'sr.id', 'so.created_at', 'sr.created_at')
+            ->select('so.created_at as ordered_at', 'sr.created_at as received_at');
+
+        $hours = DB::query()
+            ->fromSub($pairs, 'p')
+            ->avg(DB::raw('TIMESTAMPDIFF(HOUR, ordered_at, received_at)'));
 
         return $hours === null ? null : round($hours / 24, 1);
     }
 
     private function purchaseOrdersByStatus(array $range, int $accountId)
     {
-        $statusMap = [0 => 'draft', 1 => 'confirmed', 2 => 'received', 3 => 'cancelled'];
+        $statusMap = [
+            SupplierOrder::STATUS_DRAFT     => 'draft',
+            SupplierOrder::STATUS_PENDING   => 'pending',
+            SupplierOrder::STATUS_PARTIAL   => 'partial',
+            SupplierOrder::STATUS_COMPLETED => 'completed',
+            SupplierOrder::STATUS_CANCELLED => 'cancelled',
+        ];
 
         return DB::table('supplier_orders')
             ->whereIn('account_user_id', $this->accountUserIds($accountId))
@@ -1011,18 +1031,74 @@ class OperationsOverviewService
 
     private function stockByWarehouse(int $accountId)
     {
+        $warehouses = DB::table('warehouses')
+            ->where('account_id', $accountId)
+            ->whereNull('deleted_at')
+            ->get(['id', 'title', 'warehouse_id', 'warehouse_type_id'])
+            ->keyBy('id');
+
+        $resolveRootId = function (int $id) use ($warehouses): ?int {
+            $visited = [];
+            $current = $id;
+            while (isset($warehouses[$current]) && ! isset($visited[$current])) {
+                $visited[$current] = true;
+                $node = $warehouses[$current];
+                if ((int) $node->warehouse_type_id === 1) {
+                    return (int) $node->id;
+                }
+                if ($node->warehouse_id === null) {
+                    return null;
+                }
+                $current = (int) $node->warehouse_id;
+            }
+
+            return null;
+        };
+
+        $roots = [];
+        foreach ($warehouses as $w) {
+            if ((int) $w->warehouse_type_id === 1) {
+                $roots[(int) $w->id] = [
+                    'warehouse_id'   => (int) $w->id,
+                    'warehouse_name' => $w->title,
+                    'total_stock'    => 0.0,
+                    'products'       => [],
+                    'total_value'    => 0.0,
+                ];
+            }
+        }
+
         $unit = $this->unitPriceSql(false);
 
-        return DB::table('warehouses')
-            ->leftJoin('warehouse_pva', 'warehouses.id', '=', 'warehouse_pva.warehouse_id')
+        $rows = DB::table('warehouse_pva')
+            ->join('warehouses', 'warehouses.id', '=', 'warehouse_pva.warehouse_id')
             ->leftJoin('product_variation_attribute as pva', 'pva.id', '=', 'warehouse_pva.product_variation_attribute_id')
-            ->where('warehouses.account_id', $accountId)->whereNull('warehouses.deleted_at')
-            ->groupBy('warehouses.id', 'warehouses.title')
-            ->selectRaw("warehouses.id as warehouse_id, warehouses.title as warehouse_name,
-                COALESCE(SUM(warehouse_pva.quantity), 0) as total_stock,
-                COUNT(DISTINCT pva.product_id) as total_products,
-                COALESCE(SUM(GREATEST(warehouse_pva.quantity, 0) * COALESCE($unit, 0)), 0) as total_value")
+            ->where('warehouses.account_id', $accountId)
+            ->whereNull('warehouses.deleted_at')
+            ->selectRaw("warehouses.id as wh_id, pva.product_id,
+                warehouse_pva.quantity,
+                GREATEST(warehouse_pva.quantity, 0) * COALESCE($unit, 0) as value")
             ->get();
+
+        foreach ($rows as $row) {
+            $rootId = $resolveRootId((int) $row->wh_id);
+            if ($rootId === null || ! isset($roots[$rootId])) {
+                continue;
+            }
+            $roots[$rootId]['total_stock'] += (float) $row->quantity;
+            $roots[$rootId]['total_value'] += (float) $row->value;
+            if ($row->product_id !== null) {
+                $roots[$rootId]['products'][(int) $row->product_id] = true;
+            }
+        }
+
+        return collect($roots)->values()->map(fn (array $b) => (object) [
+            'warehouse_id'   => $b['warehouse_id'],
+            'warehouse_name' => $b['warehouse_name'],
+            'total_stock'    => $b['total_stock'],
+            'total_products' => count($b['products']),
+            'total_value'    => round($b['total_value'], 2),
+        ]);
     }
 
     private function recentMovements(int $accountId)
@@ -1043,7 +1119,15 @@ class OperationsOverviewService
                 'product_name' => $m->first_product
                     ? $m->first_product . ($m->products_count > 1 ? ' +' . ($m->products_count - 1) : '')
                     : 'N/A',
-                'type'       => [1 => 'move', 2 => 'load', 3 => 'return', 4 => 'transfer', 5 => 'receipt', 6 => 'exit'][$m->mouvement_type_id] ?? 'movement',
+                'type'       => [
+                    MouvementType::MOVE       => 'move',
+                    MouvementType::LOAD       => 'load',
+                    MouvementType::RETURN     => 'return',
+                    MouvementType::TRANSFER   => 'transfer',
+                    MouvementType::RECEIPT    => 'receipt',
+                    MouvementType::EXIT       => 'exit',
+                    MouvementType::ADJUSTMENT => 'adjustment',
+                ][$m->mouvement_type_id] ?? 'movement',
                 'quantity'   => (float) $m->quantity,
                 'warehouse'  => $m->warehouse ?? 'N/A',
                 'created_at' => Carbon::parse($m->created_at)->toDateString(),
