@@ -111,6 +111,7 @@ class SupplierProcurementService
         }
 
         // 5. Create MouvementPva lines & increment WarehousePva stock
+        $enteredPvaIds = [];
         foreach ($receiptLines as $line) {
             $pvaId = (int) $line->product_variation_attribute_id;
             $qty = (float) $line->quantity;
@@ -150,6 +151,17 @@ class SupplierProcurementService
                     'statut' => 1,
                 ]);
             }
+
+            $enteredPvaIds[] = $pvaId;
+        }
+
+        if ($enteredPvaIds !== []) {
+            $hookAccountId = (int) $accountId;
+            $hookPvaIds = array_values(array_unique($enteredPvaIds));
+            $hookWarehouseId = (int) $targetWarehouseId;
+            DB::afterCommit(function () use ($hookAccountId, $hookPvaIds, $hookWarehouseId) {
+                app(BackInStockTriggerService::class)->handleStockEntered($hookAccountId, $hookPvaIds, $hookWarehouseId);
+            });
         }
     }
 

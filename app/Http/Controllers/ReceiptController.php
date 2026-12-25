@@ -291,6 +291,22 @@ class ReceiptController extends Controller
                     "productVariationAttributes" => collect($request['productVariationAttributes'])->pluck('id')->toArray()
                 ];
                 InventoryController::store(new Request($inventoryBefore));
+
+                $enteredPvaIds = collect($request['productVariationAttributes'])
+                    ->filter(fn ($item) => (float) ($item['quantity'] ?? 0) > 0)
+                    ->pluck('id')
+                    ->map(fn ($id) => (int) $id)
+                    ->filter()
+                    ->unique()
+                    ->values()
+                    ->all();
+                if ($enteredPvaIds !== []) {
+                    $hookAccountId = (int) $account_id;
+                    $hookWarehouseId = (int) $receipt->to_warehouse;
+                    \Illuminate\Support\Facades\DB::afterCommit(function () use ($hookAccountId, $enteredPvaIds, $hookWarehouseId) {
+                        app(\App\Services\BackInStockTriggerService::class)->handleStockEntered($hookAccountId, $enteredPvaIds, $hookWarehouseId);
+                    });
+                }
             }
         }
         return $receipt;

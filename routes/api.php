@@ -217,6 +217,10 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
     Route::resource('countries', CountryController::class);
     Route::resource('inventories', InventoryController::class);
     Route::resource('regions', RegionController::class);
+    Route::get('city-aliases', [\App\Http\Controllers\CityAliasController::class, 'index']);
+    Route::post('city-aliases', [\App\Http\Controllers\CityAliasController::class, 'store']);
+    Route::put('city-aliases/{id}', [\App\Http\Controllers\CityAliasController::class, 'update']);
+    Route::delete('city-aliases/{id}', [\App\Http\Controllers\CityAliasController::class, 'destroy']);
     Route::resource('cities', CityController::class);
     Route::resource('sectors', SectorController::class);
     Route::resource('permissions', PermissionController::class);
@@ -331,17 +335,25 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
     Route::post('orders/{id}/release', [OrderWorkspaceController::class, 'release']);
     Route::get('orders/message-templates', [OrderWorkspaceController::class, 'templates']);
     Route::put('orders/message-templates', [OrderWorkspaceController::class, 'saveTemplates']);
+    Route::get('orders/confirmation-settings', [OrderWorkspaceController::class, 'confirmationSettings']);
+    Route::put('orders/confirmation-settings', [OrderWorkspaceController::class, 'saveConfirmationSettings']);
     // no GET orders/{id}: the details screen reads orders/{id}/edit
     Route::post('orders/customer-trust', [OrderController::class, 'customerTrust']);
     Route::resource('orders', OrderController::class)->except(['show']);
     Route::post('orders/{id}/sync-sheet', [OrderController::class, 'syncSheet']);
     Route::post('orders/count-by-phones', [OrderController::class, 'countByPhones']);
     Route::post('orders/exchange', [OrderController::class, 'createExchange']);
-    // TikTok XLSX staging: rows are prepared here and become real orders only on create-orders.
+    // TikTok/CSV XLSX staging: rows are prepared here and become real orders only on create-orders.
+    Route::get('order-imports/templates', [OrderImportController::class, 'templates']);
+    Route::post('order-imports/templates', [OrderImportController::class, 'storeTemplate']);
+    Route::put('order-imports/templates/{template}', [OrderImportController::class, 'updateTemplate']);
+    Route::delete('order-imports/templates/{template}', [OrderImportController::class, 'destroyTemplate']);
     Route::get('order-imports', [OrderImportController::class, 'index']);
     Route::post('order-imports', [OrderImportController::class, 'store']);
     Route::get('order-imports/{batch}', [OrderImportController::class, 'show']);
     Route::patch('order-imports/{batch}/mapping', [OrderImportController::class, 'updateMapping']);
+    Route::post('order-imports/{batch}/apply-template', [OrderImportController::class, 'applyTemplate']);
+    Route::post('order-imports/{batch}/rows/bulk-update', [OrderImportController::class, 'bulkUpdateRows']);
     Route::patch('order-imports/{batch}/rows/{row}', [OrderImportController::class, 'updateRow']);
     Route::post('order-imports/{batch}/validate', [OrderImportController::class, 'validateRows']);
     Route::post('order-imports/{batch}/create-orders', [OrderImportController::class, 'createOrders']);
@@ -413,7 +425,11 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
     Route::post('wc/stores/{id}/orders/push-status', [\App\Http\Controllers\WooCommerceStatusController::class, 'pushMany']);
     Route::post('wc/stores/{id}/orders/{wcOrderId}/push-status', [\App\Http\Controllers\WooCommerceStatusController::class, 'pushOne']);
     Route::get('wc/stores/{id}/logs', [\App\Http\Controllers\WooCommerceLogController::class, 'index']);
+    Route::post('wc/stores/{id}/logs/retry-failed', [\App\Http\Controllers\WooCommerceLogController::class, 'retryFailed']);
     Route::post('wc/stores/{id}/logs/{logId}/retry', [\App\Http\Controllers\WooCommerceLogController::class, 'retry']);
+    Route::get('wc/stores/{id}/quarantined-orders', [\App\Http\Controllers\WooCommerceOrderController::class, 'quarantinedForStore']);
+    Route::post('wc/stores/{id}/quarantined-orders/{quarantineId}/resolve', [\App\Http\Controllers\WooCommerceOrderController::class, 'resolveQuarantined']);
+    Route::post('wc/stores/{id}/orders/import-batch', [\App\Http\Controllers\WooCommerceOrderController::class, 'importBatchForStore']);
     Route::post('wc/stores/{id}/orders/import', [\App\Http\Controllers\WooCommerceOrderController::class, 'importForStore']);
     Route::post('wc/stores/{id}/orders/update-wc-status', [\App\Http\Controllers\WooCommerceOrderController::class, 'updateWcStatus']);
     Route::get('wc/stores/{id}/orders/{wcOrderId}', [\App\Http\Controllers\WooCommerceOrderController::class, 'showForStore']);

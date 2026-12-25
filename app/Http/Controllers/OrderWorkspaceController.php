@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Models\AccountUser;
 use App\Models\MessageTemplate;
 use App\Models\Order;
+use App\Services\OrderConfirmationSettingsService;
 use App\Support\Orders\OrderAge;
 use App\Support\DateRangeNormalizer;
 use App\Support\Orders\OrderListFilters;
@@ -13,6 +14,7 @@ use App\Support\Orders\OrderReasons;
 use App\Support\Orders\OrderStatus;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
@@ -46,14 +48,17 @@ class OrderWorkspaceController extends Controller
             return response()->json(['statut' => 0, 'message' => 'Unknown workspace.'], 422);
         }
 
+        $accountId = (int) getAccountUser()->account_id;
+        $settings = app(OrderConfirmationSettingsService::class)->forAccount($accountId);
         $options = OrderListFilters::ageOptions($query);
+        $queueOptions = ['account_id' => $accountId, 'settings' => $settings];
         $counts = [];
         foreach (OrderQueues::WORKSPACES[$workspace] as $queue) {
             // the age filter is the stuck threshold: it only applies to that queue
             $counts[$queue] = OrderQueues::apply(
                 OrderListFilters::query($query),
                 "{$workspace}.{$queue}",
-                $queue === 'stuck' ? $options : []
+                $queue === 'stuck' ? array_merge($queueOptions, $options) : $queueOptions
             )->count();
         }
 
@@ -168,7 +173,7 @@ class OrderWorkspaceController extends Controller
      * abandoned for "no answer" (fewest unanswered calls first, none in the last hours). Orders of other
      * agents and orders another agent has open are never returned.
      */
-    public function next(Request $request)
+    public function next(Request $request, OrderConfirmationSettingsService $settingsService)
     {
         $validator = Validator::make($request->all(), [
             'release_id' => 'nullable|integer',
@@ -180,26 +185,78 @@ class OrderWorkspaceController extends Controller
         }
 
         $agent = getAccountUser();
+        $accountId = (int) $agent->account_id;
+        $settings = $settingsService->forAccount($accountId);
+        $claimMinutes = max(1, (int) ($settings['claim_minutes'] ?? self::CLAIM_MINUTES));
+        $retryCooldownHours = max(0, (int) ($settings['retry_cooldown_hours'] ?? self::RETRY_AFTER_HOURS));
+        $maxAttempts = max(1, (int) ($settings['max_no_answer_attempts'] ?? 4));
+        $priorityMode = (string) ($settings['priority_mode'] ?? 'callbacks_first');
+
+        $hasRestockedCol = Schema::hasTable('orders') && Schema::hasColumn('orders', 'restocked_at');
+        $hasExhaustedCol = Schema::hasTable('orders') && Schema::hasColumn('orders', 'exhausted_at');
+
         if ($request->filled('release_id')) {
             $this->releaseClaim($agent, (int) $request['release_id']);
         }
         $skip = array_map('intval', $request['skip'] ?? []);
         $noAnswer = implode(',', OrderReasons::noAnswer());
+        $attemptsSql = OrderReasons::attemptsSql();
 
-        $candidates = [
-            'confirmation.callbacks_due' => fn ($q) => $q->orderByRaw('orders.callback_at IS NULL, orders.callback_at'),
-            'confirmation.new' => fn ($q) => $q->orderByDesc('orders.created_at'),
-            'confirmation.no_answer' => fn ($q) => $q
-                ->whereRaw("NOT EXISTS (SELECT 1 FROM order_comment oc WHERE oc.order_id = orders.id AND oc.deleted_at IS NULL
-                    AND oc.comment_id IN ($noAnswer) AND oc.created_at > ?)", [now()->subHours(self::RETRY_AFTER_HOURS)])
-                ->orderByRaw(OrderReasons::attemptsSql())->orderByDesc('orders.created_at'),
-        ];
+        $applyPrioritySort = function ($q, string $queue) use ($priorityMode, $hasRestockedCol) {
+            // Always prioritize restocked orders first within eligible queues.
+            if ($hasRestockedCol) {
+                $q->orderByRaw('orders.restocked_at IS NULL')->orderBy('orders.restocked_at');
+            }
 
-        $claimed = DB::transaction(function () use ($candidates, $agent, $skip) {
+            if ($queue === 'confirmation.no_answer') {
+                return $q->orderByRaw(OrderReasons::attemptsSql())->orderByDesc('orders.created_at');
+            }
+
+            return match ($priorityMode) {
+                'newest_first' => $q->orderByDesc('orders.created_at'),
+                'oldest_first' => $q->orderBy('orders.created_at'),
+                'highest_value_first' => $q->orderByRaw(
+                    '(SELECT COALESCE(SUM(op.price * op.quantity), 0) FROM order_pva op
+                      WHERE op.order_id = orders.id AND op.deleted_at IS NULL
+                        AND op.order_status_id NOT IN (?, ?)) DESC',
+                    [OrderStatus::ABANDONED, OrderStatus::OUT_OF_STOCK]
+                )->orderByDesc('orders.created_at'),
+                default => $queue === 'confirmation.callbacks_due'
+                    ? $q->orderByRaw('orders.callback_at IS NULL, orders.callback_at')
+                    : $q->orderByDesc('orders.created_at'),
+            };
+        };
+
+        $queueOrder = $priorityMode === 'callbacks_first'
+            ? ['confirmation.callbacks_due', 'confirmation.new', 'confirmation.no_answer']
+            : ['confirmation.new', 'confirmation.callbacks_due', 'confirmation.no_answer'];
+
+        $candidates = [];
+        foreach ($queueOrder as $queue) {
+            $candidates[$queue] = function ($q) use ($queue, $applyPrioritySort, $noAnswer, $retryCooldownHours, $attemptsSql, $maxAttempts) {
+                if ($queue === 'confirmation.no_answer') {
+                    if ($retryCooldownHours > 0) {
+                        $q->whereRaw(
+                            "NOT EXISTS (SELECT 1 FROM order_comment oc WHERE oc.order_id = orders.id AND oc.deleted_at IS NULL
+                                AND oc.comment_id IN ($noAnswer) AND oc.created_at > ?)",
+                            [now()->subHours($retryCooldownHours)]
+                        );
+                    }
+                    $q->whereRaw("({$attemptsSql}) < ?", [$maxAttempts]);
+                }
+
+                return $applyPrioritySort($q, $queue);
+            };
+        }
+
+        $queueOptions = ['account_id' => $accountId, 'settings' => $settings];
+
+        $claimed = DB::transaction(function () use ($candidates, $agent, $skip, $claimMinutes, $hasExhaustedCol, $queueOptions) {
             foreach ($candidates as $queue => $sort) {
-                $query = OrderQueues::apply(Order::where('orders.account_id', $agent->account_id), $queue)
+                $query = OrderQueues::apply(Order::where('orders.account_id', $agent->account_id), $queue, $queueOptions)
                     ->where(fn ($q) => $q->whereNull('orders.assigned_to')->orWhere('orders.assigned_to', $agent->id))
                     ->where(fn ($q) => $q->whereNull('orders.claimed_until')->orWhere('orders.claimed_until', '<', now()))
+                    ->when($hasExhaustedCol, fn ($q) => $q->whereNull('orders.exhausted_at'))
                     ->when($skip, fn ($q) => $q->whereNotIn('orders.id', $skip));
 
                 // SKIP LOCKED: an order another agent is claiming right now is passed over, not waited for
@@ -209,7 +266,7 @@ class OrderWorkspaceController extends Controller
                 }
 
                 $found->claimed_by = $agent->id;
-                $found->claimed_until = now()->addMinutes(self::CLAIM_MINUTES);
+                $found->claimed_until = now()->addMinutes($claimMinutes);
                 if ($found->assigned_to === null) {
                     $found->assigned_to = $agent->id;
                     $found->assigned_at = now();
@@ -367,6 +424,37 @@ class OrderWorkspaceController extends Controller
                 'agents' => $list,
             ],
         ]);
+    }
+
+    /** GET orders/confirmation-settings — confirmation workflow settings for the current account. */
+    public function confirmationSettings(OrderConfirmationSettingsService $service)
+    {
+        $accountId = (int) getAccountUser()->account_id;
+
+        return response()->json([
+            'statut' => 1,
+            'data' => $service->forAccount($accountId),
+        ]);
+    }
+
+    /** PUT orders/confirmation-settings — validate and update confirmation workflow settings. */
+    public function saveConfirmationSettings(Request $request, OrderConfirmationSettingsService $service)
+    {
+        $accountId = (int) getAccountUser()->account_id;
+
+        try {
+            $saved = $service->save($accountId, $request->all());
+
+            return response()->json([
+                'statut' => 1,
+                'data' => $saved,
+            ]);
+        } catch (ValidationException $exception) {
+            return response()->json([
+                'statut' => 0,
+                'data' => $exception->errors(),
+            ], 422);
+        }
     }
 
     /** GET orders/message-templates — the account's WhatsApp messages (empty: the screens use their defaults). */

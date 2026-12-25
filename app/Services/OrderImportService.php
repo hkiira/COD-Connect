@@ -10,6 +10,7 @@ use App\Models\Customer;
 use App\Models\Order;
 use App\Models\OrderImportBatch;
 use App\Models\OrderImportRow;
+use App\Models\OrderImportTemplate;
 use App\Models\Product;
 use App\Models\ProductVariationAttribute;
 use App\Models\Warehouse;
@@ -19,6 +20,8 @@ use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\Rule;
 use Maatwebsite\Excel\Concerns\ToCollection;
 use Maatwebsite\Excel\Facades\Excel;
 use Throwable;
@@ -110,13 +113,16 @@ class OrderImportService
     }
 
     /** @param array<string, mixed>|null $mapping @param array<string, mixed>|null $defaults */
-    public function upload(UploadedFile $file, int $accountId, ?array $defaults = null, ?array $mapping = null, ?int $createdBy = null): OrderImportBatch
+    public function upload(UploadedFile $file, int $accountId, ?array $defaults = null, ?array $mapping = null, ?int $createdBy = null, ?int $templateId = null): OrderImportBatch
     {
-        if (strtolower((string) $file->getClientOriginalExtension()) !== 'xlsx') {
-            throw new \InvalidArgumentException('Only .xlsx files are supported for this import.');
+        $extension = strtolower((string) $file->getClientOriginalExtension());
+        if (!in_array($extension, ['xlsx', 'csv'], true)) {
+            throw new \InvalidArgumentException('Only .xlsx and .csv files are supported for this import.');
         }
 
-        [$headers, $rows] = $this->readFile($file);
+        [$headers, $rows] = $extension === 'csv'
+            ? $this->readCsvFile($file)
+            : $this->readFile($file);
         if ($rows === []) {
             throw new \InvalidArgumentException('No order rows were found below the header row.');
         }
@@ -124,19 +130,37 @@ class OrderImportService
             throw new \InvalidArgumentException('A maximum of 5,000 rows can be imported per file.');
         }
 
+        $template = null;
+        if ($templateId !== null) {
+            $template = OrderImportTemplate::query()
+                ->where('account_id', $accountId)
+                ->findOrFail($templateId);
+        }
+
         $providedMapping = $mapping !== null;
-        $resolvedMapping = $this->sanitizeMapping($mapping ?? $this->detectMapping($headers), count($headers));
-        $resolvedDefaults = $this->normalizeDefaults($defaults ?? []);
+        if ($providedMapping) {
+            $resolvedMapping = $this->sanitizeMapping($mapping, count($headers));
+            $mappingSource = 'manual';
+        } elseif ($template) {
+            $resolvedMapping = $this->resolveMappingFromTemplate($template, $headers);
+            $mappingSource = 'template';
+        } else {
+            $resolvedMapping = $this->sanitizeMapping($this->detectMapping($headers), count($headers));
+            $mappingSource = 'automatic';
+        }
+
+        $templateDefaults = $template ? $this->templateDefaults($template) : [];
+        $resolvedDefaults = $this->normalizeDefaults(array_merge($templateDefaults, $defaults ?? []));
 
         $batch = OrderImportBatch::create([
             'account_id' => $accountId,
             'created_by_account_user_id' => $createdBy,
-            'source' => 'tiktok',
+            'source' => $extension === 'csv' ? 'csv' : 'tiktok',
             'original_filename' => mb_substr((string) $file->getClientOriginalName(), 0, 255),
-            'source_sheet' => 'lead_generation',
+            'source_sheet' => $extension === 'csv' ? 'csv' : 'lead_generation',
             'headers' => $headers,
             'mapping' => $resolvedMapping,
-            'mapping_source' => $providedMapping ? 'manual' : 'automatic',
+            'mapping_source' => $mappingSource,
             'defaults' => $resolvedDefaults,
             'status' => OrderImportBatch::STATUS_DRAFT,
         ]);
@@ -154,6 +178,249 @@ class OrderImportService
         }
 
         $this->validateBatch($batch);
+
+        return $batch->fresh(['rows']);
+    }
+
+    /** @return Collection<int, OrderImportTemplate> */
+    public function listTemplates(int $accountId): Collection
+    {
+        return OrderImportTemplate::query()
+            ->where('account_id', $accountId)
+            ->orderBy('name')
+            ->get();
+    }
+
+    /** @param array<string, mixed> $data */
+    public function saveTemplate(int $accountId, array $data, ?int $createdBy = null): OrderImportTemplate
+    {
+        $validated = Validator::make($data, [
+            'name' => [
+                'required',
+                'string',
+                'max:120',
+                Rule::unique('order_import_templates', 'name')->where('account_id', $accountId),
+            ],
+            'source' => ['nullable', 'string', 'max:40'],
+            'mapping' => ['required', 'array'],
+            'header_mapping' => ['nullable', 'array'],
+            'headers' => ['nullable', 'array'],
+            'default_warehouse_id' => ['nullable', 'integer', Rule::exists('warehouses', 'id')->where('account_id', $accountId)],
+            'default_brand_source_id' => ['nullable', 'integer', Rule::exists('brand_source', 'id')->where('account_id', $accountId)],
+            'default_carrier_price' => ['nullable', 'numeric', 'min:0'],
+        ])->validate();
+
+        $mapping = $this->sanitizeTemplateMapping((array) $validated['mapping']);
+        $headerMapping = $this->buildHeaderMapping(
+            (array) ($validated['header_mapping'] ?? []),
+            (array) ($validated['headers'] ?? []),
+            $mapping
+        );
+
+        return OrderImportTemplate::query()->create([
+            'account_id' => $accountId,
+            'name' => trim((string) $validated['name']),
+            'source' => trim((string) ($validated['source'] ?? 'csv')) ?: 'csv',
+            'mapping' => $mapping,
+            'header_mapping' => $headerMapping ?: null,
+            'default_warehouse_id' => !empty($validated['default_warehouse_id']) ? (int) $validated['default_warehouse_id'] : null,
+            'default_brand_source_id' => !empty($validated['default_brand_source_id']) ? (int) $validated['default_brand_source_id'] : null,
+            'default_carrier_price' => isset($validated['default_carrier_price']) && $validated['default_carrier_price'] !== ''
+                ? max(0, (float) $validated['default_carrier_price'])
+                : 0,
+            'created_by_account_user_id' => $createdBy,
+        ]);
+    }
+
+    /** @param array<string, mixed> $data */
+    public function updateTemplate(OrderImportTemplate $template, array $data): OrderImportTemplate
+    {
+        $accountId = (int) $template->account_id;
+
+        $validated = Validator::make($data, [
+            'name' => [
+                'sometimes',
+                'required',
+                'string',
+                'max:120',
+                Rule::unique('order_import_templates', 'name')
+                    ->where('account_id', $accountId)
+                    ->ignore($template->id),
+            ],
+            'source' => ['sometimes', 'nullable', 'string', 'max:40'],
+            'mapping' => ['sometimes', 'required', 'array'],
+            'header_mapping' => ['sometimes', 'nullable', 'array'],
+            'headers' => ['nullable', 'array'],
+            'default_warehouse_id' => ['sometimes', 'nullable', 'integer', Rule::exists('warehouses', 'id')->where('account_id', $accountId)],
+            'default_brand_source_id' => ['sometimes', 'nullable', 'integer', Rule::exists('brand_source', 'id')->where('account_id', $accountId)],
+            'default_carrier_price' => ['sometimes', 'nullable', 'numeric', 'min:0'],
+        ])->validate();
+
+        $updates = [];
+        if (array_key_exists('name', $validated)) {
+            $updates['name'] = trim((string) $validated['name']);
+        }
+        if (array_key_exists('source', $validated)) {
+            $updates['source'] = trim((string) ($validated['source'] ?? 'csv')) ?: 'csv';
+        }
+        if (array_key_exists('mapping', $validated)) {
+            $updates['mapping'] = $this->sanitizeTemplateMapping((array) $validated['mapping']);
+        }
+        if (array_key_exists('header_mapping', $validated) || array_key_exists('headers', $validated)) {
+            $mappingForHeaders = $updates['mapping'] ?? (array) ($template->mapping ?? []);
+            $headerMapping = $this->buildHeaderMapping(
+                (array) ($validated['header_mapping'] ?? ($template->header_mapping ?? [])),
+                (array) ($validated['headers'] ?? []),
+                $mappingForHeaders
+            );
+            $updates['header_mapping'] = $headerMapping ?: null;
+        }
+        if (array_key_exists('default_warehouse_id', $validated)) {
+            $updates['default_warehouse_id'] = !empty($validated['default_warehouse_id']) ? (int) $validated['default_warehouse_id'] : null;
+        }
+        if (array_key_exists('default_brand_source_id', $validated)) {
+            $updates['default_brand_source_id'] = !empty($validated['default_brand_source_id']) ? (int) $validated['default_brand_source_id'] : null;
+        }
+        if (array_key_exists('default_carrier_price', $validated)) {
+            $updates['default_carrier_price'] = $validated['default_carrier_price'] !== null && $validated['default_carrier_price'] !== ''
+                ? max(0, (float) $validated['default_carrier_price'])
+                : 0;
+        }
+
+        if ($updates !== []) {
+            $template->update($updates);
+        }
+
+        return $template->fresh();
+    }
+
+    public function deleteTemplate(OrderImportTemplate $template): void
+    {
+        $template->delete();
+    }
+
+    public function applyTemplate(OrderImportBatch $batch, OrderImportTemplate $template): OrderImportBatch
+    {
+        if ((int) $template->account_id !== (int) $batch->account_id) {
+            throw new \InvalidArgumentException('The template does not belong to this account.');
+        }
+
+        $headers = array_values((array) ($batch->headers ?? []));
+        $resolvedMapping = $this->resolveMappingFromTemplate($template, $headers);
+        $mergedDefaults = array_merge(
+            $this->normalizeDefaults($batch->defaults ?? []),
+            $this->templateDefaults($template)
+        );
+
+        $batch->fill([
+            'mapping' => $resolvedMapping,
+            'mapping_source' => 'template',
+            'defaults' => $mergedDefaults,
+        ])->save();
+
+        $batch->rows()->where('status', '!=', OrderImportRow::STATUS_CREATED)->chunkById(200, function ($rows) use ($headers, $resolvedMapping, $mergedDefaults) {
+            foreach ($rows as $row) {
+                $values = $this->valuesFromRaw($headers, $row->raw_data ?? []);
+                $row->normalized_data = $this->buildNormalized($headers, $values, $resolvedMapping, $mergedDefaults);
+                $row->external_id = $row->normalized_data['external_id'] ?: null;
+                $row->quantity = max(1, (int) ($row->normalized_data['quantity'] ?? 1));
+                $row->price = $row->normalized_data['price'];
+                $row->product_id = null;
+                $row->product_variation_attribute_id = null;
+                $row->city_id = null;
+                $row->status = OrderImportRow::STATUS_UNPREPARED;
+                $row->errors = null;
+                $row->save();
+            }
+        });
+
+        $this->validateBatch($batch);
+
+        return $batch->fresh(['rows']);
+    }
+
+    /**
+     * Transactionally update up to 500 non-created rows with shared field values,
+     * re-validate all updated rows, and re-check batch duplicates.
+     *
+     * @param  array<int, int|string>  $rowIds
+     * @param  array<string, mixed>  $changes
+     */
+    public function bulkUpdateRows(OrderImportBatch $batch, array $rowIds, array $changes): OrderImportBatch
+    {
+        $ids = array_values(array_unique(array_filter(array_map('intval', $rowIds), fn (int $id) => $id > 0)));
+        if ($ids === []) {
+            throw new \InvalidArgumentException('At least one row ID is required.');
+        }
+        if (count($ids) > 500) {
+            throw new \InvalidArgumentException('A maximum of 500 rows can be updated at once.');
+        }
+
+        $allowed = [
+            'product_id',
+            'product_variation_attribute_id',
+            'attributes',
+            'city_id',
+            'city',
+            'warehouse_id',
+            'brand_source_id',
+            'carrier_price',
+            'price',
+            'quantity',
+        ];
+        $filtered = Arr::only($changes, $allowed);
+        if ($filtered === []) {
+            throw new \InvalidArgumentException('No updatable fields were provided.');
+        }
+
+        DB::transaction(function () use ($batch, $ids, $filtered) {
+            $rows = $batch->rows()
+                ->whereIn('id', $ids)
+                ->where('status', '!=', OrderImportRow::STATUS_CREATED)
+                ->lockForUpdate()
+                ->get();
+
+            foreach ($rows as $row) {
+                $data = $row->normalized_data ?? [];
+                $overrides = array_values(array_unique((array) ($data['defaults_overrides'] ?? [])));
+
+                $previousProductId = !empty($data['product_id']) ? (int) $data['product_id'] : null;
+
+                foreach ($filtered as $field => $value) {
+                    if (in_array($field, ['city_id', 'product_id', 'product_variation_attribute_id', 'warehouse_id', 'brand_source_id'], true)) {
+                        $value = ($value === '' || $value === null) ? null : (int) $value;
+                    } elseif ($field === 'quantity') {
+                        $value = ($value === '' || $value === null) ? null : (int) $value;
+                    } elseif (in_array($field, ['price', 'carrier_price'], true)) {
+                        $value = ($value === '' || $value === null) ? null : (float) str_replace(',', '.', (string) $value);
+                    } elseif ($field === 'attributes') {
+                        $value = collect((array) $value)->map(fn ($id) => (int) $id)->filter()->sort()->values()->all();
+                    } elseif (is_string($value)) {
+                        $value = trim($value);
+                    }
+
+                    $data[$field] = $value;
+
+                    if (in_array($field, ['warehouse_id', 'brand_source_id', 'carrier_price'], true) && !in_array($field, $overrides, true)) {
+                        $overrides[] = $field;
+                    }
+                }
+
+                // Clear stale variant when product changes without a new explicit variant.
+                if (array_key_exists('product_id', $filtered)
+                    && !array_key_exists('product_variation_attribute_id', $filtered)
+                    && !array_key_exists('attributes', $filtered)
+                    && (int) ($data['product_id'] ?? 0) !== (int) ($previousProductId ?? 0)) {
+                    $data['product_variation_attribute_id'] = null;
+                    $data['attributes'] = [];
+                }
+
+                $data['defaults_overrides'] = $overrides;
+                $this->saveNormalized($row, $data);
+            }
+
+            $this->validateBatch($batch);
+        });
 
         return $batch->fresh(['rows']);
     }
@@ -367,6 +634,7 @@ class OrderImportService
     {
         $rows = $paginator ? $paginator->getCollection() : $batch->rows()->orderBy('row_number')->get();
         $rows->loadMissing(['product.price', 'variation.variationAttribute.childVariationAttributes.attribute', 'city']);
+        $trustByPhone = $this->batchCustomerTrustByPhone((int) $batch->account_id, $rows);
 
         return [
             'id' => $batch->id,
@@ -383,7 +651,11 @@ class OrderImportService
             'created_order_ids' => $batch->rows()->whereNotNull('order_id')->pluck('order_id')->map(fn ($id) => (int) $id)->values()->all(),
             'created_at' => optional($batch->created_at)->toIso8601String(),
             'updated_at' => optional($batch->updated_at)->toIso8601String(),
-            'rows' => $rows->map(fn (OrderImportRow $row) => $this->rowPayload($row))->values()->all(),
+            'rows' => $rows->map(function (OrderImportRow $row) use ($trustByPhone) {
+                $phone = CustomerIdentityService::normalizePhone((string) ($row->normalized_data['phone'] ?? ''));
+                $trust = $phone !== '' ? ($trustByPhone[$phone] ?? null) : null;
+                return $this->rowPayload($row, $trust);
+            })->values()->all(),
             'pagination' => $paginator ? [
                 'current_page' => $paginator->currentPage(),
                 'last_page' => $paginator->lastPage(),
@@ -393,7 +665,8 @@ class OrderImportService
         ];
     }
 
-    public function rowPayload(OrderImportRow $row): array
+    /** @param array<string, mixed>|null $customerTrust */
+    public function rowPayload(OrderImportRow $row, ?array $customerTrust = null): array
     {
         $data = $row->normalized_data ?? [];
         $product = $row->product;
@@ -435,7 +708,85 @@ class OrderImportService
             'status' => $row->status,
             'errors' => $row->errors ?? [],
             'order_id' => $row->order_id,
+            'customer_trust' => $customerTrust,
         ];
+    }
+
+    /**
+     * Batch-lookup customers for a set of import rows by normalized phone in 1 SQL query,
+     * then enrich with CustomerIdentityService::batchCustomerMetrics().
+     *
+     * @param  Collection<int, OrderImportRow>  $rows
+     * @return array<string, array<string, mixed>>
+     */
+    private function batchCustomerTrustByPhone(int $accountId, Collection $rows): array
+    {
+        $phones = $rows->map(fn (OrderImportRow $row) => CustomerIdentityService::normalizePhone((string) ($row->normalized_data['phone'] ?? '')))
+            ->filter()
+            ->unique()
+            ->values()
+            ->all();
+
+        if ($phones === []) {
+            return [];
+        }
+
+        $matches = DB::table('phones')
+            ->join('phoneables', function ($join) {
+                $join->on('phoneables.phone_id', '=', 'phones.id')
+                    ->where('phoneables.phoneable_type', '=', Customer::class);
+            })
+            ->join('customers', 'customers.id', '=', 'phoneables.phoneable_id')
+            ->where('customers.account_id', $accountId)
+            ->whereNull('customers.deleted_at')
+            ->whereNull('phones.deleted_at')
+            ->whereIn('phones.title', $phones)
+            ->orderByDesc('customers.is_blacklisted')
+            ->orderBy('customers.id')
+            ->get([
+                'phones.title as phone',
+                'customers.id as customer_id',
+                'customers.name',
+                'customers.is_blacklisted',
+            ]);
+
+        if ($matches->isEmpty()) {
+            return [];
+        }
+
+        $firstByPhone = [];
+        foreach ($matches as $match) {
+            $phone = (string) $match->phone;
+            if (!isset($firstByPhone[$phone])) {
+                $firstByPhone[$phone] = $match;
+            }
+        }
+
+        $customerIds = array_values(array_unique(array_map(
+            fn ($match) => (int) $match->customer_id,
+            array_values($firstByPhone)
+        )));
+        $metrics = CustomerIdentityService::batchCustomerMetrics($customerIds);
+
+        $trustByPhone = [];
+        foreach ($firstByPhone as $phone => $match) {
+            $customerId = (int) $match->customer_id;
+            $cm = $metrics[$customerId] ?? [];
+            $trustByPhone[$phone] = [
+                'customer_id' => $customerId,
+                'name' => $match->name,
+                'is_blacklisted' => (bool) $match->is_blacklisted,
+                'tier' => $cm['tier'] ?? 'Regular',
+                'is_high_value_risky' => (bool) ($cm['is_high_value_risky'] ?? false),
+                'trust_level' => $cm['trust_level'] ?? 'new',
+                'delivered_count' => (int) ($cm['delivered_count'] ?? 0),
+                'returned_count' => (int) ($cm['returned_count'] ?? 0),
+                'delivery_rate' => $cm['delivery_rate'] ?? null,
+                'return_rate' => (float) ($cm['return_rate'] ?? 0.0),
+            ];
+        }
+
+        return $trustByPhone;
     }
 
     /** @return array<string, int> */
@@ -456,6 +807,198 @@ class OrderImportService
             'error' => $counts[OrderImportRow::STATUS_ERROR] ?? 0,
             'duplicate' => $counts[OrderImportRow::STATUS_DUPLICATE] ?? 0,
         ];
+    }
+
+    /** @return array{0: array<int, string>, 1: array<int, array<int, mixed>>} */
+    private function readCsvFile(UploadedFile $file): array
+    {
+        $contents = file_get_contents($file->getRealPath());
+        if ($contents === false) {
+            throw new \InvalidArgumentException('The uploaded CSV file could not be read.');
+        }
+
+        // Strip UTF-8 BOM if present.
+        if (str_starts_with($contents, "\xEF\xBB\xBF")) {
+            $contents = substr($contents, 3);
+        }
+
+        // Convert ISO-8859-1 / Windows-1252 CSV files to UTF-8 when needed.
+        if (!mb_check_encoding($contents, 'UTF-8')) {
+            $converted = @mb_convert_encoding($contents, 'UTF-8', 'Windows-1252, ISO-8859-1');
+            if ($converted !== false) {
+                $contents = $converted;
+            }
+        }
+
+        $delimiter = $this->detectCsvDelimiter($contents);
+
+        $stream = fopen('php://temp', 'r+');
+        if ($stream === false) {
+            throw new \RuntimeException('Could not open temporary stream for CSV import.');
+        }
+
+        try {
+            fwrite($stream, $contents);
+            rewind($stream);
+
+            $headers = [];
+            $rows = [];
+            while (($line = fgetcsv($stream, 0, $delimiter, '"', '\\')) !== false) {
+                if ($line === [null] || collect($line)->every(fn ($value) => trim((string) $value) === '')) {
+                    continue;
+                }
+
+                if ($headers === []) {
+                    foreach ($line as $index => $value) {
+                        $header = trim(str_replace("\u{FEFF}", '', (string) $value));
+                        $headers[] = $header !== '' ? $header : 'Column ' . ($index + 1);
+                    }
+                    continue;
+                }
+
+                $values = array_pad(array_slice($line, 0, count($headers)), count($headers), null);
+                $values = array_map(fn ($value) => $value === null ? null : trim((string) $value), $values);
+                $rows[] = $values;
+
+                if (count($rows) > self::MAX_ROWS) {
+                    throw new \InvalidArgumentException('A maximum of 5,000 rows can be imported per file.');
+                }
+            }
+        } finally {
+            fclose($stream);
+        }
+
+        if ($headers === []) {
+            throw new \InvalidArgumentException('The first row must contain column headers.');
+        }
+
+        return [$headers, $rows];
+    }
+
+    private function detectCsvDelimiter(string $contents): string
+    {
+        $candidates = [',', ';', "\t"];
+        $lines = preg_split("/\r\n|\n|\r/", $contents) ?: [];
+        $sampleLines = [];
+        foreach ($lines as $line) {
+            if (trim($line) !== '') {
+                $sampleLines[] = $line;
+                if (count($sampleLines) >= 5) {
+                    break;
+                }
+            }
+        }
+
+        if ($sampleLines === []) {
+            return ',';
+        }
+
+        $bestDelimiter = ',';
+        $bestScore = -1;
+        foreach ($candidates as $delimiter) {
+            $headerCount = count(str_getcsv($sampleLines[0], $delimiter, '"', '\\'));
+            if ($headerCount <= 1) {
+                continue;
+            }
+            $consistent = 0;
+            foreach (array_slice($sampleLines, 1) as $sampleLine) {
+                if (count(str_getcsv($sampleLine, $delimiter, '"', '\\')) === $headerCount) {
+                    $consistent++;
+                }
+            }
+            $score = ($consistent * 100) + $headerCount;
+            if ($score > $bestScore) {
+                $bestScore = $score;
+                $bestDelimiter = $delimiter;
+            }
+        }
+
+        return $bestDelimiter;
+    }
+
+    /** @param array<string, mixed> $mapping @return array<string, int|null> */
+    private function sanitizeTemplateMapping(array $mapping): array
+    {
+        $clean = array_fill_keys(array_keys(self::FIELD_ALIASES), null);
+        foreach ($clean as $field => $_value) {
+            $index = $mapping[$field] ?? null;
+            if (is_numeric($index) && (int) $index >= 0) {
+                $clean[$field] = (int) $index;
+            }
+        }
+
+        return $clean;
+    }
+
+    /**
+     * @param  array<string, mixed>  $explicitHeaderMapping
+     * @param  array<int, mixed>  $headers
+     * @param  array<string, int|null>  $mapping
+     * @return array<string, string>
+     */
+    private function buildHeaderMapping(array $explicitHeaderMapping, array $headers, array $mapping): array
+    {
+        $headerMapping = [];
+        foreach (array_keys(self::FIELD_ALIASES) as $field) {
+            $explicit = $explicitHeaderMapping[$field] ?? null;
+            if (is_string($explicit) && trim($explicit) !== '') {
+                $headerMapping[$field] = $this->normalizeHeader($explicit);
+                continue;
+            }
+            $colIndex = $mapping[$field] ?? null;
+            if ($colIndex !== null && isset($headers[$colIndex])) {
+                $normalized = $this->normalizeHeader((string) $headers[$colIndex]);
+                if ($normalized !== '') {
+                    $headerMapping[$field] = $normalized;
+                }
+            }
+        }
+
+        return $headerMapping;
+    }
+
+    /** @param array<int, string> $headers @return array<string, int|null> */
+    private function resolveMappingFromTemplate(OrderImportTemplate $template, array $headers): array
+    {
+        $headerLookup = [];
+        foreach ($headers as $index => $header) {
+            $normalized = $this->normalizeHeader((string) $header);
+            if ($normalized !== '' && !isset($headerLookup[$normalized])) {
+                $headerLookup[$normalized] = $index;
+            }
+        }
+
+        $headerMapping = (array) ($template->header_mapping ?? []);
+        $indexMapping = (array) ($template->mapping ?? []);
+        $resolved = array_fill_keys(array_keys(self::FIELD_ALIASES), null);
+
+        foreach (array_keys(self::FIELD_ALIASES) as $field) {
+            $wantedHeader = $headerMapping[$field] ?? null;
+            if (is_string($wantedHeader) && trim($wantedHeader) !== '') {
+                $norm = $this->normalizeHeader($wantedHeader);
+                if (isset($headerLookup[$norm])) {
+                    $resolved[$field] = $headerLookup[$norm];
+                    continue;
+                }
+            }
+
+            $fallbackIndex = $indexMapping[$field] ?? null;
+            if (is_numeric($fallbackIndex) && (int) $fallbackIndex >= 0 && (int) $fallbackIndex < count($headers)) {
+                $resolved[$field] = (int) $fallbackIndex;
+            }
+        }
+
+        return $resolved;
+    }
+
+    /** @return array<string, mixed> */
+    private function templateDefaults(OrderImportTemplate $template): array
+    {
+        return array_filter([
+            'warehouse_id' => $template->default_warehouse_id ?: null,
+            'brand_source_id' => $template->default_brand_source_id ?: null,
+            'carrier_price' => $template->default_carrier_price !== null ? (float) $template->default_carrier_price : null,
+        ], fn ($value) => $value !== null);
     }
 
     /** @return array{0: array<int, string>, 1: array<int, array<int, mixed>>} */
@@ -743,7 +1286,7 @@ class OrderImportService
                 $errors[] = ['field' => 'city_id', 'code' => 'invalid_city', 'message' => 'Selected city does not exist.'];
             }
         } elseif (($cityLabel = trim((string) ($data['city'] ?? ''))) !== '') {
-            $city = $this->findCity($cityLabel);
+            $city = $this->findCity($cityLabel, $accountId);
             if ($city) {
                 $data['city_id'] = $city->id;
             } else {
@@ -1026,12 +1569,21 @@ class OrderImportService
         return (int) $id;
     }
 
-    private function findCity(string $label): ?City
+    private function findCity(string $label, ?int $accountId = null): ?City
     {
-        $normalized = mb_strtolower(trim($label));
-        if ($normalized === '') {
+        $trimmed = trim($label);
+        if ($trimmed === '') {
             return null;
         }
+
+        if (class_exists(CityAliasResolver::class)) {
+            $cityId = CityAliasResolver::resolve($trimmed, $accountId);
+            if ($cityId !== null) {
+                return City::query()->find($cityId);
+            }
+        }
+
+        $normalized = mb_strtolower($trimmed);
 
         return City::query()
             ->whereRaw('LOWER(TRIM(title)) = ?', [$normalized])

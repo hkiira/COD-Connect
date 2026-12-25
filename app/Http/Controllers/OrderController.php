@@ -9,11 +9,13 @@ use App\Support\Orders\OrderOwnership;
 use App\Support\Orders\DuplicateOrderGuard;
 use App\Support\Orders\OrderAge;
 use App\Support\Orders\OrderListFilters;
+use App\Support\Orders\OrderPayment;
 use App\Support\Orders\OrderQueues;
 use App\Support\Orders\OrderReasons;
 use App\Support\Orders\ReturnRules;
 use App\Support\Orders\OrderStatus as OrderStatusId;
 use App\Support\Orders\StatusTransitions;
+use App\Services\OrderConfirmationSettingsService;
 use App\Models\OrderComment;
 use Illuminate\Validation\ValidationException;
 use App\Models\Source;
@@ -118,6 +120,8 @@ class OrderController extends Controller
                 'customer.addresses.city',
                 'brandSource.brand.images',
                 'brandSource.source.images',
+                'paymentType',
+                'paymentMethod',
                 'assignee.user',
                 'claimer.user',
                 'afraOperation',
@@ -148,12 +152,13 @@ class OrderController extends Controller
         })->filter()->unique()->values()->all();
 
         $accountId = getAccountUser()?->account_id;
+        $confirmationSettings = app(OrderConfirmationSettingsService::class)->forAccount((int) $accountId);
         $pagePvaStocks = self::pvaStockAndTrouble($allPvaIds, $accountId);
         $pageCustomerMetrics = \App\Services\CustomerIdentityService::batchCustomerMetrics(
             $orders->pluck('customer_id')->filter()->unique()->values()->all()
         );
 
-        $datas = $orders->map(function ($data) use ($scores, $history, $pagePvaStocks, $pageCustomerMetrics) {
+        $datas = $orders->map(function ($data) use ($scores, $history, $pagePvaStocks, $pageCustomerMetrics, $confirmationSettings) {
             $orderData = $data->only('id', 'code', 'shipping_code', 'note', 'order_id', 'type', 'created_at', 'updated_at', 'pickup_id', 'shipment_id');
             $orderData['reference'] = $data->code;
 
@@ -328,9 +333,15 @@ class OrderController extends Controller
             $orderData['review_score'] = isset($data->review_score) ? (float) round($data->review_score, 2) : null;
 
             // workspace fields: owner, callback, focus-mode claim, carrier status, time in status, unanswered calls
-            $orderData = array_merge($orderData, self::workspaceFields($data));
+            $attempts = isset($history[$data->id]) ? (int) $history[$data->id]->attempts : 0;
+            $orderData = array_merge(
+                $orderData,
+                self::workspaceFields($data),
+                self::paymentFields($data),
+                self::confirmationFlagFields($data, $attempts, $confirmationSettings),
+            );
             $orderData['status_age_days'] = isset($history[$data->id]) ? (int) $history[$data->id]->days : null;
-            $orderData['attempts'] = isset($history[$data->id]) ? (int) $history[$data->id]->attempts : 0;
+            $orderData['attempts'] = $attempts;
 
             // Format reviews
             $orderData['reviews'] = [];
@@ -745,6 +756,59 @@ class OrderController extends Controller
                 ? ['status' => $order->afraOperation->remote_status, 'at' => $order->afraOperation->remote_status_at]
                 : null,
         ];
+    }
+
+    /** Payment summary exposed across order list, details, and shipping labels. */
+    private static function paymentFields(Order $order): array
+    {
+        $paymentType = $order->paymentType ? $order->paymentType->only('id', 'title') : null;
+        $paymentMethod = $order->paymentMethod ? $order->paymentMethod->only('id', 'title') : null;
+
+        return [
+            'payment_type' => $paymentType,
+            'payment_method' => $paymentMethod,
+            'payment_method_title' => $paymentMethod['title'] ?? null,
+            'is_prepaid' => OrderPayment::isPrepaid($order),
+        ];
+    }
+
+    /** Confirmation workflow flags exposed across order list, details, and shipping labels. */
+    private static function confirmationFlagFields(Order $order, int $attempts, array $settings): array
+    {
+        $maxAttempts = max(1, (int) ($settings['max_no_answer_attempts'] ?? 4));
+        $exhaustedAt = $order->exhausted_at;
+        $restockedAt = $order->restocked_at;
+
+        return [
+            'max_attempts' => $maxAttempts,
+            'is_final_attempt' => $attempts >= max(0, $maxAttempts - 1),
+            'exhausted_at' => $exhaustedAt,
+            'exhausted_action' => (string) ($settings['exhausted_action'] ?? 'auto_archive'),
+            'restocked_at' => $restockedAt,
+            'is_restocked' => $restockedAt !== null,
+        ];
+    }
+
+    /** Stamp exhausted_at when a no-answer attempt reaches the account's max_no_answer_attempts threshold. */
+    private static function maybeStampExhausted(Order $order, int $commentId): void
+    {
+        if (!in_array($commentId, OrderReasons::noAnswer(), true)) {
+            return;
+        }
+        if ($order->exhausted_at !== null) {
+            return;
+        }
+
+        $settings = app(OrderConfirmationSettingsService::class)->forAccount((int) $order->account_id);
+        $maxAttempts = max(1, (int) ($settings['max_no_answer_attempts'] ?? 4));
+        $attempts = (int) Order::withoutGlobalScopes()
+            ->whereKey($order->id)
+            ->selectRaw(OrderReasons::attemptsSql() . ' as attempts')
+            ->value('attempts');
+
+        if ($attempts >= $maxAttempts) {
+            $order->exhausted_at = now();
+        }
     }
 
     public function counts(Request $request)
@@ -1303,15 +1367,18 @@ class OrderController extends Controller
     }
     public function generatePdf($id)
     {
-        $orderQuery = Order::where('account_id', getAccountUser()->account_id);
+        $accountId = (int) getAccountUser()->account_id;
+        $orderQuery = Order::where('account_id', $accountId)->with(['paymentType', 'paymentMethod']);
         OrderListFilters::applyVisibility($orderQuery);
         $order = $orderQuery->findOrFail($id);
+        $confirmationSettings = app(OrderConfirmationSettingsService::class)->forAccount($accountId);
+        $attempts = (int) Order::whereKey($order->id)->selectRaw(OrderReasons::attemptsSql() . ' as attempts')->value('attempts');
         QrCode::size(100)->generate($order->code, public_path('qrcodes/' . $order->code . '.png'));
         $total = 0;
         $order->activePvas->map(function ($activePva) use (&$total) {
             $total += $activePva->pivot->quantity * $activePva->pivot->price;
         });
-        $datas['datas'][] = [
+        $datas['datas'][] = array_merge([
             "code" => $order->code,
             "sender" => $order->brandSource->brand->title,
             "sender_mail" => $order->brandSource->brand->email,
@@ -1327,9 +1394,10 @@ class OrderController extends Controller
                 });
                 return $activePva->pivot->quantity . " x " . $activePva->product->title . ' : ' . implode(", ", $variations->toArray());
             }),
+            "discount" => (float) ($order->discount ?? 0),
             "total" => $total . ' DH ',
             'qr_code' => "{$order->code}.png" // QR code for the tracking number
-        ];
+        ], self::paymentFields($order), self::confirmationFlagFields($order, $attempts, $confirmationSettings));
         $html = view('pdf.tickets', $datas)->render();
 
         $mpdf = new \Mpdf\Mpdf([
@@ -1514,8 +1582,15 @@ class OrderController extends Controller
             $data['orderInfo']['is_afra'] = (bool) $afraOperation || AfraShippingService::isAfraOrder($order);
 
             // workspace fields; unanswered calls are counted from the history (the "no answer" reasons)
-            $data['orderInfo'] = array_merge($data['orderInfo'], self::workspaceFields($order));
-            $data['orderInfo']['attempts'] = (int) Order::whereKey($order->id)->selectRaw(OrderReasons::attemptsSql() . ' as attempts')->value('attempts');
+            $confirmationSettings = app(OrderConfirmationSettingsService::class)->forAccount((int) $order->account_id);
+            $attempts = (int) Order::whereKey($order->id)->selectRaw(OrderReasons::attemptsSql() . ' as attempts')->value('attempts');
+            $data['orderInfo'] = array_merge(
+                $data['orderInfo'],
+                self::workspaceFields($order),
+                self::paymentFields($order),
+                self::confirmationFlagFields($order, $attempts, $confirmationSettings),
+            );
+            $data['orderInfo']['attempts'] = $attempts;
             $data['orderInfo']['woocommerce'] = self::formatWooCommerce($order);
 
             if ($order->shipment) {
@@ -1971,6 +2046,9 @@ class OrderController extends Controller
                 // saved with the order below; any other status change clears it (Order::booted)
                 if (! empty($comment['postponed'])) {
                     $order->callback_at = $comment['postponed'];
+                }
+                if (isset($request['comment']['id'])) {
+                    self::maybeStampExhausted($order, (int) $request['comment']['id']);
                 }
                 if ($comment['statut'] == 2) {
                     $request['shipping_code'] = null;
@@ -3089,6 +3167,7 @@ class OrderController extends Controller
                             if (!empty($commentResult['postponed'])) {
                                 $order->callback_at = $commentResult['postponed'];
                             }
+                            self::maybeStampExhausted($order, $commentId);
                             if ($newStatusId === 2) {
                                 $updates['shipping_code'] = null;
                                 $updates['pickup_id'] = null;
@@ -3222,6 +3301,8 @@ class OrderController extends Controller
                 'addresses',
                 'city',
                 'phones',
+                'paymentType',
+                'paymentMethod',
             ]);
         OrderListFilters::applyVisibility($orderQuery, $accountUser);
 
@@ -3237,6 +3318,11 @@ class OrderController extends Controller
                 'message' => 'No accessible orders found.',
             ], 404);
         }
+
+        $confirmationSettings = app(OrderConfirmationSettingsService::class)->forAccount((int) $accountUser->account_id);
+        $attemptsByOrder = Order::whereIn('orders.id', $orders->pluck('id')->all())
+            ->selectRaw('orders.id, ' . OrderReasons::attemptsSql() . ' as attempts')
+            ->pluck('attempts', 'id');
 
         $qrDir = public_path('qrcodes');
         if (!is_dir($qrDir)) {
@@ -3276,7 +3362,8 @@ class OrderController extends Controller
                 $cityTitle = $order->city?->title ?? '';
                 $fullAddress = trim($addressTitle . ($addressTitle !== '' && $cityTitle !== '' ? ' - ' : '') . $cityTitle);
 
-                $datas['datas'][] = [
+                $attempts = (int) ($attemptsByOrder[$order->id] ?? 0);
+                $datas['datas'][] = array_merge([
                     'code' => $order->code ?? (string) $order->id,
                     'sender' => $order->brandSource?->brand?->title ?? '',
                     'sender_mail' => $order->brandSource?->brand?->email ?? '',
@@ -3288,7 +3375,7 @@ class OrderController extends Controller
                     'discount' => (float) ($order->discount ?? 0),
                     'total' => $total . ' DH ',
                     'qr_code' => $qrFileName,
-                ];
+                ], self::paymentFields($order), self::confirmationFlagFields($order, $attempts, $confirmationSettings));
             }
 
             $html = view('pdf.tickets', $datas)->render();

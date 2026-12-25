@@ -400,6 +400,15 @@ class StockMovementService
                 }
             }
 
+            if (!empty($aggregatedPvas)) {
+                $hookAccountId = (int) $accountId;
+                $hookPvaIds = array_values(array_unique(array_map('intval', array_keys($aggregatedPvas))));
+                $hookWarehouseId = (int) $toWarehouseId;
+                DB::afterCommit(function () use ($hookAccountId, $hookPvaIds, $hookWarehouseId) {
+                    app(BackInStockTriggerService::class)->handleStockEntered($hookAccountId, $hookPvaIds, $hookWarehouseId);
+                });
+            }
+
             return $existingMovement->fresh();
         });
     }

@@ -96,6 +96,47 @@ class SyncAlerts
         );
     }
 
+    /**
+     * New orders that wait because their city could not be mapped to a CodConnect city.
+     *
+     * @param int[] $wcOrderIds
+     */
+    public function ordersNeedCityMapping(Store $store, array $wcOrderIds): void
+    {
+        $waiting = collect($wcOrderIds)->filter(fn ($id) => $this->firstTime($store, 'city_mapping', (int) $id))->values();
+
+        if ($waiting->isEmpty()) {
+            return;
+        }
+
+        $numbers = $waiting->map(fn ($id) => "#{$id}");
+        $this->send(
+            $store,
+            $waiting->count() === 1
+                ? "WooCommerce order {$numbers->first()} needs city mapping"
+                : "{$waiting->count()} WooCommerce orders need city mapping",
+            "{$store->name}: " . $this->list($numbers) . ' — billing city could not be matched. Add a city alias or map the quarantined order.',
+            "/dashboard/woocommerce/orders?store={$store->id}&match_filter=needs_city_mapping"
+        );
+    }
+
+    /**
+     * A WooCommerce cancellation/refund/failure arrived for a local order that is already confirmed or shipped.
+     */
+    public function orderCancellationBlocked(Store $store, int $wcOrderId, string $orderCode, string $wcStatus): void
+    {
+        if (! $this->firstTime($store, "cancel_blocked_{$wcStatus}", $wcOrderId)) {
+            return;
+        }
+
+        $this->send(
+            $store,
+            "WooCommerce order #{$wcOrderId} ({$wcStatus}) needs review",
+            "{$store->name}: Local order {$orderCode} is already confirmed/shipped and was NOT auto-cancelled.",
+            "/dashboard/woocommerce/activity?store={$store->id}&wc_id={$wcOrderId}"
+        );
+    }
+
     /** A status change could not be sent to WooCommerce, after every retry. */
     public function pushFailed(Store $store, int $wcOrderId, string $error): void
     {

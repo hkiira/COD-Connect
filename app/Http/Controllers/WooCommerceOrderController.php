@@ -2,11 +2,15 @@
 
 namespace App\Http\Controllers;
 
+use App\Jobs\BatchImportWooCommerceOrdersJob;
+use App\Models\CityAlias;
 use App\Models\ProductVariationAttribute;
 use App\Models\WooCommerce\OrderLink;
+use App\Models\WooCommerce\OrderQuarantine;
 use App\Models\WooCommerce\Store;
 use App\Models\WooCommerce\SyncLog;
 use App\Models\WooCommerce\VariationLink;
+use App\Services\CityAliasResolver;
 use App\Services\WooCommerce\OrderService;
 use App\Services\WooCommerce\WooCommerceClient;
 use App\Services\WooCommerce\WooCommerceException;
@@ -34,6 +38,9 @@ class WooCommerceOrderController extends Controller
             'per_page' => 'nullable|integer|min:1|max:100',
             'page' => 'nullable|integer|min:1',
             'search' => 'nullable|string|max:100',
+            'date_from' => 'nullable|date',
+            'date_to' => 'nullable|date',
+            'match_filter' => 'nullable|in:all,ready,unmatched,needs_city_mapping',
         ]);
 
         $store = StoreResolver::resolve($id);
@@ -42,7 +49,15 @@ class WooCommerceOrderController extends Controller
         $page = (int) $request->query('page', 1);
 
         try {
-            $result = (new OrderService($store))->list($status, $perPage, $page, $request->query('search'));
+            $result = (new OrderService($store))->list(
+                $status,
+                $perPage,
+                $page,
+                $request->query('search'),
+                $request->query('date_from'),
+                $request->query('date_to'),
+                $request->query('match_filter'),
+            );
         } catch (WooCommerceException $e) {
             return $this->failed($e, 'Failed to fetch orders from WooCommerce.');
         }
@@ -50,7 +65,14 @@ class WooCommerceOrderController extends Controller
         return response()->json([
             'statut' => 1,
             'data' => $result['data'],
-            'meta' => ['page' => $page, 'per_page' => $perPage, 'status' => $status, 'count' => $result['total']],
+            'meta' => [
+                'page' => $page,
+                'per_page' => $perPage,
+                'status' => $status,
+                'count' => $result['total'],
+                'total_pages' => $result['total_pages'] ?? 1,
+                'counts' => $result['counts'] ?? [],
+            ],
         ]);
     }
 
@@ -75,10 +97,143 @@ class WooCommerceOrderController extends Controller
             'orders.*.payment_type_id' => 'nullable|integer',
             'orders.*.payment_method_id' => 'nullable|integer',
             'orders.*.city_id' => 'nullable|integer',
+            'orders.*.force_import' => 'sometimes|boolean',
             'wc_update_status' => 'nullable|string|max:40',
         ]);
 
         return $this->runImport(StoreResolver::resolve($id), $request);
+    }
+
+    public function importBatchForStore(Request $request, $id): JsonResponse
+    {
+        $request->validate([
+            'orders' => 'required|array|min:1|max:500',
+            'orders.*.wc_order_id' => 'required|integer|min:1',
+            'orders.*.warehouse_id' => 'nullable|integer',
+            'orders.*.brand_source_id' => 'nullable|integer',
+            'orders.*.payment_type_id' => 'nullable|integer',
+            'orders.*.payment_method_id' => 'nullable|integer',
+            'orders.*.city_id' => 'nullable|integer',
+            'orders.*.force_import' => 'sometimes|boolean',
+            'wc_update_status' => 'nullable|string|max:40',
+        ]);
+
+        $store = StoreResolver::resolve($id);
+        $orders = $request->input('orders');
+
+        BatchImportWooCommerceOrdersJob::dispatch(
+            storeId: (int) $store->id,
+            orders: $orders,
+            wcUpdateStatus: $request->input('wc_update_status'),
+            actorAccountUserId: getAccountUser()?->id ? (int) getAccountUser()->id : null,
+        );
+
+        return response()->json([
+            'statut' => 1,
+            'message' => 'Batch import queued.',
+            'count' => count($orders),
+        ], 202);
+    }
+
+    public function quarantinedForStore(Request $request, $id): JsonResponse
+    {
+        $request->validate([
+            'reason' => 'nullable|string|max:40',
+            'resolved' => 'nullable|boolean',
+            'per_page' => 'nullable|integer|min:1|max:100',
+            'page' => 'nullable|integer|min:1',
+        ]);
+
+        $store = StoreResolver::resolve($id);
+        $perPage = (int) $request->query('per_page', 25);
+        $page = (int) $request->query('page', 1);
+
+        $query = OrderQuarantine::with('resolvedCity:id,title')
+            ->where('store_id', $store->id)
+            ->when($request->query('reason'), fn ($q, $reason) => $q->where('reason', $reason))
+            ->when(
+                $request->has('resolved'),
+                fn ($q) => $request->boolean('resolved') ? $q->whereNotNull('resolved_at') : $q->whereNull('resolved_at'),
+                fn ($q) => $q->whereNull('resolved_at')
+            )
+            ->orderByDesc('id');
+
+        $paginator = $query->paginate($perPage, ['*'], 'page', $page);
+
+        return response()->json([
+            'statut' => 1,
+            'data' => $paginator->items(),
+            'meta' => [
+                'count' => $paginator->total(),
+                'page' => $paginator->currentPage(),
+                'per_page' => $paginator->perPage(),
+            ],
+        ]);
+    }
+
+    public function resolveQuarantined(Request $request, $id, $quarantineId): JsonResponse
+    {
+        $request->validate([
+            'city_id' => 'nullable|integer|exists:cities,id',
+            'save_alias' => 'sometimes|boolean',
+            'alias' => 'nullable|string|max:150',
+            'force_import' => 'sometimes|boolean',
+        ]);
+
+        $store = StoreResolver::resolve($id);
+        $quarantine = OrderQuarantine::where('store_id', $store->id)->findOrFail($quarantineId);
+
+        $cityId = $request->filled('city_id') ? (int) $request->input('city_id') : null;
+
+        if ($cityId && $request->boolean('save_alias')) {
+            $rawAlias = trim((string) ($request->input('alias') ?: $quarantine->raw_city));
+            $normalized = CityAliasResolver::normalize($rawAlias);
+            if ($normalized !== '') {
+                $exists = CityAlias::where('normalized_alias', $normalized)
+                    ->where(function ($q) use ($store) {
+                        $q->where('account_id', $store->account_id)->orWhereNull('account_id');
+                    })
+                    ->exists();
+
+                if (! $exists) {
+                    CityAlias::create([
+                        'account_id' => (int) $store->account_id,
+                        'city_id' => $cityId,
+                        'alias' => $rawAlias,
+                        'normalized_alias' => $normalized,
+                    ]);
+                }
+            }
+        }
+
+        $input = ['wc_order_id' => (int) $quarantine->wc_order_id];
+        if ($cityId) {
+            $input['city_id'] = $cityId;
+        }
+        if ($request->boolean('force_import')) {
+            $input['force_import'] = true;
+        }
+
+        $result = (new OrderService($store))->import([$input])[0] ?? null;
+
+        if ($result && (($result['success'] ?? false) || ($result['skipped'] ?? false))) {
+            $quarantine->update([
+                'resolved_city_id' => $cityId ?? $quarantine->resolved_city_id,
+                'resolved_at' => now(),
+            ]);
+
+            return response()->json([
+                'statut' => 1,
+                'message' => $result['message'] ?? 'Quarantined order resolved and imported.',
+                'result' => $result,
+            ]);
+        }
+
+        return response()->json([
+            'statut' => 0,
+            'message' => $result['message'] ?? 'Failed to resolve quarantined order.',
+            'result' => $result,
+        ], 422);
     }
 
     public function updateWcStatus(Request $request, $id): JsonResponse

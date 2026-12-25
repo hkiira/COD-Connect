@@ -14,6 +14,7 @@ use App\Models\Pickup;
 use App\Models\Carrier;
 use App\Models\Collector;
 use App\Support\Orders\OrderOwnership;
+use App\Support\Orders\OrderPayment;
 use App\Support\Orders\OrderStatus;
 use App\Models\OrderComment;
 use App\Models\WarehousePva;
@@ -91,7 +92,7 @@ class PickupController extends Controller
 
     public function generateTickets($id)
     {
-        $orders = Order::where('pickup_id', $id)->get();
+        $orders = Order::with('paymentMethod')->where('pickup_id', $id)->get();
         $datas = [];
 
         foreach ($orders as $key => $order) {
@@ -100,6 +101,9 @@ class PickupController extends Controller
             $order->activePvas->map(function ($activePva) use (&$total) {
                 $total += $activePva->pivot->quantity * $activePva->pivot->price;
             });
+
+            $isPrepaid = OrderPayment::isPrepaid($order);
+            $realTotal = max(0, $total - $order->discount);
 
             $datas['datas'][] = [
                 "code" => $order->code,
@@ -119,7 +123,10 @@ class PickupController extends Controller
                     });
                     return $activePva->pivot->quantity . " x " . $activePva->product->title . ' : ' . implode(", ", $variations->toArray());
                 }),
-                "total" => ($total - $order->discount) . ' DH',
+                "total" => $isPrepaid ? '0 DH' : ($realTotal . ' DH'),
+                "real_total" => $realTotal . ' DH',
+                "is_prepaid" => $isPrepaid,
+                "payment_method_title" => $order->paymentMethod?->title,
                 "discount" => $order->discount,
                 'qr_code' => "{$order->code}.png" // QR code for the tracking number
             ];

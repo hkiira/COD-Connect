@@ -63,12 +63,30 @@
             margin-left: 28px;
             border-radius: 15px;
         }
+
+        .prepaid-banner {
+            background-color: #000000;
+            color: #ffffff;
+            font-weight: bold;
+            font-size: 11px;
+            text-align: center;
+            padding: 4px 6px;
+            margin-bottom: 6px;
+            letter-spacing: 0.5px;
+            text-transform: uppercase;
+            border: 2px solid #000000;
+        }
     </style>
 </head>
 
 <body>
     @foreach ($datas as $index => $data)
         <div class="container {{ $index < count($datas) - 1 ? 'page-break' : '' }}">
+            @if (!empty($data['is_prepaid']))
+                <div class="prepaid-banner">
+                    PAYÉE — NE PAS ENCAISSER / PREPAID — DO NOT COLLECT CASH
+                </div>
+            @endif
             <div class="section">
                 <div class="section-left">
                     <h3>Destinataire:</h3>
@@ -83,10 +101,18 @@
             </div>
             <div class="section">
                 <div class="section-left">
-                    <h3>Total:</h3>
-                    <h2>{{ $data['total'] }}</h2>
-                    @if ($data['discount'] > 0)
-                        <h3 style="color: red;">-{{ $data['discount'] }} DH</h3>
+                    @if (!empty($data['is_prepaid']))
+                        <h3>À encaisser:</h3>
+                        <h2>0 DH</h2>
+                        @if (!empty($data['payment_method_title']))
+                            <p style="font-weight: bold;">({{ $data['payment_method_title'] }})</p>
+                        @endif
+                    @else
+                        <h3>Total:</h3>
+                        <h2>{{ $data['total'] }}</h2>
+                        @if ($data['discount'] > 0)
+                            <h3 style="color: red;">-{{ $data['discount'] }} DH</h3>
+                        @endif
                     @endif
                 </div>
                 <div class="section-right" style="text-align: right;">

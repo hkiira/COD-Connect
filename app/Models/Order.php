@@ -40,11 +40,13 @@ class Order extends Model
         'sync'
     ];
 
-    // assigned_to, callback_at and claimed_* are set by the workspace endpoints only, never from a request payload
+    // assigned_to, callback_at, claimed_*, restocked_at and exhausted_at are set by the workspace endpoints/services only, never from a request payload
     protected $casts = [
         'assigned_at' => 'datetime',
         'callback_at' => 'datetime',
         'claimed_until' => 'datetime',
+        'restocked_at' => 'datetime',
+        'exhausted_at' => 'datetime',
     ];
 
     protected static function booted(): void
@@ -52,12 +54,34 @@ class Order extends Model
         // a callback and a focus-mode claim belong to the status they were set in (only written when there is one)
         static::saving(function (Order $order) {
             if ($order->exists && $order->isDirty('order_status_id')) {
+                $previousStatus = (int) $order->getRawOriginal('order_status_id');
+                $nextStatus = (int) $order->order_status_id;
+
                 if (! $order->isDirty('callback_at') && $order->getRawOriginal('callback_at') !== null) {
                     $order->callback_at = null;
                 }
                 if ($order->getRawOriginal('claimed_by') !== null) {
                     $order->claimed_by = null;
                     $order->claimed_until = null;
+                }
+                if (! $order->isDirty('restocked_at')
+                    && $order->getRawOriginal('restocked_at') !== null
+                    && in_array($nextStatus, [
+                        \App\Support\Orders\OrderStatus::CONFIRMED,
+                        \App\Support\Orders\OrderStatus::CANCELLED,
+                        \App\Support\Orders\OrderStatus::DELIVERED,
+                        \App\Support\Orders\OrderStatus::PAID,
+                    ], true)) {
+                    $order->restocked_at = null;
+                }
+                if (! $order->isDirty('exhausted_at')
+                    && $order->getRawOriginal('exhausted_at') !== null
+                    && $previousStatus === \App\Support\Orders\OrderStatus::ABANDONED
+                    && in_array($nextStatus, [
+                        \App\Support\Orders\OrderStatus::CONFIRMED,
+                        \App\Support\Orders\OrderStatus::PENDING,
+                    ], true)) {
+                    $order->exhausted_at = null;
                 }
             }
         });

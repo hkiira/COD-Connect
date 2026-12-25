@@ -4,6 +4,7 @@ namespace App\Console\Commands;
 
 use App\Models\AccountUser;
 use App\Models\WooCommerce\OrderLink;
+use App\Models\WooCommerce\OrderQuarantine;
 use App\Models\WooCommerce\Store;
 use App\Models\WooCommerce\SyncLog;
 use App\Services\WooCommerce\OrderService;
@@ -24,7 +25,7 @@ class SyncWooCommerceStores extends Command
 
     protected $description = 'Import the new WooCommerce orders of the stores that have auto-import on';
 
-    private const PAGES_PER_STATUS = 3;
+    private const MAX_PAGES_SAFETY_CAP = 50;
     private const PER_PAGE = 50;
     private const BATCH = 20;
 
@@ -68,39 +69,72 @@ class SyncWooCommerceStores extends Command
 
         Auth::setUser($actor);
 
-        $imported = AccountContext::run((int) $store->account_id, function () use ($store, $alerts) {
+        $syncStartedAt = now();
+        $modifiedAfter = $store->last_sync_cursor?->copy()->subMinutes(5)->toIso8601String();
+
+        $imported = AccountContext::run((int) $store->account_id, function () use ($store, $alerts, $modifiedAfter) {
             $service = new OrderService($store);
             $ready = [];
             $waiting = [];
+            $needsCity = [];
+
+            $unresolvedQuarantined = OrderQuarantine::where('store_id', $store->id)
+                ->whereNull('resolved_at')
+                ->where('reason', OrderQuarantine::REASON_NEEDS_CITY_MAPPING)
+                ->pluck('wc_order_id')
+                ->map(fn ($id) => (int) $id)
+                ->flip();
 
             foreach ($store->import_statuses ?: ['processing'] as $status) {
-                for ($page = 1; $page <= self::PAGES_PER_STATUS; $page++) {
-                    $result = $service->list($status, self::PER_PAGE, $page);
+                for ($page = 1; $page <= self::MAX_PAGES_SAFETY_CAP; $page++) {
+                    $result = $service->list(
+                        $status,
+                        self::PER_PAGE,
+                        $page,
+                        modifiedAfter: $modifiedAfter,
+                        orderBy: 'modified',
+                        order: 'asc',
+                    );
 
                     foreach ($result['data'] as $order) {
                         if ($order['already_imported'] || count($order['line_items']) === 0) {
                             continue;
                         }
-                        if ($order['unmatched_items'] === 0) {
-                            $ready[$order['wc_order_id']] = ['wc_order_id' => $order['wc_order_id']];
-                        } else {
+                        if ($order['unmatched_items'] > 0) {
                             $waiting[$order['wc_order_id']] = (int) $order['wc_order_id'];
+                        } elseif (! empty($order['needs_city_mapping'])) {
+                            $wcId = (int) $order['wc_order_id'];
+                            $needsCity[$wcId] = $wcId;
+                            if (! $unresolvedQuarantined->has($wcId)) {
+                                // Send through import() once so OrderQuarantine is created with full payload
+                                $ready[$wcId] = ['wc_order_id' => $wcId];
+                            }
+                        } else {
+                            $ready[$order['wc_order_id']] = ['wc_order_id' => $order['wc_order_id']];
                         }
                     }
 
-                    if ($page * self::PER_PAGE >= $result['total']) {
+                    $totalPages = (int) ($result['total_pages'] ?? 1);
+                    if (count($result['data']) === 0 || $page >= $totalPages || $page * self::PER_PAGE >= $result['total']) {
                         break;
                     }
                 }
             }
 
             if ($this->option('dry-run')) {
-                $this->line("Store #{$store->id}: would import " . count($ready) . ' order(s), ' . count($waiting) . ' waiting for product links.');
+                $this->line(
+                    "Store #{$store->id}: would import " . count($ready)
+                    . ' order(s), ' . count($waiting) . ' waiting for product links, '
+                    . count($needsCity) . ' needing city mapping.'
+                );
 
                 return 0;
             }
 
             $alerts->ordersWaitingForProducts($store, array_values($waiting));
+            if ($needsCity !== []) {
+                $alerts->ordersNeedCityMapping($store, array_values($needsCity));
+            }
 
             $count = \App\Services\Notifications\OrderNotificationContext::asExternal(function () use ($ready, $service, $alerts, $store) {
                 $importedCount = 0;
@@ -126,7 +160,13 @@ class SyncWooCommerceStores extends Command
             return $count;
         });
 
-        $store->update(['last_checked_at' => now(), 'last_error' => null]);
+        if (! $this->option('dry-run')) {
+            $store->update([
+                'last_checked_at' => $syncStartedAt,
+                'last_sync_cursor' => $syncStartedAt,
+                'last_error' => null,
+            ]);
+        }
         $this->info("Store #{$store->id} {$store->name}: {$imported} order(s) imported.");
     }
 

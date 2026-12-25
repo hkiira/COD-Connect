@@ -3,8 +3,10 @@
 namespace App\Http\Controllers;
 
 use App\Models\OrderImportBatch;
+use App\Models\OrderImportTemplate;
 use App\Services\OrderImportService;
 use Illuminate\Http\Request;
+use Illuminate\Validation\ValidationException;
 use Throwable;
 
 class OrderImportController extends Controller
@@ -53,7 +55,12 @@ class OrderImportController extends Controller
     {
         $file = $request->file('file');
         if (!$file || !$file->isValid()) {
-            return response()->json(['statut' => 0, 'data' => 'A valid .xlsx file is required.'], 422);
+            return response()->json(['statut' => 0, 'data' => 'A valid .xlsx or .csv file is required.'], 422);
+        }
+
+        $extension = strtolower((string) $file->getClientOriginalExtension());
+        if (!in_array($extension, ['xlsx', 'csv'], true)) {
+            return response()->json(['statut' => 0, 'data' => 'Only .xlsx and .csv files are supported for this import.'], 422);
         }
 
         $accountUser = getAccountUser();
@@ -62,12 +69,14 @@ class OrderImportController extends Controller
         }
 
         try {
+            $templateId = $request->filled('template_id') ? (int) $request->input('template_id') : null;
             $batch = $this->service->upload(
                 $file,
                 (int) $accountUser->account_id,
                 $this->jsonArray($request, 'defaults'),
                 $this->jsonArrayOrNull($request, 'mapping'),
                 $accountUser->id,
+                $templateId,
             );
 
             return response()->json(['statut' => 1, 'data' => $this->service->batchPayload($batch)], 201);
@@ -80,7 +89,30 @@ class OrderImportController extends Controller
     {
         $model = OrderImportBatch::query()->findOrFail($batch);
         $perPage = max(1, min(200, (int) $request->input('per_page', 50)));
-        $rows = $model->rows()->with(['product.price', 'variation.variationAttribute.childVariationAttributes.attribute', 'city'])->orderBy('row_number')->paginate($perPage);
+        $statusFilter = strtolower(trim((string) $request->input('status', 'all')));
+        $search = trim((string) $request->input('search', ''));
+
+        $query = $model->rows()
+            ->with(['product.price', 'variation.variationAttribute.childVariationAttributes.attribute', 'city'])
+            ->orderBy('row_number');
+
+        if (in_array($statusFilter, ['error', 'duplicate', 'ready', 'created', 'unprepared'], true)) {
+            $query->where('status', $statusFilter);
+        }
+
+        if ($search !== '') {
+            $like = '%' . $search . '%';
+            $query->where(function ($sub) use ($like) {
+                $sub->where('external_id', 'like', $like)
+                    ->orWhere('normalized_data->name', 'like', $like)
+                    ->orWhere('normalized_data->phone', 'like', $like)
+                    ->orWhere('normalized_data->city', 'like', $like)
+                    ->orWhere('normalized_data->product_reference', 'like', $like)
+                    ->orWhere('raw_data', 'like', $like);
+            });
+        }
+
+        $rows = $query->paginate($perPage);
 
         return response()->json(['statut' => 1, 'data' => $this->service->batchPayload($model, $rows)]);
     }
@@ -106,6 +138,108 @@ class OrderImportController extends Controller
         try {
             $updated = $this->service->updateRow($model, $rowModel, $request->all());
             return response()->json(['statut' => 1, 'data' => $this->service->rowPayload($updated)]);
+        } catch (Throwable $exception) {
+            return response()->json(['statut' => 0, 'data' => $exception->getMessage()], 422);
+        }
+    }
+
+    public function bulkUpdateRows(Request $request, int $batch)
+    {
+        $model = OrderImportBatch::query()->findOrFail($batch);
+
+        try {
+            $validated = $request->validate([
+                'row_ids' => ['required', 'array', 'min:1', 'max:500'],
+                'row_ids.*' => ['integer', 'min:1'],
+                'changes' => ['required', 'array', 'min:1'],
+            ]);
+
+            $updatedBatch = $this->service->bulkUpdateRows($model, $validated['row_ids'], $validated['changes']);
+
+            return response()->json(['statut' => 1, 'data' => $this->service->batchPayload($updatedBatch)]);
+        } catch (ValidationException $exception) {
+            return response()->json(['statut' => 0, 'data' => $exception->errors()], 422);
+        } catch (Throwable $exception) {
+            return response()->json(['statut' => 0, 'data' => $exception->getMessage()], 422);
+        }
+    }
+
+    public function templates()
+    {
+        $accountUser = getAccountUser();
+        $templates = $this->service->listTemplates((int) $accountUser->account_id);
+
+        return response()->json(['statut' => 1, 'data' => $templates]);
+    }
+
+    public function storeTemplate(Request $request)
+    {
+        $accountUser = getAccountUser();
+
+        try {
+            $template = $this->service->saveTemplate(
+                (int) $accountUser->account_id,
+                $request->all(),
+                $accountUser->id,
+            );
+
+            return response()->json(['statut' => 1, 'data' => $template], 201);
+        } catch (ValidationException $exception) {
+            return response()->json(['statut' => 0, 'data' => $exception->errors()], 422);
+        } catch (Throwable $exception) {
+            return response()->json(['statut' => 0, 'data' => $exception->getMessage()], 422);
+        }
+    }
+
+    public function updateTemplate(Request $request, int $template)
+    {
+        $accountUser = getAccountUser();
+        $model = OrderImportTemplate::query()
+            ->where('account_id', (int) $accountUser->account_id)
+            ->findOrFail($template);
+
+        try {
+            $updated = $this->service->updateTemplate($model, $request->all());
+
+            return response()->json(['statut' => 1, 'data' => $updated]);
+        } catch (ValidationException $exception) {
+            return response()->json(['statut' => 0, 'data' => $exception->errors()], 422);
+        } catch (Throwable $exception) {
+            return response()->json(['statut' => 0, 'data' => $exception->getMessage()], 422);
+        }
+    }
+
+    public function destroyTemplate(int $template)
+    {
+        $accountUser = getAccountUser();
+        $model = OrderImportTemplate::query()
+            ->where('account_id', (int) $accountUser->account_id)
+            ->findOrFail($template);
+
+        $this->service->deleteTemplate($model);
+
+        return response()->json(['statut' => 1, 'data' => ['deleted' => true, 'id' => (int) $template]]);
+    }
+
+    public function applyTemplate(Request $request, int $batch)
+    {
+        $accountUser = getAccountUser();
+        $model = OrderImportBatch::query()->findOrFail($batch);
+
+        try {
+            $validated = $request->validate([
+                'template_id' => ['required', 'integer', 'min:1'],
+            ]);
+
+            $template = OrderImportTemplate::query()
+                ->where('account_id', (int) $accountUser->account_id)
+                ->findOrFail((int) $validated['template_id']);
+
+            $updatedBatch = $this->service->applyTemplate($model, $template);
+
+            return response()->json(['statut' => 1, 'data' => $this->service->batchPayload($updatedBatch)]);
+        } catch (ValidationException $exception) {
+            return response()->json(['statut' => 0, 'data' => $exception->errors()], 422);
         } catch (Throwable $exception) {
             return response()->json(['statut' => 0, 'data' => $exception->getMessage()], 422);
         }

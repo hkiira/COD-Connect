@@ -290,6 +290,14 @@ class CatalogStockService
                 $mouvementId = $mouvement->id;
             }
 
+            if ($oldQuantity <= 0 && $newQuantity > 0) {
+                $hookPvaIds = [(int) $line->product_variation_attribute_id];
+                $hookWarehouseId = (int) $line->warehouse_id;
+                DB::afterCommit(function () use ($accountId, $hookPvaIds, $hookWarehouseId) {
+                    app(BackInStockTriggerService::class)->handleStockEntered($accountId, $hookPvaIds, $hookWarehouseId);
+                });
+            }
+
             return ['old' => $oldQuantity, 'new' => $newQuantity, 'mouvement_id' => $mouvementId];
         });
     }

@@ -141,9 +141,11 @@ class WooCommerceStoreController extends Controller
             // required to create; on update an empty value keeps the saved one
             'consumer_key' => [$creating ? 'required' : 'nullable', 'string', 'max:255'],
             'consumer_secret' => [$creating ? 'required' : 'nullable', 'string', 'max:255'],
+            'webhook_secret' => 'nullable|string|max:255',
             'verify_ssl' => 'sometimes|boolean',
             'is_active' => 'sometimes|boolean',
             'auto_import' => 'sometimes|boolean',
+            'block_partial_item_imports' => 'sometimes|boolean',
             'import_statuses' => 'sometimes|array',
             'import_statuses.*' => ['string', Rule::in(['pending', 'processing', 'on-hold', 'completed', 'cancelled', 'refunded', 'failed'])],
             'wc_status_after_import' => ['sometimes', 'string', 'max:40'],
@@ -156,11 +158,11 @@ class WooCommerceStoreController extends Controller
     private function payload(Request $request): array
     {
         $data = $request->only([
-            'name', 'base_url', 'verify_ssl', 'is_active', 'auto_import', 'import_statuses',
-            'wc_status_after_import', 'default_warehouse_id', 'default_brand_source_id',
+            'name', 'base_url', 'verify_ssl', 'is_active', 'auto_import', 'block_partial_item_imports',
+            'import_statuses', 'wc_status_after_import', 'default_warehouse_id', 'default_brand_source_id',
         ]);
 
-        foreach (['consumer_key', 'consumer_secret'] as $secret) {
+        foreach (['consumer_key', 'consumer_secret', 'webhook_secret'] as $secret) {
             if (filled($request->input($secret))) {
                 $data[$secret] = $request->input($secret);
             }
