@@ -19,18 +19,29 @@ class AfraDeliveryController extends Controller
         abort_unless((int) $pickup->carrier_id === AfraShippingClient::carrierId() &&
             (int) $pickup->accountUser?->account_id === (int) getAccountUser()->account_id, 404);
 
-        $rows = Order::with(['customer.activePhones', 'customer.activeAddresses.city', 'activePvas.product', 'activePvas.variationAttribute.childVariationAttributes.attribute'])
+        $rows = Order::with([
+                'customer.activePhones',
+                'customer.activeAddresses.city',
+                'activePhones',
+                'activeAddresses.city',
+                'city',
+                'activePvas.product',
+                'activePvas.variationAttribute.childVariationAttributes.attribute',
+            ])
             ->where('pickup_id', $id)->where('account_id', getAccountUser()->account_id)
             ->orderByDesc('id')->get()->map(function ($order) {
+                $address = $order->activeAddresses->sortByDesc('id')->first() ?: $order->customer?->activeAddresses->sortByDesc('id')->first();
+                $phone = $order->activePhones->sortByDesc('id')->first() ?: $order->customer?->activePhones->sortByDesc('id')->first();
+                $cityTitle = $address?->city?->title ?: $order->city?->title;
                 $products = $order->activePvas->filter(fn ($pva) => (int) $pva->pivot->quantity > 0)
                     ->map(fn ($pva) => AfraShippingService::productName($pva).' × '.$pva->pivot->quantity)->implode("\n");
 
                 return [
                     $order->code,
                     AfraShippingService::clientName($order),
-                    $order->customer?->activePhones->first()?->title,
-                    $order->customer?->activeAddresses->first()?->city?->title,
-                    $order->customer?->activeAddresses->first()?->title,
+                    $phone?->title ?? '',
+                    $cityTitle ?? '',
+                    $address?->title ?? '',
                     $products,
                     $order->activePvas->sum(fn ($pva) => $pva->pivot->quantity),
                     $order->calculateActivePvasTotalValue() - $order->discount + $order->carrier_price,

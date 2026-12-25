@@ -17,7 +17,7 @@ use Illuminate\Support\Facades\DB;
 /**
  * The end of the Afra cycle, which Afra's API does not cover: receiving the returned parcels at the
  * warehouse (return slip FR), recording Afra's payments from their PDF (payment slip FL), and the
- * tracking page. Slips are created by ShipmentController::store, like the ASAP synchronisation.
+ * tracking page. Slips are created by ShipmentController::store.
  */
 class AfraOperationsService
 {
@@ -344,7 +344,7 @@ class AfraOperationsService
 
     // endregion
 
-    /** Same request as the ASAP synchronisation (AsapDeliveryController::runSyncInvoices / runSyncReturns). */
+    /** Creates a return or payment shipment slip via ShipmentController::store. */
     private function createSlip(int $type, int $warehouseId, string $title, array $orders, ?float $received, int $count, ?string $documentPath = null): array
     {
         $slip = [

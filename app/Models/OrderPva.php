@@ -20,6 +20,7 @@ class OrderPva extends Model
         'discount',
         'initial_price',
         'quantity',
+        'damaged_quantity',
         'principale',
         'shipping_price',
         'created_at',

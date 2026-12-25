@@ -20,6 +20,7 @@ class Shipment extends Model
         'account_user_id',
         'carrier_id',
         'mouvement_id',
+        'damaged_mouvement_id',
         'is_return',
         'statut',
         'created_at',
@@ -54,6 +55,10 @@ class Shipment extends Model
     public function mouvement()
     {
         return $this->belongsTo(Mouvement::class);
+    }
+    public function damagedMouvement()
+    {
+        return $this->belongsTo(Mouvement::class, 'damaged_mouvement_id');
     }
 
     public function accountUser()

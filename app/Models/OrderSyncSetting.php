@@ -10,11 +10,19 @@ class OrderSyncSetting extends Model
         'account_id',
         'enabled',
         'carrier_id',
+        'last_run_at',
+        'last_status',
+        'last_failed_at',
+        'last_error',
+        'last_order_id',
     ];
 
     protected $casts = [
         'enabled' => 'boolean',
         'carrier_id' => 'integer',
+        'last_run_at' => 'datetime',
+        'last_failed_at' => 'datetime',
+        'last_order_id' => 'integer',
     ];
 
     public function carrier()

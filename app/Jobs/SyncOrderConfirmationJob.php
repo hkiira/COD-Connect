@@ -14,7 +14,7 @@ class SyncOrderConfirmationJob implements ShouldQueue
 {
     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
 
-    public int $tries = 1;
+    public int $tries = 3;
     public int $timeout = 300;
 
     public function __construct(
@@ -25,6 +25,11 @@ class SyncOrderConfirmationJob implements ShouldQueue
     ) {
         $this->onConnection('database');
         $this->onQueue('order-sync');
+    }
+
+    public function backoff(): array
+    {
+        return [60, 300, 900];
     }
 
     public function handle(OrderConfirmationSyncService $service): void
@@ -38,6 +43,18 @@ class SyncOrderConfirmationJob implements ShouldQueue
             if ($this->pickupId) {
                 $service->synchronizePickup($this->accountId, $this->pickupId, $this->actorId);
             }
+        });
+    }
+
+    public function failed(\Throwable $e): void
+    {
+        AccountContext::run($this->accountId, function () use ($e) {
+            app(OrderConfirmationSyncService::class)->recordFailure(
+                $this->accountId,
+                $this->orderId,
+                $this->pickupId,
+                $e->getMessage()
+            );
         });
     }
 }

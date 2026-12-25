@@ -84,8 +84,6 @@ use App\Http\Controllers\{
     InventoryController,
     ReceiptController,
     ImportController,
-    CathedisController,
-    AsapDeliveryController,
     PaymentController,
     SalaryController,
     BonusController,
@@ -96,17 +94,12 @@ use App\Http\Controllers\{
     OldApiController,
     OldSysController,
     PVAController,
-    SynchronisationController,
-    SpeedafController,
-    SpeedafwController,
     AfraDeliveryController,
     StockController,
     OverviewController,
     OrderSyncSettingsController,
-    ScrapController,
     MouvementController,
     AnalyticsController,
-    AsapDeliveryWebhookController,
     WooCommerceWebhookController,
     NextController,
     ProductAnalyticsController
@@ -114,7 +107,6 @@ use App\Http\Controllers\{
 use App\Http\Controllers\AccessControlController;
 use App\Http\Controllers\API\RegisterController;
 use App\Models\ExpenseType;
-use App\Services\AsapDeliveryService;
 
 /*
 |--------------------------------------------------------------------------
@@ -134,7 +126,6 @@ Route::post('register_new_account', [RegisterController::class, 'register_new_ac
 Route::post('login', [RegisterController::class, 'login'])->middleware('throttle:login')->name('login');
 Route::post('auth/activate', [AccessControlController::class, 'activate'])->middleware('throttle:login');
 Route::get('filterselect/wp-cities', [FilterController::class, 'cities']);
-Route::get('webhooks/asap-delivery', [AsapDeliveryWebhookController::class, 'handle'])->middleware('asap.webhook');
 Route::post('wc/stores/discover', [WooCommerceWebhookController::class, 'discover']);
 Route::post('wc/stores/{id}/webhook', [WooCommerceWebhookController::class, 'handle']);
 // Route::resource('PhoneTypes', PhoneTypesController::class);
@@ -161,55 +152,6 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
     Route::get('orders/print/{id}', [OrderController::class, 'generatePdf']);
     Route::get('pickups/tickets/{id}', [PickupController::class, 'generateTickets']);
     Route::get('pickups/print/{id}', [PickupController::class, 'generatePdf']);
-
-    // ASAP Delivery test endpoints for Postman
-    Route::get('asapdelivery/cities', function (AsapDeliveryService $service) {
-        return response()->json($service->getCities());
-    });
-
-    Route::get('asapdelivery/track/{code}', function (AsapDeliveryService $service, string $code) {
-        return response()->json($service->trackParcel($code));
-    });
-
-    Route::post('asapdelivery/add', function (AsapDeliveryService $service, Request $request) {
-        $data = $request->only([
-            'fullname',
-            'phone',
-            'city',
-            'address',
-            'price',
-            'product',
-            'qty',
-            'note',
-            'code2',
-            'change',
-            'openpackage',
-        ]);
-
-        return response()->json(['code' => $service->addParcel($data)]);
-    });
-
-    Route::get('asapdelivery/list', function (AsapDeliveryService $service) {
-        return response()->json($service->listParcels());
-    });
-
-    Route::post('asapdelivery/update-status', function (AsapDeliveryService $service, Request $request) {
-        $payload = $request->validate([
-            'code' => 'required|string',
-            'state' => 'required|string',
-            'datereported' => 'nullable|string',
-            'note' => 'nullable|string',
-        ]);
-
-        return response()->json([
-            'success' => $service->updateParcelStatus(
-                $payload['code'],
-                $payload['state'],
-                $payload['datereported'] ?? null,
-                $payload['note'] ?? null
-            ),
-        ]);
-    });
 
     Route::resource('expenses', ExpenseController::class);
     Route::resource('expense_types', ExpenseTypeController::class);
@@ -397,10 +339,6 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
     Route::get('import/{entity}/{id?}', [ImportController::class, 'import']);
     Route::get('old/{entity}/{id?}', [OldApiController::class, 'old']);
     Route::post('import/{entity}/{id?}', [ImportController::class, 'import']);
-    Route::get('cathedis/{entity}/{id?}/{type?}', [CathedisController::class, 'rest']);
-    Route::post('cathedis/{entity}/{id?}/{type?}', [CathedisController::class, 'rest']);
-    Route::get('asap/{entity}/{id?}/{type?}', [AsapDeliveryController::class, 'rest']);
-    Route::post('asap/{entity}/{id?}/{type?}', [AsapDeliveryController::class, 'rest']);
     Route::post('register_new_user', [RegisterController::class, 'register_new_user']);
     Route::get('filterselect/{model}/{id?}', [FilterController::class, 'filterselect']);
     // WooCommerce control panel: the stores of the account (several websites per account)
@@ -444,10 +382,6 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
     Route::resource('customer', CustomerController::class);
     Route::resource('brand_source', SourceController::class);
     Route::resource('delivery_men', DeliveryMenController::class);
-    Route::post('synchronisation/{entity}/{id?}/{type?}', [SynchronisationController::class, 'rest']);
-    Route::get('synchronisation/{entity}/{id?}/{type?}', [SynchronisationController::class, 'rest']);
-    Route::get('scrap/{entity}/{id?}/{type?}', [ScrapController::class, 'rest']);
-    Route::post('scrap/{entity}/{id?}/{type?}', [ScrapController::class, 'rest']);
     Route::get('overviews/sales', [OverviewController::class, 'sales']);
     Route::get('overviews/logistics', [OverviewController::class, 'logistics']);
     Route::get('overviews/logistics/exceptions', [OverviewController::class, 'logisticsExceptions']);
@@ -468,14 +402,6 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
     });
     Route::get('overviews/finance', [OverviewController::class, 'finance']);
     Route::get('overviews/administration', [OverviewController::class, 'administration']);
-    // Speedafv public API
-    Route::post('speedaf/track-order', [SpeedafController::class, 'trackOrder']);
-    // CSP public passthrough
-    Route::post('speedaf/track-csp', [SpeedafController::class, 'trackCsp']);
-    // Create order (Speedaf open-api encrypted endpoint)
-    Route::post('speedaf/create-order', [SpeedafController::class, 'createOrder']);
-    Route::post('speedaf/export/{id}', [SpeedafController::class, 'exportPickupOrders']);
-    Route::post('speedaf/import_orders', [SpeedafController::class, 'importOrders']);
     Route::post('afra/export/{id}', [AfraDeliveryController::class, 'exportPickupOrders']);
 
     Route::get('afra-shipping/account', [AfraShippingController::class, 'account']);
@@ -554,37 +480,12 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
     Route::get('next/customer_timeline/{id?}', [NextController::class, 'get_customer_timeline']);
     Route::post('next/merge_customers', [NextController::class, 'merge_customers']);
     Route::post('next/deduplicate_customers', [NextController::class, 'deduplicate_customers']);
-    Route::get('asap/asap-history/{start}/{end}', [AsapDeliveryController::class, 'asapHistory']);
-    Route::get('asap/raw-html/{id}', [AsapDeliveryController::class, 'rawHtml']);
-
-    // Order Management
-    // Route::post('/speedafw/orders/create', [SpeedafwController::class, 'createOrder']);
-    // Route::post('/speedafw/orders/batch-create', [SpeedafwController::class, 'batchCreateOrders']);
-    // Route::post('/speedafw/orders/cancel', [SpeedafwController::class, 'cancelOrder']);
-    // Route::post('/speedafw/orders/import-create', [SpeedafwController::class, 'importAndCreateOrders']);
-
-    // // Tracking
-    // Route::post('/speedafw/track', [SpeedafwController::class, 'trackOrder']);
-    // Route::get('/speedafw/track/{trackingNumber}', [SpeedafwController::class, 'trackOrder']);
-
-    // // Sorting Code Services
-    // Route::post('/speedafw/sorting-code/waybill', [SpeedafwController::class, 'getSortingCodeByWaybill']);
-    // Route::post('/speedafw/sorting-code/address', [SpeedafwController::class, 'getSortingCodeByAddress']);
-
-    // // Label Printing
-    // Route::post('/speedafw/print-label', [SpeedafwController::class, 'printLabel']);
-
-    // Overview Endpoints
-
-    Route::get('/speedafw/debug/api-connection', [SpeedafwController::class, 'testApiConnection']);
 
 });
 
 // Route::post('deliveryMen', [DeliveryMenController::class, 'index']);
 // Route::post('old_sys', [OldSysController::class, 'index']);
-// Route::get('synchronisation/{entity}/{id?}/{type?}', [SynchronisationController::class, 'rest']);
 // Route::post('import', [ImportController::class, 'import']);
 // Route::post('importInventories', [ImportController::class, 'importInventories']);
-// Route::post('checkcities', [SynchronisationController::class, 'checkCities']);
 Route::prefix('analytics')->middleware('auth:sanctum')->group(function () {
 });

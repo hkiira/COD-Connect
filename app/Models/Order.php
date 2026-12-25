@@ -231,7 +231,7 @@ class Order extends Model
     public function activePvas()
     {
         return $this->belongsToMany(ProductVariationAttribute::class, 'order_pva')
-            ->withPivot('id', 'order_status_id', 'price', 'quantity', 'realprice', 'initial_price', 'discount')
+            ->withPivot('id', 'order_status_id', 'price', 'quantity', 'damaged_quantity', 'realprice', 'initial_price', 'discount')
             ->wherePivotNotIn('order_status_id', [2, 3])
             ->wherePivot('quantity', '>', 0)
             ->wherePivotNull('deleted_at');

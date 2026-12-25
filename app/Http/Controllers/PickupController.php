@@ -19,10 +19,46 @@ use App\Support\Orders\OrderStatus;
 use App\Models\OrderComment;
 use App\Models\WarehousePva;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Validator;
+use Illuminate\Support\Str;
 
 class PickupController extends Controller
 {
+    private function computePickupAnalytics($orders): array
+    {
+        $inProgress = 0;
+        $delivered = 0;
+        $returnedOrIssue = 0;
+
+        foreach ($orders as $order) {
+            $statusId = (int) $order->order_status_id;
+            if (in_array($statusId, [OrderStatus::IN_PREPARATION, OrderStatus::IN_DELIVERY], true)) {
+                $inProgress++;
+            } elseif (in_array($statusId, [OrderStatus::DELIVERED, OrderStatus::PAID], true)) {
+                $delivered++;
+            } elseif (in_array($statusId, [OrderStatus::CANCELLED, OrderStatus::IN_TROUBLE, OrderStatus::RETURNED], true)) {
+                $returnedOrIssue++;
+            }
+        }
+
+        $total = $orders->count();
+        $closed = $delivered + $returnedOrIssue;
+
+        return [
+            'in_progress' => $inProgress,
+            'delivered' => $delivered,
+            'returned_or_issue' => $returnedOrIssue,
+            'total' => $total,
+            'closed' => $closed,
+            'delivery_rate' => $closed > 0 ? round(($delivered / $closed) * 100, 1) : null,
+            'progress_pct' => $total > 0 ? round(($closed / $total) * 100, 1) : 0,
+            // Corrected legacy alias keys
+            'shipped' => $inProgress,
+            'delivred' => $delivered,
+            'canceled' => $returnedOrIssue,
+        ];
+    }
     public function index(Request $request)
     {
         $searchIds = [];
@@ -60,20 +96,17 @@ class PickupController extends Controller
             ];
             $total = 0;
             $shipping = 0;
-            $analytics = ['canceled' => 0, 'delivred' => 0, 'shipped' => 0];
             $syncedCount = 0;
-            $pickup->orders->map(function ($order) use (&$total, &$shipping, &$analytics, &$syncedCount) {
+            $pickup->orders->map(function ($order) use (&$total, &$shipping, &$syncedCount) {
                 if (!empty($order->shipping_code)) {
                     $syncedCount++;
                 }
-                $analytics['canceled'] += (in_array($order->order_status_id, [5, 6])) ? 1 : 0;
-                $analytics['delivred'] += (in_array($order->order_status_id, [7, 10])) ? 1 : 0;
-                $analytics['shipped'] += (in_array($order->order_status_id, [8, 9, 11])) ? 1 : 0;
                 $shipping += $order->carrier_price;
                 $order->orderPvas->whereNotIn('order_status_id', [2, 3])->map(function ($orderPva) use (&$total) {
                     $total += ($orderPva->quantity * $orderPva->price);
                 });
             });
+            $analytics = $this->computePickupAnalytics($pickup->orders);
             $ordersCount = $pickup->orders->count();
             $pickupData['carrier'] = $pickup->carrier;
             $pickupData['warehouse'] = ($pickup->warehouse) ? $pickup->warehouse->only('id', 'title') : "null";
@@ -92,63 +125,111 @@ class PickupController extends Controller
 
     public function generateTickets($id)
     {
-        $orders = Order::with('paymentMethod')->where('pickup_id', $id)->get();
-        $datas = [];
-
-        foreach ($orders as $key => $order) {
-            QrCode::size(100)->generate($order->code, public_path('qrcodes/' . $order->code . '.png'));
-            $total = 0;
-            $order->activePvas->map(function ($activePva) use (&$total) {
-                $total += $activePva->pivot->quantity * $activePva->pivot->price;
-            });
-
-            $isPrepaid = OrderPayment::isPrepaid($order);
-            $realTotal = max(0, $total - $order->discount);
-
-            $datas['datas'][] = [
-                "code" => $order->code,
-                "sender" => $order->brandSource->brand->title,
-                "sender_mail" => $order->brandSource->brand->email,
-                "sender_phone" => $order->brandSource->brand,
-                "customer" => $order->customer->name,
-                "address" => $order->customer->addresses->sortByDesc('id')->values()->map(function ($address) {
-                    return $address->title." - ".$address->city->title;
-            })->first(),
-                "phones" => $order->phones->map(function ($phone) {
-                    return $phone->title;
-                }),
-                "products" => $order->activePvas->map(function ($activePva) {
-                    $variations = $activePva->variationAttribute->childVariationAttributes->map(function ($childVa) {
-                        return $childVa->attribute->title;
-                    });
-                    return $activePva->pivot->quantity . " x " . $activePva->product->title . ' : ' . implode(", ", $variations->toArray());
-                }),
-                "total" => $isPrepaid ? '0 DH' : ($realTotal . ' DH'),
-                "real_total" => $realTotal . ' DH',
-                "is_prepaid" => $isPrepaid,
-                "payment_method_title" => $order->paymentMethod?->title,
-                "discount" => $order->discount,
-                'qr_code' => "{$order->code}.png" // QR code for the tracking number
-            ];
+        $accountId = getAccountUser()->account_id;
+        $accountUserIds = AccountUser::where(['account_id' => $accountId, 'statut' => 1])->pluck('id')->toArray();
+        $pickup = Pickup::whereIn('account_user_id', $accountUserIds)->find($id);
+        if (!$pickup) {
+            return response()->json(['statut' => 0, 'data' => 'not exist'], 404);
         }
 
-        $html = view('pdf.tickets', $datas)->render();
+        $orders = Order::with([
+            'paymentMethod',
+            'brandSource.brand',
+            'customer.addresses.city',
+            'customer.activeAddresses.city',
+            'customer.activePhones',
+            'phones',
+            'activePhones',
+            'addresses.city',
+            'activeAddresses.city',
+            'city',
+            'activePvas.product',
+            'activePvas.variationAttribute.childVariationAttributes.attribute',
+        ])->where('pickup_id', $pickup->id)->where('account_id', $accountId)->get();
 
-        $mpdf = new \Mpdf\Mpdf([
-            'mode' => 'utf-8',
-            'format' => [100, 100], // 100mm x 100mm
-            'orientation' => 'P', // Portrait
-            'margin_left' => 0,
-            'margin_right' => 0,
-            'margin_top' => 0,
-            'margin_bottom' => 0,
-            'autoScriptToLang' => true,
-            'autoLangToFont' => true,
-        ]);
+        $qrDir = public_path('qrcodes');
+        File::ensureDirectoryExists($qrDir);
+        $qrFiles = [];
+        $datas = ['datas' => []];
 
-        $mpdf->WriteHTML($html);
+        try {
+            $token = Str::random(10);
+            foreach ($orders as $order) {
+                $qrFilename = "ticket_{$pickup->id}_{$order->id}_{$token}.png";
+                $qrPath = $qrDir . DIRECTORY_SEPARATOR . $qrFilename;
+                QrCode::size(100)->generate((string) $order->code, $qrPath);
+                $qrFiles[] = $qrPath;
 
-        $pdfContent = $mpdf->Output('', 'S'); // Output as a string
+                $total = 0;
+                $order->activePvas->map(function ($activePva) use (&$total) {
+                    $total += $activePva->pivot->quantity * $activePva->pivot->price;
+                });
+
+                $isPrepaid = OrderPayment::isPrepaid($order);
+                $realTotal = max(0, $total - $order->discount);
+
+                $address = $order->activeAddresses->sortByDesc('id')->first()
+                    ?: $order->addresses->sortByDesc('id')->first()
+                    ?: $order->customer?->activeAddresses->sortByDesc('id')->first()
+                    ?: $order->customer?->addresses->sortByDesc('id')->first();
+                $cityTitle = $address?->city?->title ?: $order->city?->title;
+                $formattedAddress = implode(' - ', array_filter([$address?->title, $cityTitle]));
+
+                $phones = $order->activePhones->isNotEmpty()
+                    ? $order->activePhones
+                    : ($order->phones->isNotEmpty() ? $order->phones : ($order->customer?->activePhones ?? collect()));
+
+                $datas['datas'][] = [
+                    "code" => $order->code,
+                    "sender" => $order->brandSource?->brand?->title ?? '',
+                    "sender_mail" => $order->brandSource?->brand?->email ?? '',
+                    "sender_phone" => $order->brandSource?->brand,
+                    "customer" => $order->customer?->name ?? '',
+                    "address" => $formattedAddress,
+                    "phones" => $phones->map(fn ($phone) => $phone->title)->filter()->values(),
+                    "products" => $order->activePvas->map(function ($activePva) {
+                        $variations = $activePva->variationAttribute?->childVariationAttributes
+                            ?->map(fn ($childVa) => $childVa->attribute?->title)
+                            ->filter()
+                            ->values()
+                            ->toArray() ?? [];
+                        $productTitle = $activePva->product?->title ?? 'Produit';
+                        return $activePva->pivot->quantity . " x " . $productTitle . ($variations ? ' : ' . implode(", ", $variations) : '');
+                    }),
+                    "total" => $isPrepaid ? '0 DH' : ($realTotal . ' DH'),
+                    "real_total" => $realTotal . ' DH',
+                    "is_prepaid" => $isPrepaid,
+                    "payment_method_title" => $order->paymentMethod?->title,
+                    "discount" => $order->discount,
+                    'qr_code' => $qrFilename,
+                ];
+            }
+
+            $html = view('pdf.tickets', $datas)->render();
+
+            $mpdf = new \Mpdf\Mpdf([
+                'mode' => 'utf-8',
+                'format' => [100, 100], // 100mm x 100mm
+                'orientation' => 'P', // Portrait
+                'margin_left' => 0,
+                'margin_right' => 0,
+                'margin_top' => 0,
+                'margin_bottom' => 0,
+                'autoScriptToLang' => true,
+                'autoLangToFont' => true,
+            ]);
+
+            $mpdf->WriteHTML($html);
+
+            $pdfContent = $mpdf->Output('', 'S'); // Output as a string
+        } finally {
+            foreach ($qrFiles as $qrFile) {
+                if (File::exists($qrFile)) {
+                    @unlink($qrFile);
+                }
+            }
+        }
+
         // Encode PDF to Base64
         $base64Pdf = base64_encode($pdfContent);
 
@@ -160,38 +241,72 @@ class PickupController extends Controller
     }
     public function generatePdf($id)
     {
-        $pickup = Pickup::find($id);
-        $orders = Order::where('pickup_id', $id)->get();
-        $datas = [];
+        $accountId = getAccountUser()->account_id;
+        $accountUserIds = AccountUser::where(['account_id' => $accountId, 'statut' => 1])->pluck('id')->toArray();
+        $pickup = Pickup::with(['carrier', 'accountUser.user', 'accountUser.account'])
+            ->whereIn('account_user_id', $accountUserIds)
+            ->find($id);
+        if (!$pickup) {
+            return response()->json(['statut' => 0, 'data' => 'not exist'], 404);
+        }
+
+        $orders = Order::with([
+            'customer.activeAddresses.city',
+            'customer.addresses.city',
+            'customer.activePhones',
+            'phones',
+            'activePhones',
+            'addresses.city',
+            'activeAddresses.city',
+            'city',
+            'activePvas.product',
+            'activePvas.variationAttribute.childVariationAttributes.attribute',
+        ])->where('pickup_id', $pickup->id)->where('account_id', $accountId)->get();
+
+        $datas = ['datas' => []];
         $pickUpTotal = 0;
-        foreach ($orders as $key => $order) {
+        foreach ($orders as $order) {
             $total = 0;
             $order->activePvas->map(function ($activePva) use (&$total) {
                 $total += $activePva->pivot->quantity * $activePva->pivot->price;
             });
 
+            $address = $order->activeAddresses->sortByDesc('id')->first()
+                ?: $order->addresses->sortByDesc('id')->first()
+                ?: $order->customer?->activeAddresses->sortByDesc('id')->first()
+                ?: $order->customer?->addresses->sortByDesc('id')->first();
+            $cityTitle = $address?->city?->title ?: $order->city?->title ?? '';
+            $formattedAddress = implode('-', array_filter([$address?->title, $cityTitle]));
+
+            $phones = $order->activePhones->isNotEmpty()
+                ? $order->activePhones
+                : ($order->phones->isNotEmpty() ? $order->phones : ($order->customer?->activePhones ?? collect()));
+
             $datas['datas'][] = [
                 "code" => $order->code,
                 "comment" => $order->note,
-                "customer" => $order->customer->name,
-                "address" => $order->addresses->sortByDesc('id')->first()->title . "-" . $order->city->title,
-                "city" => $order->city->title,
-                "phones" => $order->phones->map(function ($phone) {
-                    return $phone->title;
-                }),
+                "customer" => $order->customer?->name ?? '',
+                "address" => $formattedAddress,
+                "city" => $cityTitle,
+                "phones" => $phones->map(fn ($phone) => $phone->title)->filter()->values(),
                 "products" => $order->activePvas->map(function ($activePva) {
-                    $variations = $activePva->variationAttribute->childVariationAttributes->map(function ($childVa) {
-                        return $childVa->attribute->title;
-                    });
-                    return $activePva->pivot->quantity . " x " . $activePva->product->title . ' : ' . implode(", ", $variations->toArray());
+                    $variations = $activePva->variationAttribute?->childVariationAttributes
+                        ?->map(fn ($childVa) => $childVa->attribute?->title)
+                        ->filter()
+                        ->values()
+                        ->toArray() ?? [];
+                    $productTitle = $activePva->product?->title ?? 'Produit';
+                    return $activePva->pivot->quantity . " x " . $productTitle . ($variations ? ' : ' . implode(", ", $variations) : '');
                 }),
                 "total" => ($total - $order->discount) . ' DH ',
                 "discount" => $order->discount,
             ];
             $pickUpTotal += ($total - $order->discount);
         }
-        $datas['shippedBy'] = ($pickup->carrier_id) ? $pickup->carrier->title : $pickup->accountUser->user->firstname . " " . $pickup->accountUser->user->lastname;
-        $datas['account'] = $pickup->accountUser->account->name;
+        $datas['shippedBy'] = $pickup->carrier_id
+            ? ($pickup->carrier?->title ?? '')
+            : trim(($pickup->accountUser?->user?->firstname ?? '') . ' ' . ($pickup->accountUser?->user?->lastname ?? ''));
+        $datas['account'] = $pickup->accountUser?->account?->name ?? '';
         $datas['code'] = $pickup->code;
         $datas['total'] = $pickUpTotal;
         $datas['countOrders'] = $orders->count();
@@ -411,6 +526,7 @@ class PickupController extends Controller
             'orders.customer:id,name',
             'orders.city:id,title',
             'orders.orderStatus:id,title',
+            'orders.shipment:id,code,shipment_id,shipment_type_id',
         ])->whereIn('account_user_id', $accountUserIds)->find($id);
 
         if (!$pickup) {
@@ -419,16 +535,13 @@ class PickupController extends Controller
 
         $total = 0;
         $shipping = 0;
-        $analytics = ['canceled' => 0, 'delivred' => 0, 'shipped' => 0];
-        $pickup->orders->each(function ($order) use (&$total, &$shipping, &$analytics) {
-            $analytics['canceled'] += in_array($order->order_status_id, [5, 6]) ? 1 : 0;
-            $analytics['delivred'] += in_array($order->order_status_id, [7, 10]) ? 1 : 0;
-            $analytics['shipped']  += in_array($order->order_status_id, [8, 9, 11]) ? 1 : 0;
+        $pickup->orders->each(function ($order) use (&$total, &$shipping) {
             $shipping += $order->carrier_price;
             $order->orderPvas->whereNotIn('order_status_id', [2, 3])->each(function ($orderPva) use (&$total) {
                 $total += $orderPva->quantity * $orderPva->price;
             });
         });
+        $analytics = $this->computePickupAnalytics($pickup->orders);
 
         $data = $pickup->toArray();
         $data['user'] = [

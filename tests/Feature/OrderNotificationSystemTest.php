@@ -2,8 +2,6 @@
 
 namespace Tests\Feature;
 
-use App\Events\AsapDeliveryStatusUpdated;
-use App\Listeners\HandleAsapDeliveryStatusUpdated;
 use App\Models\AccountUser;
 use App\Models\NotificationPreference;
 use App\Models\NotificationPushToken;
@@ -988,88 +986,6 @@ class OrderNotificationSystemTest extends TestCase
 
         $this->assertSame(2, $this->notifCountFor($this->prepareAu), '4->1->4, 4->5, and 4->1->4->5 must emit nothing');
         $this->assertSame(1, $this->notifCountFor($this->trackAu));
-    }
-
-    public function test_asap_delivery_webhook_listener_handles_mojibake_status_titles_and_notifies_recipients(): void
-    {
-        Http::fake([
-            'https://exp.host/*' => Http::response(['data' => [['status' => 'ok', 'id' => 'asap-ticket-1']]], 200),
-        ]);
-
-        // Reproduce the exact mojibake titles present in the live MySQL database
-        DB::table('order_statuses')->where('id', OrderStatus::DELIVERED)->update(['title' => 'Livr??e']);
-        DB::table('order_statuses')->where('id', OrderStatus::CANCELLED)->update(['title' => 'Annul??e']);
-        DB::table('order_statuses')->where('id', OrderStatus::ABANDONED)->update(['title' => 'Abandonn??e']);
-        DB::table('order_statuses')->where('id', OrderStatus::IN_PREPARATION)->update(['title' => 'En pr??paration']);
-
-        NotificationPushToken::create([
-            'account_user_id' => $this->adminAu->id,
-            'token' => 'ExponentPushToken[asap-admin-token]',
-            'platform' => 'android',
-            'is_active' => true,
-        ]);
-
-        $listener = app(HandleAsapDeliveryStatusUpdated::class);
-
-        // 1. "Livré" -> updates order_status_id to DELIVERED (#7) and emits Livrée notification (non-urgent -> no push)
-        $orderDelivered = $this->makeOrder(OrderStatus::IN_DELIVERY, $this->assignedViewOnlyAu->id);
-        $listener->handle(new AsapDeliveryStatusUpdated(
-            code: $orderDelivered->code,
-            state: 'Livré',
-            timestamp: time(),
-            note: 'Remis au client',
-        ));
-
-        $orderDelivered->refresh();
-        $this->assertSame(OrderStatus::DELIVERED, (int) $orderDelivered->order_status_id);
-        $this->assertStringContainsString('ASAP Delivery update: Livré', (string) $orderDelivered->note);
-        $this->assertSame(1, $this->notifCountFor($this->adminAu));
-        $this->assertSame(1, $this->notifCountFor($this->trackAu));
-        $this->assertSame(1, $this->notifCountFor($this->recoverAu));
-        $this->assertSame(1, $this->notifCountFor($this->assignedViewOnlyAu));
-        $this->assertSame(0, $this->notifCountFor($this->prepareAu));
-        $deliveredNotif = $this->trackAu->notifications()->firstOrFail();
-        $this->assertSame(OrderStatus::DELIVERED, $deliveredNotif->data['status_id']);
-        Http::assertNothingSent();
-
-        // 2. "Annulé" -> updates order_status_id to CANCELLED (#8), emits Annulée notification + urgent Expo push
-        $orderCancelled = $this->makeOrder(OrderStatus::IN_DELIVERY);
-        $listener->handle(new AsapDeliveryStatusUpdated(
-            code: $orderCancelled->code,
-            state: 'Annulé',
-            timestamp: time(),
-            note: 'Client absent',
-        ));
-
-        $orderCancelled->refresh();
-        $this->assertSame(OrderStatus::CANCELLED, (int) $orderCancelled->order_status_id);
-        $this->assertSame(2, $this->notifCountFor($this->adminAu));
-        $this->assertSame(2, $this->notifCountFor($this->trackAu));
-        Http::assertSentCount(1);
-
-        // 3. "Refusé" (#2) and "Programmé" (#5) update status cleanly without emitting major-status notifications
-        $orderRefused = $this->makeOrder(OrderStatus::IN_DELIVERY);
-        $listener->handle(new AsapDeliveryStatusUpdated($orderRefused->code, 'Refusé', time(), null));
-        $this->assertSame(OrderStatus::ABANDONED, (int) $orderRefused->fresh()->order_status_id);
-
-        $orderScheduled = $this->makeOrder(OrderStatus::CONFIRMED);
-        $listener->handle(new AsapDeliveryStatusUpdated($orderScheduled->code, 'Programmé', time(), null));
-        $this->assertSame(OrderStatus::IN_PREPARATION, (int) $orderScheduled->fresh()->order_status_id);
-
-        // 4. "Reporté" -> IN_TROUBLE (#9) notifies tracking/recovery/admin
-        $orderTroubled = $this->makeOrder(OrderStatus::IN_DELIVERY);
-        $listener->handle(new AsapDeliveryStatusUpdated($orderTroubled->code, 'Reporté', time(), 'Demain'));
-        $this->assertSame(OrderStatus::IN_TROUBLE, (int) $orderTroubled->fresh()->order_status_id);
-        $this->assertSame(3, $this->notifCountFor($this->trackAu));
-
-        // 5. Unmapped state falls back to title lookup and records meta without changing status when unknown
-        $orderUnknown = $this->makeOrder(OrderStatus::IN_DELIVERY);
-        $listener->handle(new AsapDeliveryStatusUpdated($orderUnknown->code, 'Statut Inconnu ASAP', time(), 'Test note'));
-        $orderUnknown->refresh();
-        $this->assertSame(OrderStatus::IN_DELIVERY, (int) $orderUnknown->order_status_id);
-        $meta = json_decode((string) $orderUnknown->meta, true);
-        $this->assertSame('Statut Inconnu ASAP', $meta['asap_delivery_state'] ?? null);
-        $this->assertSame(3, $this->notifCountFor($this->trackAu));
     }
 
     public function test_notification_dispatch_uses_constant_o1_queries_regardless_of_recipient_count(): void

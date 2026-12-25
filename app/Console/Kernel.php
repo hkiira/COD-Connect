@@ -24,9 +24,6 @@ class Kernel extends ConsoleKernel
         // Check for missing order comments every 4 hours
         $schedule->command('orders:check-comments')->everyFourHours();
 
-        // Sync ASAP returns every hour
-        $schedule->command('sync:returns')->hourly()->withoutOverlapping();
-
         // WooCommerce: import the new orders of every store that has auto-import on, per store and warehouse
         $schedule->command('wc:sync-stores')->everyFiveMinutes()->withoutOverlapping();
 
@@ -35,7 +32,7 @@ class Kernel extends ConsoleKernel
             ->everyMinute()->withoutOverlapping(10)->runInBackground();
 
         // Automatic carrier sends created by the order-confirmation setting.
-        $schedule->command('queue:work database --queue=order-sync --stop-when-empty --max-time=55 --tries=1')
+        $schedule->command('queue:work database --queue=order-sync --stop-when-empty --max-time=55 --tries=3')
             ->everyMinute()->withoutOverlapping(10)->runInBackground();
 
         // Afra: read the statuses of the open Afra orders of every account that has credentials.

@@ -229,11 +229,14 @@ class ReturnController extends Controller
         $returns = collect($requests->except('_method'))->map(function ($request) {
             $request["account_user_id"] = getAccountUser()->id;
             $account_id = getAccountUser()->account_id;
+            $rawWarehouseId = (int) $request['to_warehouse'];
+            $stockService = app(\App\Services\StockMovementService::class);
             $request['code'] = DefaultCodeController::getAccountCode('return', $account_id);
             $request['mouvement_type_id'] = 1;
-            $request['to_warehouse'] = app(\App\Services\StockMovementService::class)->resolveOperationalWarehouseId((int) $request['to_warehouse'], (int) $account_id);
+            $request['to_warehouse'] = $stockService->resolveOperationalWarehouseId($rawWarehouseId, (int) $account_id, 1);
             $return_only = collect($request)->only('code', 'mouvement_type_id', 'to_warehouse', 'description', 'statut', 'account_user_id');
             $return = Mouvement::create($return_only->all());
+            $damagedReturn = null;
             if (isset($request['productVariationAttributes'])) {
                 if ($return->statut == 1) {
                     $inventoryAfter[] = [
@@ -245,30 +248,68 @@ class ReturnController extends Controller
                     InventoryController::store(new Request($inventoryAfter));
                 }
                 foreach ($request['productVariationAttributes'] as $pvaData) {
-                    $damagedQty = isset($pvaData['damaged_quantity']) ? (float)$pvaData['damaged_quantity'] : 0;
-                    $usableQty = max(0, (float)$pvaData['quantity'] - $damagedQty);
+                    $qty = (float) $pvaData['quantity'];
+                    $damagedQty = min($qty, max(0.0, (float) ($pvaData['damaged_quantity'] ?? 0)));
+                    $usableQty = max(0.0, $qty - $damagedQty);
+                    $price = (isset($pvaData['price'])) ? $pvaData['price'] : 0;
 
-                    $newSop = MouvementPva::create([
-                        'product_variation_attribute_id' => $pvaData['id'],
-                        'mouvement_id' => $return->id,
-                        'quantity' => $pvaData["quantity"],
-                        'price' => (isset($pvaData['price'])) ? $pvaData['price'] : 0,
-                        'account_user_id' => getAccountUser()->id,
-                        'created_at' => now(),
-                        'sop_type_id' => 1,
-                        'updated_at' => now()
-                    ]);
-                    if ($return->statut == 1 && $usableQty > 0) {
-                        $restockMouvement = clone $newSop;
-                        $restockMouvement->quantity = $usableQty;
-                        WarehouseController::mouve($restockMouvement, $return);
-                    }
                     $orders = [];
-                    foreach ($pvaData['orders'] as $order) {
-                        $orders[$order]['created_at'] = now();
-                        $orders[$order]['updated_at'] = now();
+                    if (!empty($pvaData['orders']) && is_array($pvaData['orders'])) {
+                        foreach ($pvaData['orders'] as $order) {
+                            $orders[$order]['created_at'] = now();
+                            $orders[$order]['updated_at'] = now();
+                        }
                     }
-                    $newSop->orderPvas()->syncWithoutDetaching($orders);
+
+                    if ($usableQty > 0) {
+                        $newSop = MouvementPva::create([
+                            'product_variation_attribute_id' => $pvaData['id'],
+                            'mouvement_id' => $return->id,
+                            'quantity' => $usableQty,
+                            'price' => $price,
+                            'account_user_id' => getAccountUser()->id,
+                            'created_at' => now(),
+                            'sop_type_id' => 1,
+                            'updated_at' => now()
+                        ]);
+                        if ($return->statut == 1) {
+                            WarehouseController::mouve($newSop, $return);
+                        }
+                        if (!empty($orders)) {
+                            $newSop->orderPvas()->syncWithoutDetaching($orders);
+                        }
+                    }
+
+                    if ($damagedQty > 0) {
+                        if (!$damagedReturn) {
+                            $damagedWarehouseId = $stockService->resolveOperationalWarehouseId($rawWarehouseId, (int) $account_id, 2);
+                            $damagedReturn = Mouvement::create([
+                                'code' => DefaultCodeController::getAccountCode('return', $account_id),
+                                'mouvement_type_id' => 1,
+                                'to_warehouse' => $damagedWarehouseId,
+                                'description' => 'Retour (Rebut) ' . ($return->description ?: $return->code),
+                                'statut' => $return->statut,
+                                'account_user_id' => getAccountUser()->id,
+                            ]);
+                        }
+
+                        $damagedSop = MouvementPva::create([
+                            'product_variation_attribute_id' => $pvaData['id'],
+                            'mouvement_id' => $damagedReturn->id,
+                            'quantity' => $damagedQty,
+                            'price' => $price,
+                            'account_user_id' => getAccountUser()->id,
+                            'created_at' => now(),
+                            'sop_type_id' => 1,
+                            'updated_at' => now(),
+                        ]);
+                        if ($return->statut == 1) {
+                            WarehouseController::mouve($damagedSop, $damagedReturn);
+                        }
+                        if (!empty($orders)) {
+                            $damagedSop->orderPvas()->syncWithoutDetaching($orders);
+                        }
+                    }
                 }
                 if ($return->statut == 1) {
                     $inventoryBefore[] = [
@@ -369,14 +410,18 @@ class ReturnController extends Controller
             ]);
         };
         $returns = collect($requests->except('_method'))->map(function ($request) {
-            if (!empty($request['to_warehouse'])) {
-                $request['to_warehouse'] = app(\App\Services\StockMovementService::class)->resolveOperationalWarehouseId((int) $request['to_warehouse']);
+            $accountId = (int) getAccountUser()->account_id;
+            $rawWarehouseId = !empty($request['to_warehouse']) ? (int) $request['to_warehouse'] : null;
+            $stockService = app(\App\Services\StockMovementService::class);
+            if ($rawWarehouseId) {
+                $request['to_warehouse'] = $stockService->resolveOperationalWarehouseId($rawWarehouseId, $accountId, 1);
             }
             if (isset($request['validate']) && $request['validate'] == 1)
                 $request['statut'] = 2;
             $return_only = collect($request)->only('id', 'to_warehouse', 'description', 'statut');
             $return = Mouvement::find($return_only['id']);
             $return->update($return_only->all());
+            $damagedReturn = null;
             if (isset($request['productVariationAttributes'])) {
                 //récupérer les ids produits de la commandes 
                 $returnProducts = MouvementPva::where('mouvement_id', $request['id'])->get();
@@ -391,9 +436,12 @@ class ReturnController extends Controller
                     $returnProduct = MouvementPva::find($mouvementPvaToDelete);
                     $returnProduct->delete();
                 });
+                $targetRawWarehouseId = $rawWarehouseId ?: (int) $return->to_warehouse;
                 foreach ($request['productVariationAttributes'] as $pvaData) {
-                    $damagedQty = isset($pvaData['damaged_quantity']) ? (float)$pvaData['damaged_quantity'] : 0;
-                    $usableQty = max(0, (float)$pvaData['quantity'] - $damagedQty);
+                    $qty = (float) $pvaData['quantity'];
+                    $damagedQty = min($qty, max(0.0, (float) ($pvaData['damaged_quantity'] ?? 0)));
+                    $usableQty = max(0.0, $qty - $damagedQty);
+                    $price = (isset($pvaData['price'])) ? $pvaData['price'] : 0;
 
                     $isExist = MouvementPva::where(['product_variation_attribute_id' => $pvaData['id'], 'mouvement_id' => $return->id, 'statut' => 1])->first();
                     if ($isExist) {
@@ -411,7 +459,7 @@ class ReturnController extends Controller
                             'product_variation_attribute_id' => $pvaData['id'],
                             'mouvement_id' => $return->id,
                             'quantity' => $pvaData["quantity"],
-                            'price' => (isset($pvaData['price'])) ? $pvaData['price'] : 0,
+                            'price' => $price,
                             'account_user_id' => getAccountUser()->id,
                             'created_at' => now(),
                             'updated_at' => now()
@@ -421,6 +469,32 @@ class ReturnController extends Controller
                             $restockLine->quantity = $usableQty;
                             WarehouseController::mouve($restockLine, $return);
                         }
+                    }
+
+                    if (isset($request['validate']) && $request['validate'] == 1 && $damagedQty > 0) {
+                        if (!$damagedReturn) {
+                            $damagedWarehouseId = $stockService->resolveOperationalWarehouseId($targetRawWarehouseId, $accountId, 2);
+                            $damagedReturn = Mouvement::create([
+                                'code' => DefaultCodeController::getAccountCode('return', $accountId),
+                                'mouvement_type_id' => 1,
+                                'to_warehouse' => $damagedWarehouseId,
+                                'description' => 'Retour (Rebut) ' . ($return->description ?: $return->code),
+                                'statut' => 2,
+                                'account_user_id' => getAccountUser()->id,
+                            ]);
+                        }
+
+                        $damagedSop = MouvementPva::create([
+                            'product_variation_attribute_id' => $pvaData['id'],
+                            'mouvement_id' => $damagedReturn->id,
+                            'quantity' => $damagedQty,
+                            'price' => $price,
+                            'account_user_id' => getAccountUser()->id,
+                            'sop_type_id' => 1,
+                            'created_at' => now(),
+                            'updated_at' => now(),
+                        ]);
+                        WarehouseController::mouve($damagedSop, $damagedReturn);
                     }
                 }
             }

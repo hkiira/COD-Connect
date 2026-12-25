@@ -4,6 +4,7 @@
 namespace App\Http\Controllers;
 
 use App\Models\Order;
+use App\Models\OrderPva;
 use Illuminate\Http\Request;
 use App\Models\AccountUser;
 use App\Models\Warehouse;
@@ -223,6 +224,7 @@ class ShipmentController extends Controller
                         'order_pva' => $actfOrderPva->id,
                         'price' => $actfOrderPva->price,
                         'quantity' => $actfOrderPva->quantity,
+                        'damaged_quantity' => (float) ($actfOrderPva->damaged_quantity ?? 0),
                         'images' => $actfOrderPva->productVariationAttribute->product->images->sortByDesc('created_at')->values(),
                         'productType' => $actfOrderPva->productVariationAttribute->product->productType,
                         'product' => $actfOrderPva->productVariationAttribute->product->title . " " . implode('-', $attributes),
@@ -288,6 +290,54 @@ class ShipmentController extends Controller
 
         $orders = OrderController::update(new Request($datas), $local = 1);
         return $orders;
+    }
+
+    private static function persistReturnDamagedQuantities(array $ordersPayload): void
+    {
+        foreach ($ordersPayload as $orderData) {
+            if (!is_array($orderData)) {
+                continue;
+            }
+            $orderId = $orderData['id'] ?? null;
+            $products = $orderData['products'] ?? null;
+            if (!$orderId || !is_array($products)) {
+                continue;
+            }
+
+            foreach ($products as $product) {
+                if (!is_array($product) || !array_key_exists('damaged_quantity', $product)) {
+                    continue;
+                }
+
+                $orderPva = null;
+                if (!empty($product['order_pva'])) {
+                    $orderPva = OrderPva::where('order_id', (int) $orderId)
+                        ->where('id', (int) $product['order_pva'])
+                        ->first();
+                } elseif (!empty($product['product_variation_attribute_id'])) {
+                    $orderPva = OrderPva::where('order_id', (int) $orderId)
+                        ->where('product_variation_attribute_id', (int) $product['product_variation_attribute_id'])
+                        ->first();
+                } elseif (!empty($product['id'])) {
+                    $orderPva = OrderPva::where('order_id', (int) $orderId)
+                        ->where('product_variation_attribute_id', (int) $product['id'])
+                        ->first();
+                    if (!$orderPva) {
+                        $orderPva = OrderPva::where('order_id', (int) $orderId)
+                            ->whereHas('productVariationAttribute', fn ($q) => $q->where('product_id', (int) $product['id']))
+                            ->first();
+                    }
+                }
+
+                if (!$orderPva) {
+                    continue;
+                }
+
+                $qty = (float) $orderPva->quantity;
+                $damaged = min($qty, max(0.0, (float) $product['damaged_quantity']));
+                $orderPva->update(['damaged_quantity' => $damaged]);
+            }
+        }
     }
 
     public static function store(Request $requests)
@@ -372,6 +422,7 @@ class ShipmentController extends Controller
                 if (isset($request['orders'])) {
                     self::validateShip(new Request($request['orders']), $shipmentChild, $canceled = 0, $isRetour = ($shipmentType->id == 2) ? 1 : 0);
                     if ($shipment->shipment_type_id == 2) {
+                        self::persistReturnDamagedQuantities($request['orders']);
                         app(\App\Services\StockMovementService::class)->syncReturnShipmentMovement($shipmentChild, (int) $shipment->warehouse_id);
                     }
                     if ($shipment->shipment_type_id == 1) {
@@ -457,6 +508,7 @@ class ShipmentController extends Controller
                         'id' => $pva->id,
                         'price' => $pva->pivot->price,
                         'quantity' => $pva->pivot->quantity,
+                        'damaged_quantity' => (float) ($pva->pivot->damaged_quantity ?? 0),
                         'images' => $pva->product->images,
                         'productType' => $pva->product->productType,
                         'product' => $pva->product->title,
@@ -588,6 +640,7 @@ class ShipmentController extends Controller
                         'order_pva' => $actfOrderPva->id,
                         'price' => $actfOrderPva->price,
                         'quantity' => $actfOrderPva->quantity,
+                        'damaged_quantity' => (float) ($actfOrderPva->damaged_quantity ?? 0),
                         'images' => $actfOrderPva->productVariationAttribute->product->images->sortByDesc('created_at')->values(),
                         'productType' => $actfOrderPva->productVariationAttribute->product->productType,
                         'product' => $actfOrderPva->productVariationAttribute->product->title . " " . implode('-', $attributes),
@@ -714,6 +767,7 @@ class ShipmentController extends Controller
                         'order_pva' => $actfOrderPva->id,
                         'price' => $actfOrderPva->price,
                         'quantity' => $actfOrderPva->quantity,
+                        'damaged_quantity' => (float) ($actfOrderPva->damaged_quantity ?? 0),
                         'images' => $actfOrderPva->productVariationAttribute->product->images->sortByDesc('created_at')->values(),
                         'productType' => $actfOrderPva->productVariationAttribute->product->productType,
                         'product' => $actfOrderPva->productVariationAttribute->product->title . " " . implode('-', $attributes),
@@ -831,6 +885,7 @@ class ShipmentController extends Controller
                         'order_pva' => $actfOrderPva->id,
                         'price' => $actfOrderPva->price,
                         'quantity' => $actfOrderPva->quantity,
+                        'damaged_quantity' => (float) ($actfOrderPva->damaged_quantity ?? 0),
                         'images' => $actfOrderPva->productVariationAttribute->product->images->sortByDesc('created_at')->values(),
                         'productType' => $actfOrderPva->productVariationAttribute->product->productType,
                         'product' => $actfOrderPva->productVariationAttribute->product->title . " " . implode('-', $attributes),
@@ -929,13 +984,21 @@ class ShipmentController extends Controller
                     $carrierId = $requests->input("{$requestIndex[0]}.carrier_id");
                     $id = $requests->input("{$requestIndex[0]}.id");
                     $ship = Shipment::find($id);
+                    $orderId = is_array($value) ? ($value['id'] ?? null) : $value;
                     $account = getAccountUser()->account_id;
-                    $order = Order::where(['id' => $value, 'account_id' => $account, 'shipment_id' => null])->orWhereIn('shipment_id', $ship->childShipments->pluck('id')->toArray())->whereNot('shipment_id', null)->first();
+                    $order = Order::where('id', $orderId)
+                        ->where('account_id', $account)
+                        ->where(function ($q) use ($ship) {
+                            $q->whereNull('shipment_id');
+                            if ($ship) {
+                                $q->orWhereIn('shipment_id', $ship->childShipments->pluck('id')->toArray());
+                            }
+                        })
+                        ->first();
                     if (!$order) {
                         $fail("not exist" . $id);
-                    } else {
-                        if ($order->shipment->carrier_id !== $carrierId)
-                            $fail("not exist");
+                    } elseif ($carrierId && $order->shipment && (int) $order->shipment->carrier_id !== (int) $carrierId) {
+                        $fail("not exist");
                     }
                 },
             ],
@@ -1032,18 +1095,25 @@ class ShipmentController extends Controller
                 }
             }
 
-            // --- Handle type 2 (return) shipment: sync mouvement stock like PickupController ---
-            if ($shipmentChild && $shipment->shipment_type_id == 2 && (isset($request['ordersToInactive']) || isset($request['ordersToActive']) || isset($request['warehouse_id']))) {
+            // --- Handle type 2 (return) shipment: persist damaged quantities & sync normal/quarantine stock ---
+            if ($shipmentChild && $shipment->shipment_type_id == 2 && (isset($request['ordersToInactive']) || isset($request['ordersToActive']) || isset($request['ordersToUpdate']) || isset($request['warehouse_id']))) {
 
-                // Remove inactive orders from shipment child.
+                // Remove inactive orders from shipment child and reset damaged_quantity.
                 if (!empty($request['ordersToInactive'])) {
+                    OrderPva::whereIn('order_id', $request['ordersToInactive'])->update(['damaged_quantity' => 0]);
                     $ordersToInactiveFormatted = array_map(fn($id) => ['id' => $id], $request['ordersToInactive']);
                     $this->validateShip(new Request($ordersToInactiveFormatted), $shipmentChild, $canceled = 1, $isRetour = 1);
                 }
 
-                // Add new active orders to shipment child.
+                // Add new active orders to shipment child and persist line-level damaged quantities.
                 if (!empty($request['ordersToActive'])) {
                     $this->validateShip(new Request($request['ordersToActive']), $shipmentChild, $canceled = 0, $isRetour = 1);
+                    self::persistReturnDamagedQuantities($request['ordersToActive']);
+                }
+
+                // Update line-level damaged quantities on existing orders in this return shipment.
+                if (!empty($request['ordersToUpdate'])) {
+                    self::persistReturnDamagedQuantities($request['ordersToUpdate']);
                 }
 
                 app(\App\Services\StockMovementService::class)->syncReturnShipmentMovement($shipmentChild, (int) ($request['warehouse_id'] ?? $shipment->warehouse_id));
@@ -1322,12 +1392,18 @@ class ShipmentController extends Controller
                 if ($child->mouvement_id) {
                     app(\App\Services\StockMovementService::class)->reverseAndDeleteMovement((int) $child->mouvement_id);
                 }
+                if ($child->damaged_mouvement_id) {
+                    app(\App\Services\StockMovementService::class)->reverseAndDeleteMovement((int) $child->damaged_mouvement_id);
+                }
                 $child->delete();
             }
 
             Order::where('shipment_id', $shipment->id)->update(['shipment_id' => null]);
             if ($shipment->mouvement_id) {
                 app(\App\Services\StockMovementService::class)->reverseAndDeleteMovement((int) $shipment->mouvement_id);
+            }
+            if ($shipment->damaged_mouvement_id) {
+                app(\App\Services\StockMovementService::class)->reverseAndDeleteMovement((int) $shipment->damaged_mouvement_id);
             }
             $shipment->delete();
         });
