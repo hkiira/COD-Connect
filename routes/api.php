@@ -65,6 +65,7 @@ use App\Http\Controllers\{
     DeplacementController,
     ChargementController,
     TransfertController,
+    CycleCountController,
     ReturnController,
     CustomerTypeController,
     CommissionTypeController,
@@ -233,6 +234,31 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
     Route::resource('supplier_receipts', SupplierReceiptController::class);
     Route::resource('type_mouvements', MouvementTypeController::class);
     Route::get('mouvements', [MouvementController::class, 'index']);
+
+    // C-CW-3 Warehouse Transfer lifecycle routes (declared before resource/wildcard rules)
+    Route::get('transfers/source-stock', [TransfertController::class, 'sourceStock']);
+    Route::get('transfers/{id}/print', [TransfertController::class, 'printTransfer']);
+    Route::get('transfers/{id}/inventory-pdf', [TransfertController::class, 'inventoryPdf']);
+    Route::post('transfers/{id}/dispatch', [TransfertController::class, 'dispatchTransfer']);
+    Route::post('transfers/{id}/receive', [TransfertController::class, 'receiveTransfer']);
+    Route::post('transfers/{id}/cancel', [TransfertController::class, 'cancelTransfer']);
+    Route::get('transfers', [TransfertController::class, 'listTransfers']);
+    Route::post('transfers', [TransfertController::class, 'createTransfer']);
+    Route::get('transfers/{id}', [TransfertController::class, 'showTransfer']);
+    Route::put('transfers/{id}', [TransfertController::class, 'updateTransfer']);
+    Route::delete('transfers/{id}', [TransfertController::class, 'deleteTransfer']);
+
+    // C-CW-5 Cycle Count routes (declared before resource/wildcard rules)
+    Route::get('cycle-counts/{id}/print', [CycleCountController::class, 'print']);
+    Route::put('cycle-counts/{id}/lines', [CycleCountController::class, 'updateLines']);
+    Route::post('cycle-counts/{id}/scan', [CycleCountController::class, 'scan']);
+    Route::post('cycle-counts/{id}/review', [CycleCountController::class, 'review']);
+    Route::post('cycle-counts/{id}/approve', [CycleCountController::class, 'approve']);
+    Route::post('cycle-counts/{id}/cancel', [CycleCountController::class, 'cancel']);
+    Route::get('cycle-counts', [CycleCountController::class, 'index']);
+    Route::post('cycle-counts', [CycleCountController::class, 'store']);
+    Route::get('cycle-counts/{id}', [CycleCountController::class, 'show']);
+
     Route::resource('deplacements', DeplacementController::class);
     Route::resource('chargements', ChargementController::class);
     Route::resource('tranferts', TransfertController::class);

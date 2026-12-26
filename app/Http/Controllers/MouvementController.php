@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Models\AccountUser;
 use App\Models\Mouvement;
 use App\Models\MouvementPva;
+use App\Models\MouvementType;
 use App\Models\Pickup;
 use App\Models\Product;
 use App\Models\ProductVariationAttribute;
@@ -16,6 +17,7 @@ use App\Support\DateRangeNormalizer;
 use App\Support\Products\ProductFilter;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 
 class MouvementController extends Controller
 {
@@ -174,9 +176,15 @@ class MouvementController extends Controller
         $accountWarehouseIds = Warehouse::where('account_id', $accountId)->pluck('id')->toArray();
         $warehouseDisplayMap = $this->buildWarehouseDisplayMap($accountId);
 
-        // Base query scoped to account users OR account warehouses
-        $query = Mouvement::query()->where(function ($q) use ($accountUserIds, $accountWarehouseIds) {
-            $q->whereIn('account_user_id', $accountUserIds);
+        $hasTransferStatus = Schema::hasColumn('mouvements', 'transfer_status');
+        $hasAccountIdCol = Schema::hasColumn('mouvements', 'account_id');
+
+        // Base query scoped to account_id, account users, OR account warehouses
+        $query = Mouvement::query()->where(function ($q) use ($accountId, $accountUserIds, $accountWarehouseIds, $hasAccountIdCol) {
+            if ($hasAccountIdCol) {
+                $q->where('account_id', $accountId);
+            }
+            $q->orWhereIn('account_user_id', $accountUserIds);
             if (!empty($accountWarehouseIds)) {
                 $q->orWhereIn('from_warehouse', $accountWarehouseIds)
                     ->orWhereIn('to_warehouse', $accountWarehouseIds);
@@ -359,7 +367,10 @@ class MouvementController extends Controller
             $supplierReceiptSourceIds = SupplierReceipt::whereNotNull('mouvement_id')->pluck('mouvement_id')->toArray();
             $shipmentSourceIds = Shipment::whereNotNull('mouvement_id')->pluck('mouvement_id')->toArray();
             $adjustmentIds = Mouvement::whereIn('account_user_id', $accountUserIds)
-                ->where('description', 'LIKE', "Ajustement d'inventaire:%")
+                ->where(function ($q) {
+                    $q->where('mouvement_type_id', MouvementType::ADJUSTMENT)
+                        ->orWhere('description', 'LIKE', "Ajustement d'inventaire:%");
+                })
                 ->pluck('id')
                 ->toArray();
 
@@ -481,7 +492,14 @@ class MouvementController extends Controller
         }
 
         // 11. Compute SQL KPI Summary for the current filtered dataset (before pagination)
-        $summaryMovementSubquery = (clone $query)->where('statut', 1)->select('id', 'from_warehouse', 'to_warehouse');
+        $summaryMovementSubquery = (clone $query)->where('statut', 1)
+            ->when($hasTransferStatus, function ($q) {
+                $q->where(function ($sub) {
+                    $sub->whereNull('transfer_status')
+                        ->orWhereNotIn('transfer_status', ['draft', 'cancelled', 'in_transit']);
+                });
+            })
+            ->select('id', 'from_warehouse', 'to_warehouse');
         $kpiRows = DB::table('mouvement_pva as mp')
             ->joinSub($summaryMovementSubquery, 'm', function ($join) {
                 $join->on('m.id', '=', 'mp.mouvement_id');
@@ -679,7 +697,10 @@ class MouvementController extends Controller
                     'orders_count' => count($shipmentOrderCodes),
                     'order_codes' => array_slice($shipmentOrderCodes, 0, 20),
                 ];
-            } elseif (str_starts_with($mouvement->description ?? '', "Ajustement d'inventaire:")) {
+            } elseif (
+                (int) $mouvement->mouvement_type_id === MouvementType::ADJUSTMENT
+                || str_starts_with($mouvement->description ?? '', "Ajustement d'inventaire:")
+            ) {
                 $sourceType = 'adjustment';
                 $source = [
                     'id' => $mouvement->id,
@@ -691,6 +712,7 @@ class MouvementController extends Controller
                 $source = [
                     'id' => $mouvement->id,
                     'code' => $mouvement->code,
+                    'transfer_status' => $mouvement->transfer_status ?? null,
                 ];
             }
 
@@ -777,6 +799,7 @@ class MouvementController extends Controller
                 'code' => $mouvement->code,
                 'description' => $mouvement->description,
                 'statut' => $mouvement->statut,
+                'transfer_status' => $mouvement->transfer_status ?? null,
                 'created_at' => $mouvement->created_at,
                 'updated_at' => $mouvement->updated_at,
                 'source_type' => $sourceType,

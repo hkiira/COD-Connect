@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 
 /**
  * Computes account-scoped On Hand (sellable), Reserved, Incoming, and ATP
@@ -191,6 +192,43 @@ class StockAvailabilityService
 
             if ($row->warehouse_id !== null && (int) $row->warehouse_id > 0) {
                 $rootId = $rootMap[(int) $row->warehouse_id] ?? (int) $row->warehouse_id;
+                $ensureRootBucket($pvaId, $rootId);
+                $perPva[$pvaId]['by_root'][$rootId]['incoming'] += $qty;
+            }
+        }
+
+        // 5b. Incoming (in-transit warehouse transfers to destination root warehouse)
+        if (
+            Schema::hasColumn('mouvements', 'transfer_status')
+            && Schema::hasColumn('mouvements', 'account_id')
+            && Schema::hasColumn('mouvements', 'source_stock_applied')
+            && Schema::hasColumn('mouvements', 'destination_stock_applied')
+        ) {
+            $transferIncomingRows = DB::table('mouvement_pva as mp')
+                ->join('mouvements as m', 'm.id', '=', 'mp.mouvement_id')
+                ->whereIn('mp.product_variation_attribute_id', $pvaIds)
+                ->where('m.account_id', $accountId)
+                ->whereNull('m.deleted_at')
+                ->whereNull('mp.deleted_at')
+                ->whereIn('m.mouvement_type_id', [1, 4])
+                ->where('m.transfer_status', 'in_transit')
+                ->where('m.source_stock_applied', 1)
+                ->where('m.destination_stock_applied', 0)
+                ->where('mp.statut', 1)
+                ->whereNotNull('m.to_warehouse')
+                ->groupBy('mp.product_variation_attribute_id', 'm.to_warehouse')
+                ->selectRaw('mp.product_variation_attribute_id as pva_id, m.to_warehouse, COALESCE(SUM(mp.quantity), 0) as qty')
+                ->get();
+
+            foreach ($transferIncomingRows as $row) {
+                $pvaId = (int) $row->pva_id;
+                $qty = (float) $row->qty;
+                if ($qty <= 0) {
+                    continue;
+                }
+                $perPva[$pvaId]['incoming_total'] += $qty;
+
+                $rootId = $rootMap[(int) $row->to_warehouse] ?? (int) $row->to_warehouse;
                 $ensureRootBucket($pvaId, $rootId);
                 $perPva[$pvaId]['by_root'][$rootId]['incoming'] += $qty;
             }

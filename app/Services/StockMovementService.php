@@ -140,6 +140,42 @@ class StockMovementService
     }
 
     /**
+     * Record a generic stock audit entry in stock_adjustments.
+     */
+    public function logStockAuditRow(
+        int $accountId,
+        int $warehouseId,
+        int $pvaId,
+        float $oldQty,
+        float $newQty,
+        string $reason,
+        ?int $accountUserId,
+        string $eventType,
+        ?string $refType = null,
+        ?int $refId = null
+    ): void {
+        $payload = [
+            'account_id' => $accountId,
+            'warehouse_id' => $warehouseId,
+            'product_variation_attribute_id' => $pvaId,
+            'account_user_id' => $accountUserId,
+            'old_quantity' => $oldQty,
+            'new_quantity' => $newQty,
+            'reason' => mb_substr(trim($reason), 0, 255),
+            'created_at' => now(),
+            'updated_at' => now(),
+        ];
+
+        if (Schema::hasColumn('stock_adjustments', 'event_type')) {
+            $payload['event_type'] = $eventType;
+            $payload['reference_type'] = $refType;
+            $payload['reference_id'] = $refId;
+        }
+
+        DB::table('stock_adjustments')->insert($payload);
+    }
+
+    /**
      * Record a negative stock override audit entry in stock_adjustments.
      */
     public function logNegativeStockOverride(
@@ -153,25 +189,18 @@ class StockMovementService
         ?string $referenceType = null,
         ?int $referenceId = null
     ): void {
-        $payload = [
-            'account_id' => $accountId,
-            'warehouse_id' => $warehouseId,
-            'product_variation_attribute_id' => $pvaId,
-            'account_user_id' => $accountUserId,
-            'old_quantity' => $oldQuantity,
-            'new_quantity' => $newQuantity,
-            'reason' => trim($reason),
-            'created_at' => now(),
-            'updated_at' => now(),
-        ];
-
-        if (Schema::hasColumn('stock_adjustments', 'event_type')) {
-            $payload['event_type'] = 'negative_stock_override';
-            $payload['reference_type'] = $referenceType;
-            $payload['reference_id'] = $referenceId;
-        }
-
-        DB::table('stock_adjustments')->insert($payload);
+        $this->logStockAuditRow(
+            $accountId,
+            $warehouseId,
+            $pvaId,
+            $oldQuantity,
+            $newQuantity,
+            $reason,
+            $accountUserId,
+            'negative_stock_override',
+            $referenceType,
+            $referenceId
+        );
     }
 
     /**
@@ -185,21 +214,29 @@ class StockMovementService
      *   account_id?: int|null,
      *   account_user?: mixed,
      *   reference_type?: string|null,
-     *   reference_id?: int|null
+     *   reference_id?: int|null,
+     *   apply_from?: bool,
+     *   apply_to?: bool,
+     *   quantity_override?: float|int|null
      * } $options
      */
     public function mouve(MouvementPva $line, Mouvement $mouvement, array $options = []): void
     {
         DB::transaction(function () use ($line, $mouvement, $options) {
             $pvaId = (int) $line->product_variation_attribute_id;
-            $qty = (float) $line->quantity;
+            $qty = array_key_exists('quantity_override', $options) && $options['quantity_override'] !== null
+                ? (float) $options['quantity_override']
+                : (float) $line->quantity;
 
             if ($pvaId <= 0 || $qty == 0.0) {
                 return;
             }
 
-            $fromWarehouseId = $mouvement->from_warehouse ? (int) $mouvement->from_warehouse : null;
-            $toWarehouseId = $mouvement->to_warehouse ? (int) $mouvement->to_warehouse : null;
+            $applyFrom = array_key_exists('apply_from', $options) ? (bool) $options['apply_from'] : true;
+            $applyTo = array_key_exists('apply_to', $options) ? (bool) $options['apply_to'] : true;
+
+            $fromWarehouseId = ($applyFrom && $mouvement->from_warehouse) ? (int) $mouvement->from_warehouse : null;
+            $toWarehouseId = ($applyTo && $mouvement->to_warehouse) ? (int) $mouvement->to_warehouse : null;
 
             if (!$fromWarehouseId && !$toWarehouseId) {
                 return;
@@ -290,8 +327,15 @@ class StockMovementService
             return;
         }
 
-        $fromWarehouseId = $mouvement->from_warehouse ? (int) $mouvement->from_warehouse : null;
-        $toWarehouseId = $mouvement->to_warehouse ? (int) $mouvement->to_warehouse : null;
+        $applyFrom = array_key_exists('apply_from', $options) ? (bool) $options['apply_from'] : true;
+        $applyTo = array_key_exists('apply_to', $options) ? (bool) $options['apply_to'] : true;
+
+        $fromWarehouseId = ($applyFrom && $mouvement->from_warehouse) ? (int) $mouvement->from_warehouse : null;
+        $toWarehouseId = ($applyTo && $mouvement->to_warehouse) ? (int) $mouvement->to_warehouse : null;
+
+        if (!$fromWarehouseId && !$toWarehouseId) {
+            return;
+        }
 
         $accountUser = $options['account_user'] ?? (function_exists('getAccountUser') ? getAccountUser() : null);
         $accountUserId = $accountUser?->id ?? $mouvement->account_user_id;

@@ -8,16 +8,24 @@ use Illuminate\Database\Eloquent\SoftDeletes; // Import the SoftDeletes trait
 class MouvementPva extends Model
 {
     use SoftDeletes;
+
     protected $table = 'mouvement_pva';
-    use SoftDeletes;
 
     protected $fillable = [
         'mouvement_id',
         'product_variation_attribute_id',
         'quantity',
+        'received_quantity',
+        'damaged_quantity',
+        'discrepancy_reason',
         'price',
         'account_user_id',
         'statut'
+    ];
+
+    protected $casts = [
+        'received_quantity' => 'decimal:2',
+        'damaged_quantity' => 'decimal:2',
     ];
     public function mouvement()
     {

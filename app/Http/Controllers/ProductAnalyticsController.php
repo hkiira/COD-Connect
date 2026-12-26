@@ -73,6 +73,12 @@ class ProductAnalyticsController extends Controller
                 $q->whereNull('m.mouvement_type_id')
                     ->orWhere('m.mouvement_type_id', '!=', MouvementType::ADJUSTMENT);
             })
+            ->when(Schema::hasColumn('mouvements', 'transfer_status'), function ($q) {
+                $q->where(function ($sub) {
+                    $sub->whereNull('m.transfer_status')
+                        ->orWhere('m.transfer_status', 'received');
+                });
+            })
             ->whereNull('mp.deleted_at')
             ->whereNull('m.deleted_at');
 
@@ -274,9 +280,12 @@ class ProductAnalyticsController extends Controller
         $adjustmentItems = $rawAdjustments->map(function ($row) {
             $diff = (float) $row->quantity_diff;
             $eventType = (string) ($row->event_type ?? 'adjustment');
-            $typeLabel = $eventType === 'negative_stock_override'
-                ? 'Forçage stock négatif'
-                : "Ajustement d'inventaire";
+            $typeLabel = match ($eventType) {
+                'negative_stock_override' => 'Forçage stock négatif',
+                'cycle_count' => 'Inventaire tournant',
+                'transfer_shortage' => 'Écart de transfert',
+                default => "Ajustement d'inventaire",
+            };
 
             return [
                 'id' => "adj-{$row->id}",
