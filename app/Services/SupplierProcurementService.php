@@ -11,6 +11,7 @@ use App\Models\SupplierOrder;
 use App\Models\SupplierOrderPva;
 use App\Models\SupplierOrderReceiptAllocation;
 use App\Models\SupplierPva;
+use App\Models\SupplierPvaPriceHistory;
 use App\Models\SupplierReceipt;
 use App\Models\Warehouse;
 use App\Models\WarehousePva;
@@ -24,15 +25,15 @@ class SupplierProcurementService
      * auto-provisioning the partition/rayon if needed so SupplierReceipts, Pickups, and Returns
      * always hit the exact same WarehousePva record.
      */
-    public function resolveTargetStockWarehouseId(int $warehouseId, int $accountId): int
+    public function resolveTargetStockWarehouseId(int $warehouseId, int $accountId, int $natureId = 1): int
     {
-        return app(StockMovementService::class)->resolveOperationalWarehouseId($warehouseId, $accountId);
+        return app(StockMovementService::class)->resolveOperationalWarehouseId($warehouseId, $accountId, $natureId);
     }
 
     /**
      * Synchronize physical stock (WarehousePva + Mouvement type 5) for a SupplierReceipt.
-     * - If receipt is Draft (statut == 0): rolls back any previously applied movement and deactivates it.
-     * - If receipt is Validated (statut >= 1): rolls back previous lines (if any) and applies current lines.
+     * - If receipt is Draft (statut == 0): rolls back any previously applied movements (sellable & quarantine) and deactivates them.
+     * - If receipt is Validated (statut >= 1): rolls back previous lines (if any) and applies usable units to nature=1 and damaged units to nature=2.
      */
     public function syncStockForReceipt(SupplierReceipt $supplierReceipt, ?int $accountId = null, ?int $accountUserId = null, array $options = []): array
     {
@@ -41,51 +42,88 @@ class SupplierProcurementService
         $accountUserId = $accountUserId ?? ($accountUser?->id ?? $supplierReceipt->account_user_id);
 
         $movementService = app(StockMovementService::class);
-        $targetWarehouseId = $this->resolveTargetStockWarehouseId((int) $supplierReceipt->warehouse_id, (int) $accountId);
+        $targetWarehouseId = $this->resolveTargetStockWarehouseId((int) $supplierReceipt->warehouse_id, (int) $accountId, 1);
+        $quarantineWarehouseId = $this->resolveTargetStockWarehouseId((int) $supplierReceipt->warehouse_id, (int) $accountId, 2);
 
-        // 1. Roll back existing active movement from WarehousePva if present (locked deterministically)
-        if ($supplierReceipt->mouvement_id) {
-            $existingMovement = Mouvement::where('id', $supplierReceipt->mouvement_id)->lockForUpdate()->first();
-            if ($existingMovement && $existingMovement->to_warehouse && (int) $existingMovement->statut === 1) {
-                $prevLines = MouvementPva::where('mouvement_id', $existingMovement->id)
+        // 1. Roll back existing active movements (sellable + quarantine) from WarehousePva deterministically
+        $existingMovementIds = array_values(array_unique(array_filter([
+            $supplierReceipt->mouvement_id ? (int) $supplierReceipt->mouvement_id : null,
+            $supplierReceipt->damaged_mouvement_id ? (int) $supplierReceipt->damaged_mouvement_id : null,
+        ])));
+        sort($existingMovementIds);
+
+        if ($existingMovementIds !== []) {
+            $existingMovements = Mouvement::whereIn('id', $existingMovementIds)
+                ->orderBy('id', 'asc')
+                ->lockForUpdate()
+                ->get();
+
+            $activeMovements = $existingMovements->filter(
+                fn (Mouvement $m) => $m->to_warehouse && (int) $m->statut === 1
+            );
+
+            if ($activeMovements->isNotEmpty()) {
+                $demandsByWarehouse = [];
+                $activeMovementIds = $activeMovements->pluck('id')->all();
+                $warehouseByMovementId = $activeMovements->pluck('to_warehouse', 'id')->map(fn ($wid) => (int) $wid)->all();
+
+                $prevLines = MouvementPva::whereIn('mouvement_id', $activeMovementIds)
+                    ->orderBy('mouvement_id', 'asc')
                     ->orderBy('product_variation_attribute_id', 'asc')
                     ->orderBy('id', 'asc')
                     ->lockForUpdate()
                     ->get();
 
-                $rollbackDemands = [];
                 foreach ($prevLines as $prevLine) {
+                    $wid = $warehouseByMovementId[(int) $prevLine->mouvement_id] ?? 0;
                     $pid = (int) $prevLine->product_variation_attribute_id;
                     $qty = (float) $prevLine->quantity;
-                    if ($pid > 0 && $qty > 0) {
-                        $rollbackDemands[$pid] = ($rollbackDemands[$pid] ?? 0.0) + $qty;
+                    if ($wid > 0 && $pid > 0 && $qty > 0) {
+                        $demandsByWarehouse[$wid][$pid] = ($demandsByWarehouse[$wid][$pid] ?? 0.0) + $qty;
                     }
                 }
-                ksort($rollbackDemands);
 
-                $shortages = [];
-                if ($rollbackDemands !== []) {
-                    $shortages = StockGuard::checkOrFail((int) $existingMovement->to_warehouse, $rollbackDemands, [
+                // Deterministic (warehouse_id ASC, pva_id ASC) order
+                ksort($demandsByWarehouse);
+                foreach ($demandsByWarehouse as &$demands) {
+                    ksort($demands);
+                }
+                unset($demands);
+
+                // Validate StockGuard per warehouse (NEVER swallow InsufficientStockException)
+                $allShortages = [];
+                foreach ($demandsByWarehouse as $wid => $demands) {
+                    $whShortages = StockGuard::checkOrFail((int) $wid, $demands, [
                         'account_id' => (int) $accountId,
                         'account_user' => $accountUser,
                         'force_negative_stock' => !empty($options['force_negative_stock']),
                         'override_reason' => $options['override_reason'] ?? null,
                     ]);
+                    foreach ($whShortages as $s) {
+                        $allShortages[] = $s;
+                    }
                 }
 
+                // Lock all affected WarehousePva rows in (warehouse_id ASC, pva_id ASC) order
                 $lockedPrev = [];
-                foreach (array_keys($rollbackDemands) as $pid) {
-                    $lockedPrev[$pid] = $movementService->lockOrCreateWarehousePva((int) $existingMovement->to_warehouse, (int) $pid);
+                foreach ($demandsByWarehouse as $wid => $demands) {
+                    foreach (array_keys($demands) as $pid) {
+                        $lockedPrev[$wid][$pid] = $movementService->lockOrCreateWarehousePva((int) $wid, (int) $pid);
+                    }
                 }
 
-                foreach ($rollbackDemands as $pid => $qty) {
-                    DB::table('warehouse_pva')
-                        ->where('id', $lockedPrev[$pid]->id)
-                        ->decrement('quantity', $qty, ['updated_at' => now()]);
+                // Decrement stock
+                foreach ($demandsByWarehouse as $wid => $demands) {
+                    foreach ($demands as $pid => $qty) {
+                        DB::table('warehouse_pva')
+                            ->where('id', $lockedPrev[$wid][$pid]->id)
+                            ->decrement('quantity', $qty, ['updated_at' => now()]);
+                    }
                 }
 
-                if ($shortages !== []) {
-                    foreach ($shortages as $s) {
+                // Log authorized negative stock overrides
+                if ($allShortages !== []) {
+                    foreach ($allShortages as $s) {
                         $newQty = (float) $s['available'] - (float) $s['requested'];
                         if ($newQty < 0) {
                             $movementService->logNegativeStockOverride(
@@ -105,11 +143,11 @@ class SupplierProcurementService
             }
         }
 
-        // 2. If receipt is Draft (statut == 0), deactivate the movement and stop
+        // 2. If receipt is Draft (statut == 0), deactivate both movements and stop
         if ((int) $supplierReceipt->statut === SupplierReceipt::STATUS_DRAFT) {
-            if ($supplierReceipt->mouvement_id) {
-                Mouvement::where('id', $supplierReceipt->mouvement_id)->update(['statut' => 0]);
-                MouvementPva::where('mouvement_id', $supplierReceipt->mouvement_id)->delete();
+            if ($existingMovementIds !== []) {
+                Mouvement::whereIn('id', $existingMovementIds)->update(['statut' => 0]);
+                MouvementPva::whereIn('mouvement_id', $existingMovementIds)->delete();
             }
             return [];
         }
@@ -121,11 +159,35 @@ class SupplierProcurementService
             ->orderBy('id', 'asc')
             ->get();
 
-        // Activate any draft products included in this validated receipt
+        $usableLines = [];
+        $damagedLines = [];
+        $usablePvaIds = [];
+
+        foreach ($receiptLines as $line) {
+            $pvaId = (int) $line->product_variation_attribute_id;
+            if ($pvaId <= 0) {
+                continue;
+            }
+            $usableQty = max(0.0, (float) $line->quantity);
+            $damagedQty = max(0.0, (float) ($line->damaged_quantity ?? 0));
+            $price = (float) $line->price;
+
+            if ($usableQty > 0) {
+                $usableLines[] = ['pva_id' => $pvaId, 'quantity' => $usableQty, 'price' => $price];
+                $usablePvaIds[] = $pvaId;
+            }
+            if ($damagedQty > 0) {
+                $damagedLines[] = ['pva_id' => $pvaId, 'quantity' => $damagedQty, 'price' => $price];
+            }
+        }
+
+        $usablePvaIds = array_values(array_unique($usablePvaIds));
+        sort($usablePvaIds);
+
+        // Activate any draft products ONLY for PVAs with usableQty > 0
         $activatedDraftProducts = [];
-        $pvaIds = $receiptLines->pluck('product_variation_attribute_id')->filter()->unique()->values()->all();
-        if (!empty($pvaIds)) {
-            $productIds = ProductVariationAttribute::whereIn('id', $pvaIds)->pluck('product_id')->unique()->all();
+        if ($usablePvaIds !== []) {
+            $productIds = ProductVariationAttribute::whereIn('id', $usablePvaIds)->pluck('product_id')->unique()->all();
             if (!empty($productIds)) {
                 $draftProducts = Product::whereIn('id', $productIds)
                     ->where('statut', Product::STATUS_DRAFT)
@@ -149,76 +211,144 @@ class SupplierProcurementService
             }
         }
 
-        // 4. Create or update Mouvement (mouvement_type_id = 5: Réception fournisseur)
-        $movement = null;
-        if ($supplierReceipt->mouvement_id) {
-            $movement = Mouvement::where('id', $supplierReceipt->mouvement_id)->lockForUpdate()->first();
-            if ($movement) {
-                $movement->update([
+        // 4. Prepare/deactivate usable movement (mouvement_id -> nature 1) and quarantine movement (damaged_mouvement_id -> nature 2)
+        $receiptUpdates = [];
+        $usableMovement = null;
+        if ($usableLines !== []) {
+            if ($supplierReceipt->mouvement_id) {
+                $usableMovement = Mouvement::where('id', $supplierReceipt->mouvement_id)->lockForUpdate()->first();
+                if ($usableMovement) {
+                    $usableMovement->update([
+                        'to_warehouse' => $targetWarehouseId,
+                        'statut' => 1,
+                    ]);
+                    MouvementPva::where('mouvement_id', $usableMovement->id)->delete();
+                }
+            }
+            if (!$usableMovement) {
+                $usableMovement = Mouvement::create([
+                    'code' => DefaultCodeController::getAccountCode('Receipt', $accountId),
+                    'mouvement_type_id' => 5,
                     'to_warehouse' => $targetWarehouseId,
                     'statut' => 1,
+                    'account_user_id' => $accountUserId,
                 ]);
-                MouvementPva::where('mouvement_id', $movement->id)->delete();
+                $receiptUpdates['mouvement_id'] = $usableMovement->id;
             }
+        } elseif ($supplierReceipt->mouvement_id) {
+            Mouvement::where('id', $supplierReceipt->mouvement_id)->update(['statut' => 0]);
+            MouvementPva::where('mouvement_id', $supplierReceipt->mouvement_id)->delete();
         }
 
-        if (!$movement) {
-            $movement = Mouvement::create([
-                'code' => DefaultCodeController::getAccountCode('Receipt', $accountId),
-                'mouvement_type_id' => 5,
-                'to_warehouse' => $targetWarehouseId,
-                'statut' => 1,
-                'account_user_id' => $accountUserId,
-            ]);
-            $supplierReceipt->update(['mouvement_id' => $movement->id]);
+        $damagedMovement = null;
+        if ($damagedLines !== []) {
+            $damagedDescription = 'Réception fournisseur (Quarantaine) ' . $supplierReceipt->code;
+            if ($supplierReceipt->damaged_mouvement_id) {
+                $damagedMovement = Mouvement::where('id', $supplierReceipt->damaged_mouvement_id)->lockForUpdate()->first();
+                if ($damagedMovement) {
+                    $damagedMovement->update([
+                        'to_warehouse' => $quarantineWarehouseId,
+                        'description' => $damagedDescription,
+                        'statut' => 1,
+                    ]);
+                    MouvementPva::where('mouvement_id', $damagedMovement->id)->delete();
+                }
+            }
+            if (!$damagedMovement) {
+                $damagedMovement = Mouvement::create([
+                    'code' => DefaultCodeController::getAccountCode('Receipt', $accountId),
+                    'description' => $damagedDescription,
+                    'mouvement_type_id' => 5,
+                    'to_warehouse' => $quarantineWarehouseId,
+                    'statut' => 1,
+                    'account_user_id' => $accountUserId,
+                ]);
+                $receiptUpdates['damaged_mouvement_id'] = $damagedMovement->id;
+            }
+        } elseif ($supplierReceipt->damaged_mouvement_id) {
+            Mouvement::where('id', $supplierReceipt->damaged_mouvement_id)->update(['statut' => 0]);
+            MouvementPva::where('mouvement_id', $supplierReceipt->damaged_mouvement_id)->delete();
         }
 
-        // 5. Lock WarehousePva rows in pva_id ASC order, create MouvementPva lines & increment stock atomically
-        $sortedPvaIds = $receiptLines->pluck('product_variation_attribute_id')
-            ->map(fn ($id) => (int) $id)
-            ->filter(fn (int $id) => $id > 0)
-            ->unique()
-            ->sort()
-            ->values()
-            ->all();
+        if ($receiptUpdates !== []) {
+            $supplierReceipt->update($receiptUpdates);
+        }
+
+        // 5. Lock all target WarehousePva rows in deterministic (warehouse_id ASC, pva_id ASC) order
+        $targetPairs = [];
+        foreach ($usableLines as $ul) {
+            $targetPairs[$targetWarehouseId][$ul['pva_id']] = true;
+        }
+        foreach ($damagedLines as $dl) {
+            $targetPairs[$quarantineWarehouseId][$dl['pva_id']] = true;
+        }
+        ksort($targetPairs);
 
         $lockedTarget = [];
-        foreach ($sortedPvaIds as $pid) {
-            $lockedTarget[$pid] = $movementService->lockOrCreateWarehousePva($targetWarehouseId, $pid);
-        }
-
-        $enteredPvaIds = [];
-        foreach ($receiptLines as $line) {
-            $pvaId = (int) $line->product_variation_attribute_id;
-            $qty = (float) $line->quantity;
-            $price = (float) $line->price;
-
-            if ($qty <= 0) {
-                continue;
+        foreach ($targetPairs as $wid => $pvaMap) {
+            $pvaKeys = array_keys($pvaMap);
+            sort($pvaKeys);
+            foreach ($pvaKeys as $pid) {
+                $lockedTarget[$wid][$pid] = $movementService->lockOrCreateWarehousePva((int) $wid, (int) $pid);
             }
-
-            MouvementPva::create([
-                'product_variation_attribute_id' => $pvaId,
-                'mouvement_id' => $movement->id,
-                'quantity' => $qty,
-                'price' => $price,
-                'account_user_id' => $accountUserId,
-                'created_at' => now(),
-                'updated_at' => now(),
-                'sop_type_id' => 1,
-                'statut' => 1,
-            ]);
-
-            DB::table('warehouse_pva')
-                ->where('id', $lockedTarget[$pvaId]->id)
-                ->increment('quantity', $qty, ['statut' => 1, 'updated_at' => now()]);
-
-            $enteredPvaIds[] = $pvaId;
         }
 
-        if ($enteredPvaIds !== []) {
+        // 6. Insert MouvementPva lines & increment stock atomically
+        $enteredUsablePvaIds = [];
+        if ($usableMovement) {
+            foreach ($usableLines as $ul) {
+                $pvaId = $ul['pva_id'];
+                $qty = $ul['quantity'];
+                $price = $ul['price'];
+
+                MouvementPva::create([
+                    'product_variation_attribute_id' => $pvaId,
+                    'mouvement_id' => $usableMovement->id,
+                    'quantity' => $qty,
+                    'price' => $price,
+                    'account_user_id' => $accountUserId,
+                    'created_at' => now(),
+                    'updated_at' => now(),
+                    'sop_type_id' => 1,
+                    'statut' => 1,
+                ]);
+
+                DB::table('warehouse_pva')
+                    ->where('id', $lockedTarget[$targetWarehouseId][$pvaId]->id)
+                    ->increment('quantity', $qty, ['statut' => 1, 'updated_at' => now()]);
+
+                $enteredUsablePvaIds[] = $pvaId;
+            }
+        }
+
+        if ($damagedMovement) {
+            foreach ($damagedLines as $dl) {
+                $pvaId = $dl['pva_id'];
+                $qty = $dl['quantity'];
+                $price = $dl['price'];
+
+                MouvementPva::create([
+                    'product_variation_attribute_id' => $pvaId,
+                    'mouvement_id' => $damagedMovement->id,
+                    'quantity' => $qty,
+                    'price' => $price,
+                    'account_user_id' => $accountUserId,
+                    'created_at' => now(),
+                    'updated_at' => now(),
+                    'sop_type_id' => 1,
+                    'statut' => 1,
+                ]);
+
+                DB::table('warehouse_pva')
+                    ->where('id', $lockedTarget[$quarantineWarehouseId][$pvaId]->id)
+                    ->increment('quantity', $qty, ['statut' => 1, 'updated_at' => now()]);
+            }
+        }
+
+        // Fire back-in-stock hook ONLY for usable stock entering sellable rayon
+        if ($enteredUsablePvaIds !== []) {
             $hookAccountId = (int) $accountId;
-            $hookPvaIds = array_values(array_unique($enteredPvaIds));
+            $hookPvaIds = array_values(array_unique($enteredUsablePvaIds));
             $hookWarehouseId = (int) $targetWarehouseId;
             DB::afterCommit(function () use ($hookAccountId, $hookPvaIds, $hookWarehouseId) {
                 app(BackInStockTriggerService::class)->handleStockEntered($hookAccountId, $hookPvaIds, $hookWarehouseId);
@@ -231,21 +361,35 @@ class SupplierProcurementService
     /**
      * Allocate a validated receipt's lines against open SupplierOrders of the same supplier using FIFO.
      * Priority:
-     *  1. Open orders (`statut IN (1, 2)`) for the same supplier and same warehouse (`created_at ASC, id ASC`)
-     *  2. Open orders (`statut IN (1, 2)`) for the same supplier in any other warehouse (`created_at ASC, id ASC`)
-     * Any remaining quantity not covered by open orders is recorded as `hors_commande_quantity` on the receipt line.
+     *  1. Target SupplierOrder (`supplier_receipts.target_supplier_order_id`) if set and open
+     *  2. Open orders (`statut IN (1, 2)`) for the same supplier and same warehouse (`created_at ASC, id ASC`)
+     *  3. Open orders (`statut IN (1, 2)`) for the same supplier in any other warehouse (`created_at ASC, id ASC`)
+     * Any remaining usable quantity not covered by open orders is recorded as `hors_commande_quantity`.
+     * Damaged units are NOT allocated against POs and remain open until replaced or manually closed.
+     *
+     * @return array<int, array<string, mixed>> Price drift warnings (> 5% variance vs PO or catalog price)
      */
-    public function allocateReceiptFifo(SupplierReceipt $supplierReceipt, bool $updateSupplierPrices = true): void
+    public function allocateReceiptFifo(SupplierReceipt $supplierReceipt, bool $updateSupplierPrices = true): array
     {
-        // First clear any previous allocations for this receipt so it's idempotent
+        // First clear any previous allocations & price history for this receipt so it's idempotent
         $this->deallocateReceiptFifo($supplierReceipt);
 
         if ((int) $supplierReceipt->statut === SupplierReceipt::STATUS_DRAFT) {
-            return;
+            return [];
         }
 
+        // SAFEGUARD 2: Ensure idempotent price history even if called standalone
+        SupplierPvaPriceHistory::where('source_type', 'receipt_validation')
+            ->where('source_id', $supplierReceipt->id)
+            ->delete();
+
         $accountUser = function_exists('getAccountUser') ? getAccountUser() : null;
-        $accountId = $accountUser?->account_id ?? $supplierReceipt->supplier?->account_id ?? 1;
+        $accountId = (int) ($accountUser?->account_id
+            ?? $supplierReceipt->supplier?->account_id
+            ?? Warehouse::where('id', $supplierReceipt->warehouse_id)->value('account_id')
+            ?? 1);
+        $accountUserId = $accountUser?->id ?? $supplierReceipt->account_user_id;
+        $targetOrderId = (int) ($supplierReceipt->target_supplier_order_id ?? 0);
 
         $receiptLines = SupplierOrderPva::where('supplier_receipt_id', $supplierReceipt->id)
             ->whereNull('supplier_order_id')
@@ -254,36 +398,101 @@ class SupplierProcurementService
             ->get();
 
         $affectedOrderIds = [];
+        $priceDriftWarnings = [];
 
         foreach ($receiptLines as $receiptLine) {
             $pvaId = (int) $receiptLine->product_variation_attribute_id;
             $remainingToAllocate = max(0, (int) $receiptLine->quantity);
             $price = (float) $receiptLine->price;
 
-            // Update or create default SupplierPva price if requested
+            $existingSupPva = $supplierReceipt->supplier_id
+                ? SupplierPva::where('supplier_id', $supplierReceipt->supplier_id)
+                    ->where('product_variation_attribute_id', $pvaId)
+                    ->first()
+                : null;
+            $previousCatalogPrice = $existingSupPva ? (float) $existingSupPva->price : null;
+            $isNewSupPva = !$existingSupPva;
+
+            // Update or create default SupplierPva price if requested & record price history
             if ($updateSupplierPrices && $supplierReceipt->supplier_id) {
-                $supPva = SupplierPva::firstOrCreate(
-                    [
+                if ($isNewSupPva) {
+                    $supPva = SupplierPva::create([
                         'supplier_id' => $supplierReceipt->supplier_id,
                         'product_variation_attribute_id' => $pvaId,
-                    ],
-                    [
                         'price' => $price,
                         'statut' => 1,
                         'account_id' => $accountId,
-                    ]
-                );
-                if ($price > 0 && (float) $supPva->price !== $price) {
-                    $supPva->update(['price' => $price]);
+                    ]);
+                    if ($price > 0) {
+                        SupplierPvaPriceHistory::create([
+                            'account_id' => $accountId,
+                            'supplier_id' => (int) $supplierReceipt->supplier_id,
+                            'product_variation_attribute_id' => $pvaId,
+                            'previous_price' => null,
+                            'new_price' => round($price, 4),
+                            'change_pct' => null,
+                            'source_type' => 'receipt_validation',
+                            'source_id' => (int) $supplierReceipt->id,
+                            'account_user_id' => $accountUserId ? (int) $accountUserId : null,
+                            'notes' => 'Réception ' . $supplierReceipt->code,
+                        ]);
+                    }
+                } elseif ($price > 0 && (float) $existingSupPva->price !== $price) {
+                    $prev = (float) $existingSupPva->price;
+                    $changePct = $prev > 0 ? round((($price - $prev) / $prev) * 100, 2) : null;
+                    $existingSupPva->update(['price' => $price]);
+
+                    SupplierPvaPriceHistory::create([
+                        'account_id' => $accountId,
+                        'supplier_id' => (int) $supplierReceipt->supplier_id,
+                        'product_variation_attribute_id' => $pvaId,
+                        'previous_price' => $prev > 0 ? round($prev, 4) : null,
+                        'new_price' => round($price, 4),
+                        'change_pct' => $changePct,
+                        'source_type' => 'receipt_validation',
+                        'source_id' => (int) $supplierReceipt->id,
+                        'account_user_id' => $accountUserId ? (int) $accountUserId : null,
+                        'notes' => 'Réception ' . $supplierReceipt->code,
+                    ]);
                 }
             }
 
+            // Compute price drift warning (> 5% vs po_unit_price or prior supplier_pva.price)
+            $poUnitPrice = $receiptLine->po_unit_price !== null ? (float) $receiptLine->po_unit_price : null;
+            $referencePrice = null;
+            $referenceSource = null;
+            if ($poUnitPrice !== null && $poUnitPrice > 0) {
+                $referencePrice = $poUnitPrice;
+                $referenceSource = 'po';
+            } elseif ($previousCatalogPrice !== null && $previousCatalogPrice > 0) {
+                $referencePrice = $previousCatalogPrice;
+                $referenceSource = 'catalog';
+            }
+
+            if ($price > 0 && $referencePrice !== null && $referencePrice > 0) {
+                $driftPct = round((($price - $referencePrice) / $referencePrice) * 100, 2);
+                if (abs($driftPct) > 5.0) {
+                    $priceDriftWarnings[] = [
+                        'pva_id' => $pvaId,
+                        'receipt_price' => round($price, 4),
+                        'reference_price' => round($referencePrice, 4),
+                        'reference_source' => $referenceSource,
+                        'drift_pct' => $driftPct,
+                    ];
+                }
+            }
+
+            // SAFEGUARD 1: Cleanly skip lines where usable quantity <= 0 (e.g. 100% damaged)
             if ($remainingToAllocate <= 0) {
+                $receiptLine->update([
+                    'hors_commande_quantity' => 0,
+                    'statut' => 2,
+                ]);
                 continue;
             }
 
             // Find open SupplierOrder lines for this supplier & variation
-            // Same warehouse prioritized first, then oldest order first
+            // Target PO prioritized first, then same warehouse, then oldest order first
             $openOrderLines = SupplierOrderPva::query()
                 ->select('supplier_order_pva.*')
                 ->join('supplier_orders as so', 'so.id', '=', 'supplier_order_pva.supplier_order_id')
@@ -294,6 +503,7 @@ class SupplierProcurementService
                 ->whereIn('so.statut', [SupplierOrder::STATUS_PENDING, SupplierOrder::STATUS_PARTIAL])
                 ->where('supplier_order_pva.product_variation_attribute_id', $pvaId)
                 ->whereRaw('(supplier_order_pva.quantity - supplier_order_pva.received_quantity - supplier_order_pva.cancelled_quantity) > 0')
+                ->orderByRaw('CASE WHEN ? > 0 AND so.id = ? THEN 0 ELSE 1 END ASC', [$targetOrderId, $targetOrderId])
                 ->orderByRaw('CASE WHEN so.warehouse_id = ? THEN 0 ELSE 1 END ASC', [(int) $supplierReceipt->warehouse_id])
                 ->orderBy('so.created_at', 'asc')
                 ->orderBy('so.id', 'asc')
@@ -338,7 +548,7 @@ class SupplierProcurementService
                 $affectedOrderIds[$orderLine->supplier_order_id] = true;
             }
 
-            // Record any leftover quantity as Hors Commande on the receipt line
+            // Record any leftover usable quantity as Hors Commande on the receipt line
             $receiptLine->update([
                 'hors_commande_quantity' => $remainingToAllocate,
                 'statut' => 2,
@@ -352,10 +562,13 @@ class SupplierProcurementService
                 $this->recalculateOrderStatus($order);
             }
         }
+
+        return $priceDriftWarnings;
     }
 
     /**
-     * Reverse FIFO allocations of a SupplierReceipt and recalculate affected SupplierOrders.
+     * Reverse FIFO allocations of a SupplierReceipt, remove receipt-scoped price history,
+     * and recalculate affected SupplierOrders.
      */
     public function deallocateReceiptFifo(SupplierReceipt $supplierReceipt): void
     {
@@ -379,6 +592,11 @@ class SupplierProcurementService
             $alloc->delete();
         }
 
+        // Remove price history entries generated by this receipt validation (idempotent)
+        SupplierPvaPriceHistory::where('source_type', 'receipt_validation')
+            ->where('source_id', $supplierReceipt->id)
+            ->delete();
+
         // Reset hors_commande_quantity on receipt lines
         SupplierOrderPva::where('supplier_receipt_id', $supplierReceipt->id)
             ->whereNull('supplier_order_id')
@@ -399,9 +617,9 @@ class SupplierProcurementService
      * Validate a SupplierReceipt:
      * - Captures locked pre-receipt sellable on_hand BEFORE stock increment (WAC)
      * - Sets statut = 1 (Validated)
-     * - Syncs stock (WarehousePva + Mouvement)
-     * - Allocates FIFO against open SupplierOrders
-     * - Applies moving WAC to variations and receipt lines
+     * - Syncs stock (WarehousePva + Mouvement for sellable nature=1 and quarantine nature=2)
+     * - Allocates FIFO against open SupplierOrders (prioritizing target_supplier_order_id)
+     * - Applies moving WAC to variations and receipt lines (strictly on usable quantity)
      */
     public function validateReceipt(SupplierReceipt $supplierReceipt): SupplierReceipt
     {
@@ -428,11 +646,12 @@ class SupplierProcurementService
 
             $supplierReceipt->update(['statut' => SupplierReceipt::STATUS_VALIDATED]);
             $activated = $this->syncStockForReceipt($supplierReceipt, $accountId);
-            $this->allocateReceiptFifo($supplierReceipt, true);
+            $priceDriftWarnings = $this->allocateReceiptFifo($supplierReceipt, true);
             $costService->applyReceiptWac($supplierReceipt, $priorOnHand);
 
             $fresh = $supplierReceipt->fresh();
             $fresh->setAttribute('activated_draft_products', $activated);
+            $fresh->setAttribute('price_drift_warnings', $priceDriftWarnings);
             return $fresh;
         });
     }
@@ -440,7 +659,8 @@ class SupplierProcurementService
     /**
      * Unvalidate (Dévalider) a SupplierReceipt back to Draft (statut = 0):
      * - Reverses FIFO allocations on SupplierOrders and updates their statuses
-     * - Reverses stock movement (WarehousePva + Mouvement) with StockGuard & override support
+     * - Removes price history entries created by this receipt validation
+     * - Reverses stock movements (sellable & quarantine) with StockGuard & override support
      * - Recalculates moving WAC chronologically for affected variations
      */
     public function unvalidateReceipt(SupplierReceipt $supplierReceipt, array $options = []): SupplierReceipt
@@ -455,8 +675,13 @@ class SupplierProcurementService
                 ->values()
                 ->all();
 
-            if ($supplierReceipt->mouvement_id) {
-                $mvtPvaIds = MouvementPva::where('mouvement_id', $supplierReceipt->mouvement_id)
+            $movementIds = array_values(array_unique(array_filter([
+                $supplierReceipt->mouvement_id ? (int) $supplierReceipt->mouvement_id : null,
+                $supplierReceipt->damaged_mouvement_id ? (int) $supplierReceipt->damaged_mouvement_id : null,
+            ])));
+
+            if ($movementIds !== []) {
+                $mvtPvaIds = MouvementPva::whereIn('mouvement_id', $movementIds)
                     ->pluck('product_variation_attribute_id')
                     ->map(fn ($id) => (int) $id)
                     ->filter(fn (int $id) => $id > 0)
@@ -465,9 +690,10 @@ class SupplierProcurementService
             }
             sort($pvaIds);
 
-            $this->deallocateReceiptFifo($supplierReceipt);
+            // SAFEGUARD: Check & reverse stock FIRST so a StockGuard failure never touches PO allocations or price history
             $supplierReceipt->update(['statut' => SupplierReceipt::STATUS_DRAFT]);
             $this->syncStockForReceipt($supplierReceipt, null, null, $options);
+            $this->deallocateReceiptFifo($supplierReceipt);
 
             $costService = app(InventoryCostService::class);
             foreach ($pvaIds as $pvaId) {
@@ -476,6 +702,145 @@ class SupplierProcurementService
 
             return $supplierReceipt->fresh();
         });
+    }
+
+    /**
+     * Fetch supplier price intelligence and history for a list of variations.
+     *
+     * @param array<int> $pvaIds
+     * @return array<int, array<string, mixed>>
+     */
+    public function getSupplierPriceHistory(int $accountId, int $supplierId, array $pvaIds, ?int $targetOrderId = null): array
+    {
+        $pvaIds = array_values(array_unique(array_filter(array_map('intval', $pvaIds), fn (int $id) => $id > 0)));
+        if ($supplierId <= 0 || $pvaIds === []) {
+            return [];
+        }
+
+        // Verify supplier belongs to account
+        $supplierOwned = DB::table('suppliers')
+            ->where('id', $supplierId)
+            ->where('account_id', $accountId)
+            ->whereNull('deleted_at')
+            ->exists();
+        if (!$supplierOwned) {
+            return [];
+        }
+
+        // 1. Current catalog prices from supplier_pva
+        $catalogPrices = DB::table('supplier_pva as sp')
+            ->join('suppliers as s', 's.id', '=', 'sp.supplier_id')
+            ->where('sp.supplier_id', $supplierId)
+            ->where('s.account_id', $accountId)
+            ->whereIn('sp.product_variation_attribute_id', $pvaIds)
+            ->pluck('sp.price', 'sp.product_variation_attribute_id');
+
+        // 2. Latest validated receipt line per PVA for this supplier
+        $latestReceiptsRows = DB::table('supplier_order_pva as sop')
+            ->join('supplier_receipts as sr', 'sr.id', '=', 'sop.supplier_receipt_id')
+            ->join('account_user as au', 'au.id', '=', 'sr.account_user_id')
+            ->where('au.account_id', $accountId)
+            ->where('sr.supplier_id', $supplierId)
+            ->where('sr.statut', '>=', SupplierReceipt::STATUS_VALIDATED)
+            ->whereNull('sr.deleted_at')
+            ->whereNull('sop.deleted_at')
+            ->whereNull('sop.supplier_order_id')
+            ->whereIn('sop.product_variation_attribute_id', $pvaIds)
+            ->where('sop.price', '>', 0)
+            ->where('sop.quantity', '>', 0)
+            ->orderByDesc('sr.created_at')
+            ->orderByDesc('sr.id')
+            ->orderByDesc('sop.id')
+            ->select(
+                'sop.product_variation_attribute_id as pva_id',
+                'sop.price',
+                'sr.created_at',
+                'sr.code'
+            )
+            ->get();
+
+        $lastReceiptByPva = [];
+        foreach ($latestReceiptsRows as $row) {
+            $pid = (int) $row->pva_id;
+            if (!isset($lastReceiptByPva[$pid])) {
+                $lastReceiptByPva[$pid] = $row;
+            }
+        }
+
+        // 3. Target PO unit price if provided
+        $poPriceByPva = [];
+        $poCode = null;
+        if ($targetOrderId !== null && $targetOrderId > 0) {
+            $order = SupplierOrder::where('id', $targetOrderId)
+                ->where('supplier_id', $supplierId)
+                ->whereHas('accountUser', fn ($q) => $q->where('account_id', $accountId))
+                ->first();
+            if ($order) {
+                $poCode = $order->code;
+                $poPriceByPva = DB::table('supplier_order_pva')
+                    ->where('supplier_order_id', $order->id)
+                    ->whereNull('supplier_receipt_id')
+                    ->whereNull('deleted_at')
+                    ->whereIn('product_variation_attribute_id', $pvaIds)
+                    ->pluck('price', 'product_variation_attribute_id')
+                    ->all();
+            }
+        }
+
+        // 4. Price history records
+        $historyRows = SupplierPvaPriceHistory::where('account_id', $accountId)
+            ->where('supplier_id', $supplierId)
+            ->whereIn('product_variation_attribute_id', $pvaIds)
+            ->orderByDesc('created_at')
+            ->orderByDesc('id')
+            ->get()
+            ->groupBy('product_variation_attribute_id');
+
+        $result = [];
+        foreach ($pvaIds as $pvaId) {
+            $catalogPrice = isset($catalogPrices[$pvaId]) ? round((float) $catalogPrices[$pvaId], 4) : null;
+            $lastRcpt = $lastReceiptByPva[$pvaId] ?? null;
+            $lastReceiptPrice = $lastRcpt ? round((float) $lastRcpt->price, 4) : null;
+            $poUnitPrice = isset($poPriceByPva[$pvaId]) ? round((float) $poPriceByPva[$pvaId], 4) : null;
+
+            $refPrice = ($poUnitPrice !== null && $poUnitPrice > 0) ? $poUnitPrice : $lastReceiptPrice;
+            $driftVsCatalog = ($refPrice !== null && $refPrice > 0 && $catalogPrice !== null && $catalogPrice > 0)
+                ? round((($refPrice - $catalogPrice) / $catalogPrice) * 100, 2)
+                : null;
+            $driftVsLastReceipt = ($poUnitPrice !== null && $poUnitPrice > 0 && $lastReceiptPrice !== null && $lastReceiptPrice > 0)
+                ? round((($poUnitPrice - $lastReceiptPrice) / $lastReceiptPrice) * 100, 2)
+                : null;
+
+            $history = ($historyRows->get($pvaId) ?? collect())
+                ->take(20)
+                ->map(fn (SupplierPvaPriceHistory $h) => [
+                    'id' => (int) $h->id,
+                    'previous_price' => $h->previous_price !== null ? (float) $h->previous_price : null,
+                    'new_price' => (float) $h->new_price,
+                    'change_pct' => $h->change_pct !== null ? (float) $h->change_pct : null,
+                    'source_type' => $h->source_type,
+                    'source_id' => $h->source_id !== null ? (int) $h->source_id : null,
+                    'notes' => $h->notes,
+                    'created_at' => $h->created_at?->toIso8601String(),
+                ])
+                ->values()
+                ->all();
+
+            $result[$pvaId] = [
+                'pva_id' => $pvaId,
+                'catalog_price' => $catalogPrice,
+                'last_receipt_price' => $lastReceiptPrice,
+                'last_receipt_date' => $lastRcpt?->created_at ? (string) $lastRcpt->created_at : null,
+                'last_receipt_code' => $lastRcpt?->code ?? null,
+                'po_unit_price' => $poUnitPrice,
+                'po_code' => $poCode,
+                'drift_vs_catalog_pct' => $driftVsCatalog,
+                'drift_vs_last_receipt_pct' => $driftVsLastReceipt,
+                'history' => $history,
+            ];
+        }
+
+        return $result;
     }
 
     /**

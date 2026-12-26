@@ -262,11 +262,32 @@ class CatalogOverviewService
             ->selectRaw('LOWER(TRIM(t.title)) as k, COUNT(DISTINCT t.id) as c')
             ->groupBy('k')->havingRaw('COUNT(DISTINCT t.id) > 1')->count();
 
+        $missingProductSkuCount = $this->ownedProducts($accountId)
+            ->where(fn ($q) => $q->whereNull('p.reference')->orWhereRaw("TRIM(p.reference) = ''"))
+            ->count();
+
+        $missingVariationSkuCount = DB::table('product_variation_attribute as pva')
+            ->join('products as p', 'p.id', '=', 'pva.product_id')
+            ->whereNull('pva.deleted_at')
+            ->whereNull('p.deleted_at')
+            ->whereIn('p.id', fn ($q) => $q->select('product_id')->from('account_product')->where('account_id', $accountId))
+            ->where(fn ($q) => $q->whereNull('pva.code')->orWhereRaw("TRIM(pva.code) = ''"))
+            ->count();
+
+        $missingThresholdCount = $this->ownedProducts($accountId)
+            ->where(fn ($q) => $q->whereNull('p.low_stock_threshold')->orWhere('p.low_stock_threshold', '<=', 0))
+            ->count();
+
+        $anomaliesCount = count($this->priceMarginAnomalies($accountId));
+
         return [
-            'without_brand'        => $withoutBrand,
-            'without_category'     => $withoutCategory,
-            'without_cost_price'   => $withoutCost,
-            'duplicate_categories' => $duplicateCategories,
+            'without_brand'               => $withoutBrand,
+            'without_category'            => $withoutCategory,
+            'without_cost_price'          => $withoutCost,
+            'duplicate_categories'        => $duplicateCategories,
+            'missing_sku'                 => $missingProductSkuCount + $missingVariationSkuCount,
+            'missing_low_stock_threshold' => $missingThresholdCount,
+            'price_margin_anomalies'      => $anomaliesCount,
         ];
     }
 
@@ -284,7 +305,36 @@ class CatalogOverviewService
             ->from('taxonomy_product as tp')->join('account_product as ap', 'ap.id', '=', 'tp.account_product_id')
             ->whereColumn('ap.product_id', 'p.id')->where('ap.account_id', $accountId)->whereNull('tp.deleted_at')));
 
-        $withoutCost = $titles($this->ownedProducts($accountId)->whereRaw('NOT ' . self::PRODUCT_HAS_COST));
+        $withoutCostRows = $this->ownedProducts($accountId)
+            ->whereRaw('NOT ' . self::PRODUCT_HAS_COST)
+            ->orderBy('p.title')
+            ->get(['p.id', 'p.title']);
+
+        $withoutCostIds = $withoutCostRows->pluck('id')->all();
+        $suggestedCosts = [];
+        if ($withoutCostIds !== []) {
+            $suggestedCosts = DB::table('product_variation_attribute as pva')
+                ->leftJoin('supplier_pva as sp', function ($j) use ($accountId) {
+                    $j->on('sp.product_variation_attribute_id', '=', 'pva.id')
+                        ->where('sp.statut', 1)
+                        ->where('sp.price', '>', 0)
+                        ->whereIn('sp.supplier_id', fn ($sub) => $sub->select('id')->from('suppliers')->where('account_id', $accountId)->whereNull('deleted_at'));
+                })
+                ->whereIn('pva.product_id', $withoutCostIds)
+                ->whereNull('pva.deleted_at')
+                ->groupBy('pva.product_id')
+                ->selectRaw('pva.product_id, AVG(NULLIF(COALESCE(NULLIF(pva.wac_cost, 0), sp.price), 0)) as suggested_cost')
+                ->pluck('suggested_cost', 'product_id')
+                ->all();
+        }
+
+        $withoutCost = $withoutCostRows->map(fn ($p) => [
+            'id' => (int) $p->id,
+            'title' => $p->title,
+            'suggested_cost' => isset($suggestedCosts[$p->id]) && (float) $suggestedCosts[$p->id] > 0
+                ? round((float) $suggestedCosts[$p->id], 2)
+                : null,
+        ])->all();
 
         $stock = $this->stockByProduct($accountId);
         $negative = $this->ownedProducts($accountId)->whereIn('p.id', $stock->filter(fn ($q) => $q < 0)->keys())
@@ -305,13 +355,129 @@ class CatalogOverviewService
             ->map(fn ($group) => $group->map(fn ($c) => ['id' => $c->id, 'title' => $c->title, 'products' => (int) $c->products])->values())
             ->values();
 
+        // Missing SKUs (flat array combining products & variations)
+        $missingSku = [];
+        $missingProductSkus = $this->ownedProducts($accountId)
+            ->where(fn ($q) => $q->whereNull('p.reference')->orWhereRaw("TRIM(p.reference) = ''"))
+            ->orderBy('p.title')
+            ->get(['p.id', 'p.title', 'p.reference']);
+
+        foreach ($missingProductSkus as $p) {
+            $missingSku[] = [
+                'type' => 'product',
+                'product_id' => (int) $p->id,
+                'pva_id' => null,
+                'title' => $p->title,
+                'variation' => null,
+                'current_sku' => $p->reference,
+            ];
+        }
+
+        $label = "(SELECT GROUP_CONCAT(CONCAT(ta.title, ': ', a.title) ORDER BY ta.title SEPARATOR ' / ')
+            FROM variation_attributes va JOIN attributes a ON a.id = va.attribute_id
+            JOIN type_attributes ta ON ta.id = a.types_attribute_id
+            WHERE va.variation_attribute_id = pva.variation_attribute_id)";
+
+        $missingVarSkus = DB::table('product_variation_attribute as pva')
+            ->join('products as p', 'p.id', '=', 'pva.product_id')
+            ->whereNull('pva.deleted_at')
+            ->whereNull('p.deleted_at')
+            ->whereIn('p.id', fn ($q) => $q->select('product_id')->from('account_product')->where('account_id', $accountId))
+            ->where(fn ($q) => $q->whereNull('pva.code')->orWhereRaw("TRIM(pva.code) = ''"))
+            ->orderBy('p.title')
+            ->orderBy('pva.id')
+            ->selectRaw("pva.id as pva_id, pva.product_id, p.title, pva.code as current_sku, {$label} as variation")
+            ->get();
+
+        foreach ($missingVarSkus as $v) {
+            $missingSku[] = [
+                'type' => 'variation',
+                'product_id' => (int) $v->product_id,
+                'pva_id' => (int) $v->pva_id,
+                'title' => $v->title,
+                'variation' => $v->variation,
+                'current_sku' => $v->current_sku,
+            ];
+        }
+
+        $missingThreshold = $this->ownedProducts($accountId)
+            ->where(fn ($q) => $q->whereNull('p.low_stock_threshold')->orWhere('p.low_stock_threshold', '<=', 0))
+            ->orderBy('p.title')
+            ->get(['p.id', 'p.title', 'p.low_stock_threshold'])
+            ->map(fn ($p) => [
+                'id' => (int) $p->id,
+                'title' => $p->title,
+                'low_stock_threshold' => $p->low_stock_threshold !== null ? (int) $p->low_stock_threshold : null,
+            ])
+            ->all();
+
+        $priceMarginAnomalies = $this->priceMarginAnomalies($accountId);
+
         return [
-            'without_brand'        => $withoutBrand,
-            'without_category'     => $withoutCategory,
-            'without_cost_price'   => $withoutCost,
-            'negative_stock'       => $negative,
-            'duplicate_categories' => $duplicates,
+            'without_brand'               => $withoutBrand,
+            'without_category'            => $withoutCategory,
+            'without_cost_price'          => $withoutCost,
+            'negative_stock'              => $negative,
+            'duplicate_categories'        => $duplicates,
+            'missing_sku'                 => $missingSku,
+            'missing_low_stock_threshold' => $missingThreshold,
+            'price_margin_anomalies'      => $priceMarginAnomalies,
         ];
+    }
+
+    /**
+     * Detect pricing and margin anomalies across owned products:
+     * - missing/zero retail base offer price
+     * - retail price below cost price (negative margin)
+     * - compare_at_price below retail price (invalid strikethrough)
+     *
+     * @return array<int, array{id: int, title: string, price: float|null, cost_price: float|null, compare_at_price: float|null, reasons: string[]}>
+     */
+    private function priceMarginAnomalies(int $accountId): array
+    {
+        $rows = $this->ownedProducts($accountId)
+            ->orderBy('p.title')
+            ->selectRaw(
+                "p.id, p.title, p.cost_price, p.compare_at_price,
+                (SELECT MAX(o.price) FROM offerables ofr
+                    JOIN offers o ON o.id = ofr.offer_id
+                    WHERE ofr.offerable_type = 'App\\\\Models\\\\Product' AND ofr.offerable_id = p.id
+                    AND ofr.deleted_at IS NULL AND o.deleted_at IS NULL
+                    AND o.account_id = ? AND o.offer_type_id = 1 AND o.statut = 1) as price",
+                [$accountId]
+            )
+            ->get();
+
+        $anomalies = [];
+        foreach ($rows as $row) {
+            $price = $row->price !== null ? (float) $row->price : null;
+            $cost = $row->cost_price !== null ? (float) $row->cost_price : null;
+            $compareAt = $row->compare_at_price !== null ? (float) $row->compare_at_price : null;
+
+            $reasons = [];
+            if ($price === null || $price <= 0) {
+                $reasons[] = 'missing_price';
+            }
+            if ($cost !== null && $cost > 0 && $price !== null && $price > 0 && $price < $cost) {
+                $reasons[] = 'below_cost';
+            }
+            if ($compareAt !== null && $compareAt > 0 && $price !== null && $price > 0 && $compareAt < $price) {
+                $reasons[] = 'invalid_compare_at';
+            }
+
+            if ($reasons !== []) {
+                $anomalies[] = [
+                    'id' => (int) $row->id,
+                    'title' => $row->title,
+                    'price' => $price !== null ? round($price, 2) : null,
+                    'cost_price' => $cost !== null ? round($cost, 2) : null,
+                    'compare_at_price' => $compareAt !== null ? round($compareAt, 2) : null,
+                    'reasons' => $reasons,
+                ];
+            }
+        }
+
+        return $anomalies;
     }
 
     // endregion

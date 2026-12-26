@@ -223,7 +223,9 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
     Route::resource('type_offers', OfferTypeController::class);
     Route::resource('type_products', ProductTypeController::class);
     Route::resource('pva_packs', PVAPackController::class);
+    Route::get('supplier_orders/{id}/receive-prefill', [SupplierOrderController::class, 'receivePrefill']);
     Route::post('supplier_orders/{id}/close-remaining', [SupplierOrderController::class, 'closeRemaining']);
+    Route::get('supplier_receipts/price-history', [SupplierReceiptController::class, 'priceHistory']);
     Route::get('supplier_receipts/pending-items', [SupplierReceiptController::class, 'pendingItems']);
     Route::post('supplier_receipts/{id}/validate', [SupplierReceiptController::class, 'validateReceiptAction']);
     Route::post('supplier_receipts/{id}/unvalidate', [SupplierReceiptController::class, 'unvalidateReceiptAction']);
@@ -406,6 +408,8 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
     Route::prefix('catalog-tools')->group(function () {
         Route::get('inventory-settings', [CatalogToolsController::class, 'inventorySettings']);
         Route::put('inventory-settings', [CatalogToolsController::class, 'updateInventorySettings']);
+        Route::get('picker', [CatalogToolsController::class, 'picker']);
+        Route::post('hygiene/fix', [CatalogToolsController::class, 'hygieneFix']);
         Route::get('stock-alerts', [CatalogToolsController::class, 'stockAlerts']);
         Route::get('stock-reconciliation', [CatalogToolsController::class, 'stockReconciliation']);
         Route::post('stock-adjust', [CatalogToolsController::class, 'stockAdjust']);

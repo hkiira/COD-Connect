@@ -633,6 +633,131 @@ class SupplierOrderController extends Controller
     }
 
     /**
+     * Prefill a new Bon de Réception directly from an open SupplierOrder.
+     * GET api/supplier_orders/{id}/receive-prefill
+     */
+    public function receivePrefill($id, SupplierProcurementService $procurementService)
+    {
+        $order = $this->findOwnedOrder($id);
+        if (! $order) {
+            return response()->json([
+                'statut' => 0,
+                'message' => 'Commande fournisseur introuvable',
+            ], 404);
+        }
+
+        if (! in_array((int) $order->statut, [SupplierOrder::STATUS_PENDING, SupplierOrder::STATUS_PARTIAL], true)) {
+            return response()->json([
+                'statut' => 0,
+                'message' => 'Seules les commandes en attente ou partielles peuvent être réceptionnées.',
+            ], 422);
+        }
+
+        $accountId = (int) getAccountUser()->account_id;
+        $order->load(['supplier', 'warehouse']);
+
+        $lines = SupplierOrderPva::where('supplier_order_id', $order->id)
+            ->whereNull('supplier_receipt_id')
+            ->whereNull('deleted_at')
+            ->with([
+                'productVariationAttribute.product.images',
+                'productVariationAttribute.variationAttribute.childVariationAttributes.attribute.typeAttribute',
+            ])
+            ->orderBy('id', 'asc')
+            ->get();
+
+        $pvaIds = $lines->pluck('product_variation_attribute_id')
+            ->map(fn ($pid) => (int) $pid)
+            ->filter(fn (int $pid) => $pid > 0)
+            ->unique()
+            ->values()
+            ->all();
+
+        $priceIntel = $procurementService->getSupplierPriceHistory(
+            $accountId,
+            (int) $order->supplier_id,
+            $pvaIds,
+            (int) $order->id
+        );
+
+        $items = [];
+        foreach ($lines as $line) {
+            $pva = $line->productVariationAttribute;
+            if (! $pva || ! $pva->product) {
+                continue;
+            }
+            $remaining = max(0, (float) $line->quantity - (float) $line->received_quantity - (float) $line->cancelled_quantity);
+            if ($remaining <= 0) {
+                continue;
+            }
+
+            $product = $pva->product;
+            $pvaId = (int) $pva->id;
+            $firstImage = $product->images ? $product->images->sortByDesc('created_at')->first() : null;
+            $imagePath = $firstImage ? ($firstImage->photo_dir . $firstImage->photo) : null;
+
+            $variations = ($pva->variationAttribute && $pva->variationAttribute->childVariationAttributes)
+                ? $pva->variationAttribute->childVariationAttributes->map(function ($childVariationAttribute) {
+                    if ($childVariationAttribute->attribute && $childVariationAttribute->attribute->typeAttribute) {
+                        return [
+                            'id' => $childVariationAttribute->id,
+                            'type' => $childVariationAttribute->attribute->typeAttribute->title,
+                            'value' => $childVariationAttribute->attribute->title,
+                        ];
+                    }
+                    return null;
+                })->filter()->values()->toArray()
+                : [];
+
+            $variationTitle = collect($variations)
+                ->map(fn ($v) => ! empty($v['type']) ? "{$v['type']}: {$v['value']}" : ($v['value'] ?? ''))
+                ->filter()
+                ->implode(' / ');
+
+            $intel = $priceIntel[$pvaId] ?? [];
+            $poUnitPrice = round((float) $line->price, 4);
+
+            $items[] = [
+                'id' => $pvaId,
+                'product_id' => (int) $product->id,
+                'parent_id' => (int) $product->id,
+                'product_title' => $product->title,
+                'variation_title' => $variationTitle,
+                'expected_quantity' => $remaining,
+                'quantity' => $remaining,
+                'damaged_quantity' => 0,
+                'po_unit_price' => $poUnitPrice,
+                'price' => $poUnitPrice,
+                'catalog_price' => $intel['catalog_price'] ?? null,
+                'last_receipt_price' => $intel['last_receipt_price'] ?? null,
+                'last_receipt_date' => $intel['last_receipt_date'] ?? null,
+                'last_receipt_code' => $intel['last_receipt_code'] ?? null,
+                'price_drift_vs_catalog_pct' => $intel['drift_vs_catalog_pct'] ?? null,
+                'price_drift_vs_last_receipt_pct' => $intel['drift_vs_last_receipt_pct'] ?? null,
+                'price_history' => $intel['history'] ?? [],
+                'pva_code' => $pva->code ?? '',
+                'barcode' => $pva->barcode ?? '',
+                'sku' => $product->reference ?? '',
+                'thumbnail_url' => $imagePath,
+                'attributes' => $variations,
+                'variations' => $variations,
+                'pending_order_qty' => $remaining,
+                'order_codes' => [$order->code],
+            ];
+        }
+
+        return response()->json([
+            'statut' => 1,
+            'data' => [
+                'supplier_order' => $order->only('id', 'code', 'supplier_id', 'warehouse_id', 'shipping_date', 'statut', 'created_at'),
+                'supplier' => $order->supplier,
+                'warehouse' => $order->warehouse,
+                'items' => $items,
+            ],
+        ]);
+    }
+
+    /**
      * Force-close remaining quantities on a SupplierOrder ("Clôturer le reste").
      */
     public function closeRemaining(Request $request, $id, SupplierProcurementService $procurementService)

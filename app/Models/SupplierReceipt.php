@@ -20,6 +20,8 @@ class SupplierReceipt extends Model
         'warehouse_id',
         'account_user_id',
         'mouvement_id',
+        'damaged_mouvement_id',
+        'target_supplier_order_id',
         'created_at',
         'updated_at',
         'statut'
@@ -33,6 +35,16 @@ class SupplierReceipt extends Model
     public function mouvement()
     {
         return $this->belongsTo(Mouvement::class);
+    }
+
+    public function damagedMouvement()
+    {
+        return $this->belongsTo(Mouvement::class, 'damaged_mouvement_id');
+    }
+
+    public function targetSupplierOrder()
+    {
+        return $this->belongsTo(SupplierOrder::class, 'target_supplier_order_id');
     }
 
     public function warehouse()
@@ -63,7 +75,20 @@ class SupplierReceipt extends Model
     public function productVariationAttributes()
     {
         return $this->belongsToMany(ProductVariationAttribute::class, 'supplier_order_pva')
-            ->withPivot(['id', 'quantity', 'hors_commande_quantity', 'price', 'statut', 'supplier_order_id']);
+            ->withPivot([
+                'id',
+                'quantity',
+                'expected_quantity',
+                'damaged_quantity',
+                'hors_commande_quantity',
+                'discrepancy_reason',
+                'discrepancy_note',
+                'po_unit_price',
+                'price_variance_pct',
+                'price',
+                'statut',
+                'supplier_order_id',
+            ]);
     }
 
     public function accountUsers()

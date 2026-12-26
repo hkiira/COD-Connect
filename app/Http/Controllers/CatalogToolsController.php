@@ -9,6 +9,7 @@ use App\Models\SupplierOrderPva;
 use App\Models\SupplierPva;
 use App\Models\Warehouse;
 use App\Http\Controllers\DefaultCodeController;
+use App\Services\CatalogHygieneService;
 use App\Services\CatalogImportExportService;
 use App\Services\CatalogStockService;
 use App\Services\InventorySettingsService;
@@ -284,15 +285,180 @@ class CatalogToolsController extends Controller
 
     // region files
 
-    public function export(): StreamedResponse
+    /**
+     * Paginated account-scoped product picker for Bulk Edit & Export filters.
+     * GET api/catalog-tools/picker
+     */
+    public function picker(Request $request): JsonResponse
+    {
+        $accountId = $this->accountId();
+        $perPage = max(1, min(100, (int) $request->query('per_page', 25)));
+        $page = max(1, (int) $request->query('page', 1));
+
+        $rawIds = $request->query('ids');
+        $ids = [];
+        if (is_array($rawIds)) {
+            $ids = array_map('intval', $rawIds);
+        } elseif (is_string($rawIds) && trim($rawIds) !== '') {
+            $ids = array_map('intval', explode(',', $rawIds));
+        }
+        $cleanIds = array_values(array_unique(array_filter($ids, fn ($id) => $id > 0)));
+
+        $filters = [
+            'ids' => $cleanIds,
+            'search' => $request->query('search'),
+            'status' => $request->query('status'),
+            'brand_id' => $request->query('brand_id'),
+            'category_id' => $request->query('category_id'),
+            'supplier_id' => $request->query('supplier_id'),
+        ];
+
+        $query = DB::table('products as p')
+            ->whereNull('p.deleted_at')
+            ->whereIn('p.id', fn ($q) => $q->select('product_id')->from('account_product')->where('account_id', $accountId));
+
+        $this->files->applyFilters($query, $accountId, $filters);
+
+        $total = (clone $query)->count('p.id');
+
+        $productRows = $query
+            ->orderBy('p.title', 'asc')
+            ->orderBy('p.id', 'asc')
+            ->forPage($page, $perPage)
+            ->selectRaw(
+                "p.id, p.code, p.reference, p.title, p.statut, p.cost_price, p.compare_at_price, p.low_stock_threshold,
+                (SELECT MAX(o.price) FROM offerables ofr
+                    JOIN offers o ON o.id = ofr.offer_id
+                    WHERE ofr.offerable_type = 'App\\\\Models\\\\Product' AND ofr.offerable_id = p.id
+                    AND ofr.deleted_at IS NULL AND o.deleted_at IS NULL
+                    AND o.account_id = ? AND o.offer_type_id = 1 AND o.statut = 1) as price,
+                (SELECT b.title FROM product_brand_source pbs
+                    JOIN brand_source bs ON bs.id = pbs.brand_source_id
+                    JOIN brands b ON b.id = bs.brand_id
+                    WHERE pbs.product_id = p.id AND bs.account_id = ? AND pbs.deleted_at IS NULL AND b.deleted_at IS NULL
+                    LIMIT 1) as brand,
+                (SELECT GROUP_CONCAT(DISTINCT t.title SEPARATOR ' / ') FROM taxonomy_product tp
+                    JOIN account_product ap ON ap.id = tp.account_product_id
+                    JOIN taxonomies t ON t.id = tp.taxonomy_id
+                    WHERE ap.product_id = p.id AND ap.account_id = ? AND tp.deleted_at IS NULL AND t.deleted_at IS NULL) as categories,
+                (SELECT COUNT(*) FROM product_variation_attribute pva
+                    WHERE pva.product_id = p.id AND pva.deleted_at IS NULL) as variations_count,
+                (SELECT COALESCE(SUM(wp.quantity), 0) FROM product_variation_attribute pva
+                    JOIN warehouse_pva wp ON wp.product_variation_attribute_id = pva.id
+                    JOIN warehouses w ON w.id = wp.warehouse_id
+                    WHERE pva.product_id = p.id AND pva.deleted_at IS NULL AND w.account_id = ?
+                    AND w.deleted_at IS NULL AND COALESCE(w.warehouse_nature_id, 1) != 2) as stock",
+                [$accountId, $accountId, $accountId, $accountId]
+            )
+            ->get();
+
+        $productIds = $productRows->pluck('id')->map(fn ($id) => (int) $id)->all();
+        $variationsByProduct = [];
+
+        if ($productIds !== []) {
+            $labelSql = "(SELECT GROUP_CONCAT(CONCAT(ta.title, ': ', a.title) ORDER BY ta.title SEPARATOR ' / ')
+                FROM variation_attributes va JOIN attributes a ON a.id = va.attribute_id
+                JOIN type_attributes ta ON ta.id = a.types_attribute_id
+                WHERE va.variation_attribute_id = pva.variation_attribute_id)";
+
+            $pvaRows = DB::table('product_variation_attribute as pva')
+                ->whereIn('pva.product_id', $productIds)
+                ->whereNull('pva.deleted_at')
+                ->where(function ($q) use ($accountId) {
+                    $q->where('pva.account_id', $accountId)
+                        ->orWhereIn('pva.product_id', fn ($sub) => $sub->select('product_id')->from('account_product')->where('account_id', $accountId));
+                })
+                ->orderBy('pva.product_id', 'asc')
+                ->orderBy('pva.id', 'asc')
+                ->selectRaw(
+                    "pva.id, pva.product_id, pva.code as pva_code, pva.barcode, pva.low_stock_threshold,
+                    {$labelSql} as variation,
+                    (SELECT COALESCE(SUM(wp.quantity), 0) FROM warehouse_pva wp
+                        JOIN warehouses w ON w.id = wp.warehouse_id
+                        WHERE wp.product_variation_attribute_id = pva.id AND w.account_id = ?
+                        AND w.deleted_at IS NULL AND COALESCE(w.warehouse_nature_id, 1) != 2) as stock,
+                    (SELECT sp.supplier_id FROM supplier_pva sp
+                        JOIN suppliers s ON s.id = sp.supplier_id
+                        WHERE sp.product_variation_attribute_id = pva.id AND s.account_id = ? AND s.deleted_at IS NULL AND sp.statut = 1
+                        ORDER BY sp.id ASC LIMIT 1) as supplier_id,
+                    (SELECT sp.price FROM supplier_pva sp
+                        JOIN suppliers s ON s.id = sp.supplier_id
+                        WHERE sp.product_variation_attribute_id = pva.id AND s.account_id = ? AND s.deleted_at IS NULL AND sp.statut = 1
+                        ORDER BY sp.id ASC LIMIT 1) as supplier_price",
+                    [$accountId, $accountId, $accountId]
+                )
+                ->get();
+
+            foreach ($pvaRows as $v) {
+                $variationsByProduct[(int) $v->product_id][] = [
+                    'id' => (int) $v->id,
+                    'pva_id' => (int) $v->id,
+                    'pva_code' => $v->pva_code,
+                    'barcode' => $v->barcode,
+                    'variation' => $v->variation,
+                    'low_stock_threshold' => $v->low_stock_threshold !== null ? (int) $v->low_stock_threshold : null,
+                    'stock' => (float) $v->stock,
+                    'supplier_id' => $v->supplier_id !== null ? (int) $v->supplier_id : null,
+                    'supplier_price' => $v->supplier_price !== null ? (float) $v->supplier_price : null,
+                ];
+            }
+        }
+
+        $rows = $productRows->map(fn ($r) => [
+            'id' => (int) $r->id,
+            'code' => $r->code,
+            'reference' => $r->reference,
+            'title' => $r->title,
+            'status' => (int) $r->statut,
+            'price' => $r->price !== null ? (float) $r->price : null,
+            'compare_at_price' => $r->compare_at_price !== null ? (float) $r->compare_at_price : null,
+            'cost_price' => $r->cost_price !== null ? (float) $r->cost_price : null,
+            'low_stock_threshold' => $r->low_stock_threshold !== null ? (int) $r->low_stock_threshold : null,
+            'brand' => $r->brand,
+            'categories' => $r->categories,
+            'variations_count' => (int) $r->variations_count,
+            'variations' => $variationsByProduct[(int) $r->id] ?? [],
+            'stock' => (float) $r->stock,
+        ]);
+
+        return response()->json([
+            'status' => 'success',
+            'data' => $rows,
+            'meta' => [
+                'total' => $total,
+                'per_page' => $perPage,
+                'current_page' => $page,
+                'last_page' => max(1, (int) ceil($total / $perPage)),
+            ],
+        ]);
+    }
+
+    public function export(Request $request): StreamedResponse
     {
         $accountId = $this->accountId();
         $filename = 'catalog-' . now()->format('Ymd-His') . '.csv';
 
-        return response()->streamDownload(function () use ($accountId) {
+        $rawIds = $request->query('ids');
+        $ids = [];
+        if (is_array($rawIds)) {
+            $ids = array_map('intval', $rawIds);
+        } elseif (is_string($rawIds) && trim($rawIds) !== '') {
+            $ids = array_map('intval', explode(',', $rawIds));
+        }
+
+        $filters = [
+            'ids' => array_values(array_unique(array_filter($ids, fn ($id) => $id > 0))),
+            'status' => $request->query('status'),
+            'search' => $request->query('search'),
+            'brand_id' => $request->query('brand_id'),
+            'category_id' => $request->query('category_id'),
+            'supplier_id' => $request->query('supplier_id'),
+        ];
+
+        return response()->streamDownload(function () use ($accountId, $filters) {
             $out = fopen('php://output', 'w');
             fwrite($out, "\xEF\xBB\xBF"); // UTF-8 BOM so Excel reads accents correctly
-            foreach ($this->files->export($accountId) as $row) {
+            foreach ($this->files->export($accountId, $filters) as $row) {
                 fputcsv($out, $row, CatalogImportExportService::DELIMITER);
             }
             fclose($out);
@@ -312,33 +478,98 @@ class CatalogToolsController extends Controller
     public function bulkUpdate(Request $request): JsonResponse
     {
         $data = $request->validate([
-            'ids'                      => ['required', 'array', 'min:1', 'max:500'],
-            'ids.*'                    => ['integer'],
-            'fields'                   => ['required', 'array', 'min:1'],
-            'fields.status'            => ['sometimes'],
-            'fields.cost_price'        => ['sometimes'],
-            'fields.low_stock_threshold' => ['sometimes'],
+            'ids'                            => ['nullable', 'array', 'max:500', 'required_without:pva_ids'],
+            'ids.*'                          => ['integer'],
+            'pva_ids'                        => ['nullable', 'array', 'max:500', 'required_without:ids'],
+            'pva_ids.*'                      => ['integer'],
+            'fields'                         => ['required', 'array', 'min:1'],
+            'fields.status'                  => ['sometimes'],
+            'fields.price'                   => ['sometimes'],
+            'fields.compare_at_price'        => ['sometimes'],
+            'fields.cost_price'              => ['sometimes'],
+            'fields.low_stock_threshold'     => ['sometimes'],
+            'fields.category_id'             => ['sometimes'],
+            'fields.brand_id'                => ['sometimes'],
+            'fields.supplier_id'             => ['sometimes'],
+            'fields.supplier_price'          => ['sometimes'],
+            'fields.pva_code'                => ['sometimes'],
+            'fields.barcode'                 => ['sometimes'],
+            'fields.pva_low_stock_threshold' => ['sometimes'],
         ]);
 
-        $result = $this->files->previewBulk($this->accountId(), $data['ids'], $data['fields']);
+        $result = $this->files->previewBulk(
+            $this->accountId(),
+            $data['ids'] ?? [],
+            $data['fields'],
+            $data['pva_ids'] ?? []
+        );
 
         return $this->respond($request, $result);
+    }
+
+    /**
+     * 1-click catalog hygiene fixes.
+     * POST api/catalog-tools/hygiene/fix
+     */
+    public function hygieneFix(Request $request, CatalogHygieneService $hygiene): JsonResponse
+    {
+        $data = $request->validate([
+            'action' => [
+                'required',
+                'string',
+                'in:generate_missing_skus,fill_missing_cost,apply_low_stock_threshold,fix_price_margin_anomaly,assign_brand,assign_category,merge_duplicate_categories',
+            ],
+            'product_id'               => ['sometimes', 'nullable', 'integer'],
+            'product_ids'              => ['sometimes', 'array'],
+            'product_ids.*'            => ['integer'],
+            'pva_ids'                  => ['sometimes', 'array'],
+            'pva_ids.*'                => ['integer'],
+            'cost_mode'                => ['sometimes', 'string', 'in:from_supplier,explicit'],
+            'cost_price'               => ['sometimes', 'nullable', 'numeric', 'min:0'],
+            'price'                    => ['sometimes', 'nullable', 'numeric', 'min:0'],
+            'compare_at_price'         => ['sometimes', 'nullable', 'numeric', 'min:0'],
+            'clear_invalid_compare_at' => ['sometimes', 'boolean'],
+            'low_stock_threshold'      => ['sometimes', 'nullable', 'integer', 'min:1'],
+            'brand_id'                 => ['sometimes', 'integer'],
+            'taxonomy_id'              => ['sometimes', 'integer'],
+            'target_taxonomy_id'       => ['sometimes', 'integer'],
+            'source_taxonomy_ids'      => ['sometimes', 'array'],
+            'source_taxonomy_ids.*'    => ['integer'],
+        ]);
+
+        $result = $hygiene->fix($this->accountId(), $data['action'], $data, getAccountUser()->id);
+
+        return response()->json([
+            'status' => 'success',
+            'data' => $result,
+        ]);
     }
 
     private function respond(Request $request, array $result): JsonResponse
     {
         $committed = false;
-        $updated = 0;
+        $updatedProducts = 0;
+        $updatedVariations = 0;
 
         if ($request->boolean('commit')) {
             if ($result['errors'] !== []) {
                 return response()->json(['status' => 'error', 'message' => 'Fix the errors before confirming.', 'data' => $result + ['committed' => false]], 422);
             }
-            $updated = $this->files->apply($this->accountId(), $result['changes']);
+            $this->files->apply($this->accountId(), $result['changes'], getAccountUser()->id);
+            $stats = $this->files->getLastApplyStats();
+            $updatedProducts = $stats['updated_products'];
+            $updatedVariations = $stats['updated_variations'];
             $committed = true;
         }
 
-        return response()->json(['status' => 'success', 'data' => $result + ['committed' => $committed, 'updated_products' => $updated]]);
+        return response()->json([
+            'status' => 'success',
+            'data' => $result + [
+                'committed' => $committed,
+                'updated_products' => $updatedProducts,
+                'updated_variations' => $updatedVariations,
+            ],
+        ]);
     }
 
     // endregion

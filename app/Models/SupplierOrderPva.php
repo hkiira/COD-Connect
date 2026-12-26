@@ -16,16 +16,29 @@ class SupplierOrderPva extends Model
         'product_variation_attribute_id',
         'receipt_id',
         'quantity',
+        'expected_quantity',
+        'damaged_quantity',
         'received_quantity',
         'cancelled_quantity',
         'hors_commande_quantity',
+        'discrepancy_reason',
+        'discrepancy_note',
         'price',
+        'po_unit_price',
+        'price_variance_pct',
         'account_user_id',
         'sop_type_id',
         'statut',
         'wac_before',
         'wac_after',
         'stock_before_wac',
+    ];
+
+    protected $casts = [
+        'expected_quantity' => 'float',
+        'damaged_quantity' => 'float',
+        'po_unit_price' => 'decimal:4',
+        'price_variance_pct' => 'decimal:2',
     ];
 
     public function supplierOrder()
