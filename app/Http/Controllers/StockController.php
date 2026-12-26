@@ -9,6 +9,7 @@ use App\Http\Resources\ProductInventoryResource;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use App\Services\AccessPermissionService;
+use App\Services\InventorySettingsService;
 
 class StockController extends Controller
 {
@@ -51,11 +52,14 @@ class StockController extends Controller
         // Status Filter
         if ($request->filled('status') && $request->input('status') !== 'All') {
             $status = $request->input('status');
-            $defaultThreshold = (int) config('inventory.default_low_stock_threshold', 10);
+            $accountId = Auth::check() ? (int) getAccountUser()->account_id : 0;
+            $defaultThreshold = $accountId > 0
+                ? app(InventorySettingsService::class)->forAccount($accountId)['default_low_stock_threshold']
+                : (int) config('inventory.default_low_stock_threshold', 10);
 
             $query->whereHas('productVariationAttributes', function ($q) use ($status, $defaultThreshold) {
                 $sumSql = '(SELECT COALESCE(SUM(quantity), 0) FROM warehouse_pva WHERE warehouse_pva.product_variation_attribute_id = product_variation_attribute.id AND warehouse_pva.statut = 1)';
-                $thresholdSql = 'COALESCE(NULLIF(products.low_stock_threshold, 0), ?)';
+                $thresholdSql = 'COALESCE(NULLIF(product_variation_attribute.low_stock_threshold, 0), NULLIF(products.low_stock_threshold, 0), ?)';
 
                 if ($status === 'Negative Stock') {
                     $q->whereRaw("{$sumSql} < 0");

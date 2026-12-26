@@ -15,7 +15,10 @@ use App\Models\Account;
 use App\Models\Pickup;
 use App\Models\Warehouse;
 use App\Models\User;
+use App\Services\StockMovementService;
+use App\Support\StockGuard;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
 
 class ExitslipController extends Controller
@@ -293,12 +296,6 @@ class ExitslipController extends Controller
                     if (!$warehouseId) {
                         $fail("Warehouse ID not found");
                     }
-                    $resolvedWarehouseId = app(\App\Services\StockMovementService::class)->resolveOperationalWarehouseId((int) $warehouseId);
-                    $lineIndex = explode('.', $attribute)[1] ?? null;
-                    $quantity = (float) ($payload['productVariationAttributes'][$lineIndex]['quantity'] ?? 0);
-                    if ($message = \App\Support\StockGuard::insufficient($resolvedWarehouseId, (int) $value, $quantity)) {
-                        $fail($message);
-                    }
                 },
             ],
             'productVariationAttributes.*.quantity' => 'required|numeric',
@@ -313,76 +310,115 @@ class ExitslipController extends Controller
             ]);
         }
 
-        // Step 4: Prepare mouvement header fields.
-        $payload['account_user_id'] = getAccountUser()->id;
-        $account_id = getAccountUser()->account_id;
-        $payload['code'] = DefaultCodeController::getAccountCode('Exitslip', $account_id);
-        $payload['mouvement_type_id'] = 6;
-        $payload['from_warehouse'] = app(\App\Services\StockMovementService::class)->resolveOperationalWarehouseId((int) $payload['from_warehouse'], (int) $account_id);
+        // Step 4: Execute exitslip creation + stock guard + stock movement atomically.
+        $overrideOptions = [
+            'force_negative_stock' => !empty($payload['force_negative_stock']),
+            'override_reason' => $payload['override_reason'] ?? null,
+            'account_user' => getAccountUser(),
+        ];
 
-        // Step 5: Create exitslip header record.
-        $exitslipData = collect($payload)->only('code', 'mouvement_type_id', 'from_warehouse', 'to_warehouse', 'description', 'statut', 'account_user_id');
-        $exitslip = Mouvement::create($exitslipData->all());
+        return DB::transaction(function () use ($payload, $overrideOptions) {
+            $movementService = app(StockMovementService::class);
+            $account_id = (int) getAccountUser()->account_id;
+            $accountUserId = getAccountUser()->id;
+            $payload['account_user_id'] = $accountUserId;
+            $payload['code'] = DefaultCodeController::getAccountCode('Exitslip', $account_id);
+            $payload['mouvement_type_id'] = 6;
+            $payload['from_warehouse'] = $movementService->resolveOperationalWarehouseId((int) $payload['from_warehouse'], $account_id);
 
-        // Step 6: If there are no lines, return header directly.
-        if (!isset($payload['productVariationAttributes'])) {
-            return $exitslip;
-        }
+            $exitslipData = collect($payload)->only('code', 'mouvement_type_id', 'from_warehouse', 'to_warehouse', 'description', 'statut', 'account_user_id');
+            $exitslip = Mouvement::create($exitslipData->all());
 
-        // Step 7: Snapshot inventory before stock movement when exitslip is active.
-        if ($exitslip->statut == 1) {
-            $inventoryAfter = [[
-                "mouvement_id" => $exitslip->id,
-                "inventory_type_id" => 2,
-                "warehouse_id" => $exitslip->from_warehouse,
-                "productVariationAttributes" => collect($payload['productVariationAttributes'])->pluck('id')->toArray(),
-            ]];
-            InventoryController::store(new Request($inventoryAfter));
-        }
-
-        // Step 8: Create each mouvement line, apply stock movement, and link order lines.
-        foreach ($payload['productVariationAttributes'] as $pvaData) {
-            $newSop = MouvementPva::create([
-                'product_variation_attribute_id' => $pvaData['id'],
-                'mouvement_id' => $exitslip->id,
-                'quantity' => $pvaData['quantity'],
-                'price' => isset($pvaData['price']) ? $pvaData['price'] : 0,
-                'account_user_id' => getAccountUser()->id,
-                'created_at' => now(),
-                'updated_at' => now(),
-            ]);
-
-            // Move stock immediately for active exitslips.
-            if ($exitslip->statut == 1) {
-                WarehouseController::mouve($newSop, $exitslip);
+            if (!isset($payload['productVariationAttributes'])) {
+                return $exitslip;
             }
 
-            // Link created mouvement line with related order pivot rows when provided.
-            $orders = [];
-            if (isset($pvaData['orders']) && is_array($pvaData['orders'])) {
-                foreach ($pvaData['orders'] as $order) {
-                    $orders[$order]['created_at'] = now();
-                    $orders[$order]['updated_at'] = now();
+            // Batched StockGuard check BEFORE mutating lines
+            $shortages = [];
+            if ((int) $exitslip->statut === 1) {
+                $demandsByPva = [];
+                foreach ($payload['productVariationAttributes'] as $pvaData) {
+                    $pid = (int) $pvaData['id'];
+                    $qty = (float) $pvaData['quantity'];
+                    if ($pid > 0 && $qty > 0) {
+                        $demandsByPva[$pid] = ($demandsByPva[$pid] ?? 0.0) + $qty;
+                    }
+                }
+                ksort($demandsByPva);
+                $shortages = StockGuard::checkOrFail((int) $exitslip->from_warehouse, $demandsByPva, array_merge($overrideOptions, [
+                    'account_id' => $account_id,
+                ]));
+            }
+
+            if ($exitslip->statut == 1) {
+                $inventoryAfter = [[
+                    "mouvement_id" => $exitslip->id,
+                    "inventory_type_id" => 2,
+                    "warehouse_id" => $exitslip->from_warehouse,
+                    "productVariationAttributes" => collect($payload['productVariationAttributes'])->pluck('id')->toArray(),
+                ]];
+                InventoryController::store(new Request($inventoryAfter));
+            }
+
+            foreach ($payload['productVariationAttributes'] as $pvaData) {
+                $newSop = MouvementPva::create([
+                    'product_variation_attribute_id' => $pvaData['id'],
+                    'mouvement_id' => $exitslip->id,
+                    'quantity' => $pvaData['quantity'],
+                    'price' => isset($pvaData['price']) ? $pvaData['price'] : 0,
+                    'account_user_id' => $accountUserId,
+                    'created_at' => now(),
+                    'updated_at' => now(),
+                ]);
+
+                if ($exitslip->statut == 1) {
+                    $movementService->mouve($newSop, $exitslip, array_merge($overrideOptions, [
+                        'account_id' => $account_id,
+                        'skip_guard' => true,
+                    ]));
+                }
+
+                $orders = [];
+                if (isset($pvaData['orders']) && is_array($pvaData['orders'])) {
+                    foreach ($pvaData['orders'] as $order) {
+                        $orders[$order]['created_at'] = now();
+                        $orders[$order]['updated_at'] = now();
+                    }
+                }
+                if (!empty($orders)) {
+                    $newSop->orderPvas()->syncWithoutDetaching($orders);
                 }
             }
-            if (!empty($orders)) {
-                $newSop->orderPvas()->syncWithoutDetaching($orders);
+
+            foreach ($shortages as $s) {
+                $newQty = (float) $s['available'] - (float) $s['requested'];
+                if ($newQty < 0) {
+                    $movementService->logNegativeStockOverride(
+                        $account_id,
+                        (int) $s['warehouse_id'],
+                        (int) $s['pva_id'],
+                        (float) $s['available'],
+                        $newQty,
+                        (string) ($overrideOptions['override_reason'] ?? ''),
+                        $accountUserId ? (int) $accountUserId : null,
+                        Mouvement::class,
+                        (int) $exitslip->id
+                    );
+                }
             }
-        }
 
-        // Step 9: Snapshot inventory after stock movement when exitslip is active.
-        if ($exitslip->statut == 1) {
-            $inventoryBefore = [[
-                "mouvement_id" => $exitslip->id,
-                "inventory_type_id" => 3,
-                "warehouse_id" => $exitslip->from_warehouse,
-                "productVariationAttributes" => collect($payload['productVariationAttributes'])->pluck('id')->toArray(),
-            ]];
-            InventoryController::store(new Request($inventoryBefore));
-        }
+            if ($exitslip->statut == 1) {
+                $inventoryBefore = [[
+                    "mouvement_id" => $exitslip->id,
+                    "inventory_type_id" => 3,
+                    "warehouse_id" => $exitslip->from_warehouse,
+                    "productVariationAttributes" => collect($payload['productVariationAttributes'])->pluck('id')->toArray(),
+                ]];
+                InventoryController::store(new Request($inventoryBefore));
+            }
 
-        // Step 10: Return newly created exitslip.
-        return $exitslip;
+            return $exitslip;
+        });
     }
 
     /*public function edit(Request $request, $id)
@@ -496,136 +532,138 @@ class ExitslipController extends Controller
             ]);
         }
 
-        // Step 4: Process each exitslip update request independently.
-        $exitslips = collect($payloads)->map(function ($payload) {
-            if (!empty($payload['from_warehouse'])) {
-                $payload['from_warehouse'] = app(\App\Services\StockMovementService::class)->resolveOperationalWarehouseId((int) $payload['from_warehouse']);
-            }
-            // Step 4.1: Update exitslip header fields first.
-            $exitslipData = collect($payload)->only('id', 'to_warehouse', 'from_warehouse', 'description', 'statut');
-            $exitslip = Mouvement::find($exitslipData['id']);
+        // Step 4: Process exitslip updates atomically with rollbackMovementStock + mouve.
+        $exitslips = DB::transaction(function () use ($payloads) {
+            $movementService = app(StockMovementService::class);
+            $accountUser = getAccountUser();
+            $accountId = (int) $accountUser->account_id;
 
-            // Step 4.2: Keep previous movement state to rollback stock safely.
-            $previousStatut = $exitslip->statut;
-            $previousFromWarehouse = $exitslip->from_warehouse;
-            $previousToWarehouse = $exitslip->to_warehouse;
-
-            // Step 4.3: Persist header changes.
-            $exitslip->update($exitslipData->all());
-
-            // Step 4.4: If no lines are provided, return the refreshed exitslip.
-            if (!isset($payload['productVariationAttributes'])) {
-                return Mouvement::find($exitslip->id);
-            }
-
-            // Step 4.5: Read current lines and incoming lines for synchronization.
-            $existingLines = MouvementPva::where(['mouvement_id' => $exitslip->id, 'statut' => 1])->get();
-            $incomingLines = collect($payload['productVariationAttributes']);
-            $incomingPvaIds = $incomingLines->pluck('id')->toArray();
-
-            // Step 4.6: Revert previous stock effect when the previous movement was active.
-            if ($previousStatut == 1) {
-                foreach ($existingLines as $existingLine) {
-                    if ($previousFromWarehouse) {
-                        $fromWarehousePva = WarehousePva::firstOrCreate(
-                            [
-                                'warehouse_id' => $previousFromWarehouse,
-                                'product_variation_attribute_id' => $existingLine->product_variation_attribute_id,
-                            ],
-                            [
-                                'quantity' => 0,
-                                'statut' => 1,
-                            ]
-                        );
-                        $fromWarehousePva->update(['quantity' => $fromWarehousePva->quantity + $existingLine->quantity]);
-                    }
-
-                    if ($previousToWarehouse) {
-                        $toWarehousePva = WarehousePva::firstOrCreate(
-                            [
-                                'warehouse_id' => $previousToWarehouse,
-                                'product_variation_attribute_id' => $existingLine->product_variation_attribute_id,
-                            ],
-                            [
-                                'quantity' => 0,
-                                'statut' => 1,
-                            ]
-                        );
-                        $toWarehousePva->update(['quantity' => $toWarehousePva->quantity - $existingLine->quantity]);
-                    }
+            return collect($payloads)->map(function ($payload) use ($movementService, $accountUser, $accountId) {
+                if (!empty($payload['from_warehouse'])) {
+                    $payload['from_warehouse'] = $movementService->resolveOperationalWarehouseId((int) $payload['from_warehouse'], $accountId);
                 }
-            }
 
-            // Step 4.7: Create inventory snapshot before applying new stock movement.
-            if ($exitslip->statut == 1) {
-                $inventoryAfter = [[
-                    "mouvement_id" => $exitslip->id,
-                    "inventory_type_id" => 2,
-                    "warehouse_id" => $exitslip->from_warehouse,
-                    "productVariationAttributes" => $incomingPvaIds,
-                ]];
-                InventoryController::store(new Request($inventoryAfter));
-            }
+                $overrideOptions = [
+                    'force_negative_stock' => !empty($payload['force_negative_stock']),
+                    'override_reason' => $payload['override_reason'] ?? null,
+                    'account_user' => $accountUser,
+                    'account_id' => $accountId,
+                ];
 
-            // Step 4.8: Remove mouvement lines that no longer exist in the new payload.
-            $lineIdsToDelete = $existingLines
-                ->filter(function ($line) use ($incomingPvaIds) {
-                    return !in_array($line->product_variation_attribute_id, $incomingPvaIds);
-                })
-                ->pluck('id');
+                $exitslipData = collect($payload)->only('id', 'to_warehouse', 'from_warehouse', 'description', 'statut');
+                $exitslip = Mouvement::where('id', $exitslipData['id'])->lockForUpdate()->firstOrFail();
 
-            MouvementPva::whereIn('id', $lineIdsToDelete)->get()->each(function ($lineToDelete) {
-                $lineToDelete->delete();
-            });
+                // Roll back prior stock effect using locked deterministic service BEFORE changing header
+                if ((int) $exitslip->statut === 1) {
+                    $movementService->rollbackMovementStock($exitslip);
+                }
 
-            // Step 4.9: Upsert all incoming mouvement lines.
-            foreach ($incomingLines as $pvaData) {
-                $line = MouvementPva::where([
-                    'product_variation_attribute_id' => $pvaData['id'],
-                    'mouvement_id' => $exitslip->id,
-                    'statut' => 1,
-                ])->first();
+                $exitslip->update($exitslipData->all());
 
-                if ($line) {
-                    $line->update([
-                        'quantity' => isset($pvaData['quantity']) ? $pvaData['quantity'] : $line->quantity,
-                        'price' => isset($pvaData['price']) ? $pvaData['price'] : $line->price,
+                if (!isset($payload['productVariationAttributes'])) {
+                    return Mouvement::find($exitslip->id);
+                }
+
+                $existingLines = MouvementPva::where(['mouvement_id' => $exitslip->id, 'statut' => 1])->get();
+                $incomingLines = collect($payload['productVariationAttributes']);
+                $incomingPvaIds = $incomingLines->pluck('id')->toArray();
+
+                $shortages = [];
+                if ((int) $exitslip->statut === 1 && $exitslip->from_warehouse) {
+                    $demandsByPva = [];
+                    foreach ($incomingLines as $pvaData) {
+                        $pid = (int) $pvaData['id'];
+                        $qty = (float) $pvaData['quantity'];
+                        if ($pid > 0 && $qty > 0) {
+                            $demandsByPva[$pid] = ($demandsByPva[$pid] ?? 0.0) + $qty;
+                        }
+                    }
+                    ksort($demandsByPva);
+                    $shortages = StockGuard::checkOrFail((int) $exitslip->from_warehouse, $demandsByPva, $overrideOptions);
+                }
+
+                if ($exitslip->statut == 1) {
+                    $inventoryAfter = [[
+                        "mouvement_id" => $exitslip->id,
+                        "inventory_type_id" => 2,
+                        "warehouse_id" => $exitslip->from_warehouse,
+                        "productVariationAttributes" => $incomingPvaIds,
+                    ]];
+                    InventoryController::store(new Request($inventoryAfter));
+                }
+
+                $lineIdsToDelete = $existingLines
+                    ->filter(function ($line) use ($incomingPvaIds) {
+                        return !in_array($line->product_variation_attribute_id, $incomingPvaIds);
+                    })
+                    ->pluck('id');
+
+                MouvementPva::whereIn('id', $lineIdsToDelete)->get()->each(function ($lineToDelete) {
+                    $lineToDelete->delete();
+                });
+
+                foreach ($incomingLines as $pvaData) {
+                    $line = MouvementPva::where([
+                        'product_variation_attribute_id' => $pvaData['id'],
+                        'mouvement_id' => $exitslip->id,
+                        'statut' => 1,
+                    ])->first();
+
+                    if ($line) {
+                        $line->update([
+                            'quantity' => isset($pvaData['quantity']) ? $pvaData['quantity'] : $line->quantity,
+                            'price' => isset($pvaData['price']) ? $pvaData['price'] : $line->price,
+                        ]);
+                        continue;
+                    }
+
+                    MouvementPva::create([
+                        'product_variation_attribute_id' => $pvaData['id'],
+                        'mouvement_id' => $exitslip->id,
+                        'quantity' => $pvaData['quantity'],
+                        'price' => isset($pvaData['price']) ? $pvaData['price'] : 0,
+                        'account_user_id' => $accountUser->id,
+                        'created_at' => now(),
+                        'updated_at' => now(),
                     ]);
-                    continue;
                 }
 
-                MouvementPva::create([
-                    'product_variation_attribute_id' => $pvaData['id'],
-                    'mouvement_id' => $exitslip->id,
-                    'quantity' => $pvaData['quantity'],
-                    'price' => isset($pvaData['price']) ? $pvaData['price'] : 0,
-                    'account_user_id' => getAccountUser()->id,
-                    'created_at' => now(),
-                    'updated_at' => now(),
-                ]);
-            }
+                if ($exitslip->statut == 1) {
+                    $finalLines = MouvementPva::where(['mouvement_id' => $exitslip->id, 'statut' => 1])
+                        ->orderBy('product_variation_attribute_id', 'asc')
+                        ->get();
+                    foreach ($finalLines as $finalLine) {
+                        $movementService->mouve($finalLine, $exitslip, array_merge($overrideOptions, ['skip_guard' => true]));
+                    }
 
-            // Step 4.10: Apply stock movement from the final synced line set only once.
-            if ($exitslip->statut == 1) {
-                $finalLines = MouvementPva::where(['mouvement_id' => $exitslip->id, 'statut' => 1])->get();
-                foreach ($finalLines as $finalLine) {
-                    WarehouseController::mouve($finalLine, $exitslip);
+                    foreach ($shortages as $s) {
+                        $newQty = (float) $s['available'] - (float) $s['requested'];
+                        if ($newQty < 0) {
+                            $movementService->logNegativeStockOverride(
+                                $accountId,
+                                (int) $s['warehouse_id'],
+                                (int) $s['pva_id'],
+                                (float) $s['available'],
+                                $newQty,
+                                (string) ($overrideOptions['override_reason'] ?? ''),
+                                (int) $accountUser->id,
+                                Mouvement::class,
+                                (int) $exitslip->id
+                            );
+                        }
+                    }
+
+                    $inventoryBefore = [[
+                        "mouvement_id" => $exitslip->id,
+                        "inventory_type_id" => 3,
+                        "warehouse_id" => $exitslip->from_warehouse,
+                        "productVariationAttributes" => $incomingPvaIds,
+                    ]];
+                    InventoryController::store(new Request($inventoryBefore));
                 }
-            }
 
-            // Step 4.11: Create inventory snapshot after applying new stock movement.
-            if ($exitslip->statut == 1) {
-                $inventoryBefore = [[
-                    "mouvement_id" => $exitslip->id,
-                    "inventory_type_id" => 3,
-                    "warehouse_id" => $exitslip->from_warehouse,
-                    "productVariationAttributes" => $incomingPvaIds,
-                ]];
-                InventoryController::store(new Request($inventoryBefore));
-            }
-
-            // Step 4.12: Return the refreshed exitslip model for API response.
-            return Mouvement::find($exitslip->id);
+                return Mouvement::find($exitslip->id);
+            });
         });
 
         // Step 5: Return success response for the full batch.

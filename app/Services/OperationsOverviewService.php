@@ -960,14 +960,21 @@ class OperationsOverviewService
             ->where('warehouses.account_id', $accountId)->whereNull('warehouses.deleted_at');
     }
 
-    /** Value of positive stock: at retail (active offer price) or at cost (supplier price). */
+    /** Value of positive stock: at retail (active offer price) or at cost (WAC -> product cost -> supplier price). */
     private function inventoryValue(int $accountId, bool $atCost = false): float
     {
-        $unit = $this->unitPriceSql($atCost);
+        $unit = $atCost
+            ? InventoryCostService::unitCostSql($accountId, 'pva', 'p')
+            : $this->unitPriceSql(false);
 
-        return (float) $this->stockQuery($accountId)
-            ->join('product_variation_attribute as pva', 'pva.id', '=', 'warehouse_pva.product_variation_attribute_id')
-            ->sum(DB::raw("GREATEST(warehouse_pva.quantity, 0) * COALESCE($unit, 0)"));
+        $query = $this->stockQuery($accountId)
+            ->join('product_variation_attribute as pva', 'pva.id', '=', 'warehouse_pva.product_variation_attribute_id');
+
+        if ($atCost) {
+            $query->join('products as p', 'p.id', '=', 'pva.product_id');
+        }
+
+        return (float) $query->sum(DB::raw("GREATEST(warehouse_pva.quantity, 0) * COALESCE($unit, 0)"));
     }
 
     /** Unit price of a variation (alias "pva" must be in scope): supplier cost or active retail offer. */

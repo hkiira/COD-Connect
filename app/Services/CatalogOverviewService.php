@@ -87,6 +87,7 @@ class CatalogOverviewService
 
         $margin = $this->margin($dates['current'], $accountId);
         $previousMargin = $this->margin($dates['previous'], $accountId);
+        $currentProfit = $this->grossProfit($dates['current'], $accountId);
 
         return [
             'total_products'            => ['value' => $total, 'trend' => $this->trend($total, $totalAtStart)],
@@ -95,7 +96,12 @@ class CatalogOverviewService
             'out_of_stock'              => ['value' => $outOfStock, 'trend' => 0],
             'out_of_stock_variations'   => ['value' => $variationStock->filter(fn ($q) => $q <= 0)->count(), 'trend' => 0],
             'negative_stock'            => ['value' => $negativeStock, 'trend' => 0],
-            'profit_margin'             => ['value' => $margin, 'trend' => $margin !== null && $previousMargin !== null ? round($margin - $previousMargin, 2) : 0],
+            'profit_margin'             => [
+                'value'             => $margin,
+                'trend'             => $margin !== null && $previousMargin !== null ? round($margin - $previousMargin, 2) : 0,
+                'cost_coverage_pct' => $currentProfit['cost_coverage_pct'],
+                'uncosted_revenue'  => $currentProfit['uncosted_revenue'],
+            ],
             'catalog_health'            => ['value' => $this->health($accountId, $total), 'trend' => 0],
             'delivery_rate'             => ['value' => $delivery['rate'], 'trend' => $delivery['rate'] !== null && $delivery['previous_rate'] !== null ? round($delivery['rate'] - $delivery['previous_rate'], 2) : 0],
         ];
@@ -115,20 +121,38 @@ class CatalogOverviewService
     }
 
     /**
-     * Revenue and cost of delivered lines whose cost is known (product cost price or supplier price).
+     * Revenue and cost of delivered lines whose cost is known (WAC, product cost price, or account supplier price).
      *
-     * @return array{revenue: float, cost: float}
+     * @return array{revenue: float, cost: float, total_revenue: float, uncosted_revenue: float, cost_coverage_pct: float|null}
      */
     public function grossProfit(array $range, int $accountId): array
     {
+        $unitCostSql = InventoryCostService::unitCostSql($accountId, 'pva', 'p');
+
         $row = $this->orderLines($accountId, $range)
             ->join('products as p', 'p.id', '=', 'pva.product_id')
             ->whereIn('o.order_status_id', self::DELIVERED)
-            ->whereRaw(self::LINE_COST . ' IS NOT NULL')
-            ->selectRaw('SUM(op.price * op.quantity) as revenue, SUM(' . self::LINE_COST . ' * op.quantity) as cost')
+            ->whereRaw('COALESCE(op.order_status_id, 0) NOT IN (2, 3)')
+            ->selectRaw(
+                "COALESCE(SUM(op.price * op.quantity), 0) as total_revenue,
+                 COALESCE(SUM(CASE WHEN ({$unitCostSql}) IS NOT NULL THEN op.price * op.quantity ELSE 0 END), 0) as revenue,
+                 COALESCE(SUM(CASE WHEN ({$unitCostSql}) IS NOT NULL THEN ({$unitCostSql}) * op.quantity ELSE 0 END), 0) as cost"
+            )
             ->first();
 
-        return ['revenue' => (float) ($row->revenue ?? 0), 'cost' => (float) ($row->cost ?? 0)];
+        $totalRevenue = (float) ($row->total_revenue ?? 0);
+        $revenue = (float) ($row->revenue ?? 0);
+        $cost = (float) ($row->cost ?? 0);
+        $uncostedRevenue = max(0.0, $totalRevenue - $revenue);
+        $coveragePct = $totalRevenue > 0 ? round(($revenue / $totalRevenue) * 100, 2) : null;
+
+        return [
+            'revenue' => round($revenue, 2),
+            'cost' => round($cost, 2),
+            'total_revenue' => round($totalRevenue, 2),
+            'uncosted_revenue' => round($uncostedRevenue, 2),
+            'cost_coverage_pct' => $coveragePct,
+        ];
     }
 
     /** Gross margin %, null when not computable. */

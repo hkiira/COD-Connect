@@ -14,6 +14,7 @@ use App\Models\SupplierPva;
 use App\Models\SupplierReceipt;
 use App\Models\Warehouse;
 use App\Models\WarehousePva;
+use App\Support\StockGuard;
 use Illuminate\Support\Facades\DB;
 
 class SupplierProcurementService
@@ -33,29 +34,72 @@ class SupplierProcurementService
      * - If receipt is Draft (statut == 0): rolls back any previously applied movement and deactivates it.
      * - If receipt is Validated (statut >= 1): rolls back previous lines (if any) and applies current lines.
      */
-    public function syncStockForReceipt(SupplierReceipt $supplierReceipt, ?int $accountId = null, ?int $accountUserId = null): array
+    public function syncStockForReceipt(SupplierReceipt $supplierReceipt, ?int $accountId = null, ?int $accountUserId = null, array $options = []): array
     {
-        $accountUser = function_exists('getAccountUser') ? getAccountUser() : null;
+        $accountUser = $options['account_user'] ?? (function_exists('getAccountUser') ? getAccountUser() : null);
         $accountId = $accountId ?? ($accountUser?->account_id ?? $supplierReceipt->supplier?->account_id ?? 1);
         $accountUserId = $accountUserId ?? ($accountUser?->id ?? $supplierReceipt->account_user_id);
 
+        $movementService = app(StockMovementService::class);
         $targetWarehouseId = $this->resolveTargetStockWarehouseId((int) $supplierReceipt->warehouse_id, (int) $accountId);
 
-        // 1. Roll back existing active movement from WarehousePva if present
+        // 1. Roll back existing active movement from WarehousePva if present (locked deterministically)
         if ($supplierReceipt->mouvement_id) {
-            $existingMovement = Mouvement::find($supplierReceipt->mouvement_id);
+            $existingMovement = Mouvement::where('id', $supplierReceipt->mouvement_id)->lockForUpdate()->first();
             if ($existingMovement && $existingMovement->to_warehouse && (int) $existingMovement->statut === 1) {
-                $prevLines = MouvementPva::where('mouvement_id', $existingMovement->id)->get();
-                foreach ($prevLines as $prevLine) {
-                    $whPva = WarehousePva::where([
-                        'warehouse_id' => $existingMovement->to_warehouse,
-                        'product_variation_attribute_id' => $prevLine->product_variation_attribute_id,
-                    ])->lockForUpdate()->first();
+                $prevLines = MouvementPva::where('mouvement_id', $existingMovement->id)
+                    ->orderBy('product_variation_attribute_id', 'asc')
+                    ->orderBy('id', 'asc')
+                    ->lockForUpdate()
+                    ->get();
 
-                    if ($whPva) {
-                        $whPva->update([
-                            'quantity' => (float) $whPva->quantity - (float) $prevLine->quantity,
-                        ]);
+                $rollbackDemands = [];
+                foreach ($prevLines as $prevLine) {
+                    $pid = (int) $prevLine->product_variation_attribute_id;
+                    $qty = (float) $prevLine->quantity;
+                    if ($pid > 0 && $qty > 0) {
+                        $rollbackDemands[$pid] = ($rollbackDemands[$pid] ?? 0.0) + $qty;
+                    }
+                }
+                ksort($rollbackDemands);
+
+                $shortages = [];
+                if ($rollbackDemands !== []) {
+                    $shortages = StockGuard::checkOrFail((int) $existingMovement->to_warehouse, $rollbackDemands, [
+                        'account_id' => (int) $accountId,
+                        'account_user' => $accountUser,
+                        'force_negative_stock' => !empty($options['force_negative_stock']),
+                        'override_reason' => $options['override_reason'] ?? null,
+                    ]);
+                }
+
+                $lockedPrev = [];
+                foreach (array_keys($rollbackDemands) as $pid) {
+                    $lockedPrev[$pid] = $movementService->lockOrCreateWarehousePva((int) $existingMovement->to_warehouse, (int) $pid);
+                }
+
+                foreach ($rollbackDemands as $pid => $qty) {
+                    DB::table('warehouse_pva')
+                        ->where('id', $lockedPrev[$pid]->id)
+                        ->decrement('quantity', $qty, ['updated_at' => now()]);
+                }
+
+                if ($shortages !== []) {
+                    foreach ($shortages as $s) {
+                        $newQty = (float) $s['available'] - (float) $s['requested'];
+                        if ($newQty < 0) {
+                            $movementService->logNegativeStockOverride(
+                                (int) $accountId,
+                                (int) $s['warehouse_id'],
+                                (int) $s['pva_id'],
+                                (float) $s['available'],
+                                $newQty,
+                                (string) ($options['override_reason'] ?? ''),
+                                $accountUserId ? (int) $accountUserId : null,
+                                SupplierReceipt::class,
+                                (int) $supplierReceipt->id
+                            );
+                        }
                     }
                 }
             }
@@ -70,9 +114,11 @@ class SupplierProcurementService
             return [];
         }
 
-        // 3. Receipt is Validated: fetch its receipt lines
+        // 3. Receipt is Validated: fetch its receipt lines (deterministic order)
         $receiptLines = SupplierOrderPva::where('supplier_receipt_id', $supplierReceipt->id)
             ->whereNull('supplier_order_id')
+            ->orderBy('product_variation_attribute_id', 'asc')
+            ->orderBy('id', 'asc')
             ->get();
 
         // Activate any draft products included in this validated receipt
@@ -106,7 +152,7 @@ class SupplierProcurementService
         // 4. Create or update Mouvement (mouvement_type_id = 5: Réception fournisseur)
         $movement = null;
         if ($supplierReceipt->mouvement_id) {
-            $movement = Mouvement::find($supplierReceipt->mouvement_id);
+            $movement = Mouvement::where('id', $supplierReceipt->mouvement_id)->lockForUpdate()->first();
             if ($movement) {
                 $movement->update([
                     'to_warehouse' => $targetWarehouseId,
@@ -127,7 +173,20 @@ class SupplierProcurementService
             $supplierReceipt->update(['mouvement_id' => $movement->id]);
         }
 
-        // 5. Create MouvementPva lines & increment WarehousePva stock
+        // 5. Lock WarehousePva rows in pva_id ASC order, create MouvementPva lines & increment stock atomically
+        $sortedPvaIds = $receiptLines->pluck('product_variation_attribute_id')
+            ->map(fn ($id) => (int) $id)
+            ->filter(fn (int $id) => $id > 0)
+            ->unique()
+            ->sort()
+            ->values()
+            ->all();
+
+        $lockedTarget = [];
+        foreach ($sortedPvaIds as $pid) {
+            $lockedTarget[$pid] = $movementService->lockOrCreateWarehousePva($targetWarehouseId, $pid);
+        }
+
         $enteredPvaIds = [];
         foreach ($receiptLines as $line) {
             $pvaId = (int) $line->product_variation_attribute_id;
@@ -150,24 +209,9 @@ class SupplierProcurementService
                 'statut' => 1,
             ]);
 
-            $whPva = WarehousePva::where([
-                'warehouse_id' => $targetWarehouseId,
-                'product_variation_attribute_id' => $pvaId,
-            ])->lockForUpdate()->first();
-
-            if (!$whPva) {
-                WarehousePva::create([
-                    'warehouse_id' => $targetWarehouseId,
-                    'product_variation_attribute_id' => $pvaId,
-                    'quantity' => $qty,
-                    'statut' => 1,
-                ]);
-            } else {
-                $whPva->update([
-                    'quantity' => (float) $whPva->quantity + $qty,
-                    'statut' => 1,
-                ]);
-            }
+            DB::table('warehouse_pva')
+                ->where('id', $lockedTarget[$pvaId]->id)
+                ->increment('quantity', $qty, ['statut' => 1, 'updated_at' => now()]);
 
             $enteredPvaIds[] = $pvaId;
         }
@@ -353,16 +397,40 @@ class SupplierProcurementService
 
     /**
      * Validate a SupplierReceipt:
+     * - Captures locked pre-receipt sellable on_hand BEFORE stock increment (WAC)
      * - Sets statut = 1 (Validated)
      * - Syncs stock (WarehousePva + Mouvement)
      * - Allocates FIFO against open SupplierOrders
+     * - Applies moving WAC to variations and receipt lines
      */
     public function validateReceipt(SupplierReceipt $supplierReceipt): SupplierReceipt
     {
         return DB::transaction(function () use ($supplierReceipt) {
+            $accountUser = function_exists('getAccountUser') ? getAccountUser() : null;
+            $accountId = (int) ($accountUser?->account_id
+                ?? $supplierReceipt->supplier?->account_id
+                ?? Warehouse::where('id', $supplierReceipt->warehouse_id)->value('account_id')
+                ?? 1);
+
+            $pvaIds = SupplierOrderPva::where('supplier_receipt_id', $supplierReceipt->id)
+                ->whereNull('supplier_order_id')
+                ->whereNull('deleted_at')
+                ->pluck('product_variation_attribute_id')
+                ->map(fn ($id) => (int) $id)
+                ->filter(fn (int $id) => $id > 0)
+                ->unique()
+                ->values()
+                ->all();
+
+            $costService = app(InventoryCostService::class);
+            // SAFEGUARD 2: Capture locked pre-receipt sellable on-hand strictly BEFORE stock increment
+            $priorOnHand = $costService->capturePriorSellableOnHand($accountId, $pvaIds);
+
             $supplierReceipt->update(['statut' => SupplierReceipt::STATUS_VALIDATED]);
-            $activated = $this->syncStockForReceipt($supplierReceipt);
+            $activated = $this->syncStockForReceipt($supplierReceipt, $accountId);
             $this->allocateReceiptFifo($supplierReceipt, true);
+            $costService->applyReceiptWac($supplierReceipt, $priorOnHand);
+
             $fresh = $supplierReceipt->fresh();
             $fresh->setAttribute('activated_draft_products', $activated);
             return $fresh;
@@ -372,14 +440,40 @@ class SupplierProcurementService
     /**
      * Unvalidate (Dévalider) a SupplierReceipt back to Draft (statut = 0):
      * - Reverses FIFO allocations on SupplierOrders and updates their statuses
-     * - Reverses stock movement (WarehousePva + Mouvement)
+     * - Reverses stock movement (WarehousePva + Mouvement) with StockGuard & override support
+     * - Recalculates moving WAC chronologically for affected variations
      */
-    public function unvalidateReceipt(SupplierReceipt $supplierReceipt): SupplierReceipt
+    public function unvalidateReceipt(SupplierReceipt $supplierReceipt, array $options = []): SupplierReceipt
     {
-        return DB::transaction(function () use ($supplierReceipt) {
+        return DB::transaction(function () use ($supplierReceipt, $options) {
+            $pvaIds = SupplierOrderPva::where('supplier_receipt_id', $supplierReceipt->id)
+                ->whereNull('supplier_order_id')
+                ->pluck('product_variation_attribute_id')
+                ->map(fn ($id) => (int) $id)
+                ->filter(fn (int $id) => $id > 0)
+                ->unique()
+                ->values()
+                ->all();
+
+            if ($supplierReceipt->mouvement_id) {
+                $mvtPvaIds = MouvementPva::where('mouvement_id', $supplierReceipt->mouvement_id)
+                    ->pluck('product_variation_attribute_id')
+                    ->map(fn ($id) => (int) $id)
+                    ->filter(fn (int $id) => $id > 0)
+                    ->all();
+                $pvaIds = array_values(array_unique(array_merge($pvaIds, $mvtPvaIds)));
+            }
+            sort($pvaIds);
+
             $this->deallocateReceiptFifo($supplierReceipt);
             $supplierReceipt->update(['statut' => SupplierReceipt::STATUS_DRAFT]);
-            $this->syncStockForReceipt($supplierReceipt);
+            $this->syncStockForReceipt($supplierReceipt, null, null, $options);
+
+            $costService = app(InventoryCostService::class);
+            foreach ($pvaIds as $pvaId) {
+                $costService->recalculatePvaWac($pvaId);
+            }
+
             return $supplierReceipt->fresh();
         });
     }

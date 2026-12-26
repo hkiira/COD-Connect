@@ -12,8 +12,10 @@ use App\Models\Pickup;
 use App\Models\Shipment;
 use App\Models\Warehouse;
 use App\Models\WarehousePva;
+use App\Support\StockGuard;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 
 class StockMovementService
 {
@@ -114,11 +116,164 @@ class StockMovementService
     }
 
     /**
+     * Race-free lock-or-create for a (warehouse_id, product_variation_attribute_id) row.
+     */
+    public function lockOrCreateWarehousePva(int $warehouseId, int $pvaId): WarehousePva
+    {
+        $now = now();
+        DB::table('warehouse_pva')->insertOrIgnore([
+            'warehouse_id' => $warehouseId,
+            'product_variation_attribute_id' => $pvaId,
+            'quantity' => 0,
+            'statut' => 1,
+            'created_at' => $now,
+            'updated_at' => $now,
+        ]);
+
+        /** @var WarehousePva $row */
+        $row = WarehousePva::where([
+            'warehouse_id' => $warehouseId,
+            'product_variation_attribute_id' => $pvaId,
+        ])->lockForUpdate()->firstOrFail();
+
+        return $row;
+    }
+
+    /**
+     * Record a negative stock override audit entry in stock_adjustments.
+     */
+    public function logNegativeStockOverride(
+        int $accountId,
+        int $warehouseId,
+        int $pvaId,
+        float $oldQuantity,
+        float $newQuantity,
+        string $reason,
+        ?int $accountUserId = null,
+        ?string $referenceType = null,
+        ?int $referenceId = null
+    ): void {
+        $payload = [
+            'account_id' => $accountId,
+            'warehouse_id' => $warehouseId,
+            'product_variation_attribute_id' => $pvaId,
+            'account_user_id' => $accountUserId,
+            'old_quantity' => $oldQuantity,
+            'new_quantity' => $newQuantity,
+            'reason' => trim($reason),
+            'created_at' => now(),
+            'updated_at' => now(),
+        ];
+
+        if (Schema::hasColumn('stock_adjustments', 'event_type')) {
+            $payload['event_type'] = 'negative_stock_override';
+            $payload['reference_type'] = $referenceType;
+            $payload['reference_id'] = $referenceId;
+        }
+
+        DB::table('stock_adjustments')->insert($payload);
+    }
+
+    /**
+     * Atomically apply a single MouvementPva line to WarehousePva with deterministic
+     * row locking, StockGuard enforcement, and negative-stock override auditing.
+     *
+     * @param array{
+     *   skip_guard?: bool,
+     *   force_negative_stock?: bool,
+     *   override_reason?: string|null,
+     *   account_id?: int|null,
+     *   account_user?: mixed,
+     *   reference_type?: string|null,
+     *   reference_id?: int|null
+     * } $options
+     */
+    public function mouve(MouvementPva $line, Mouvement $mouvement, array $options = []): void
+    {
+        DB::transaction(function () use ($line, $mouvement, $options) {
+            $pvaId = (int) $line->product_variation_attribute_id;
+            $qty = (float) $line->quantity;
+
+            if ($pvaId <= 0 || $qty == 0.0) {
+                return;
+            }
+
+            $fromWarehouseId = $mouvement->from_warehouse ? (int) $mouvement->from_warehouse : null;
+            $toWarehouseId = $mouvement->to_warehouse ? (int) $mouvement->to_warehouse : null;
+
+            if (!$fromWarehouseId && !$toWarehouseId) {
+                return;
+            }
+
+            $accountUser = $options['account_user'] ?? (function_exists('getAccountUser') ? getAccountUser() : null);
+            $accountUserId = $accountUser?->id ?? $mouvement->account_user_id ?? $line->account_user_id;
+            $accountId = isset($options['account_id']) && (int) $options['account_id'] > 0
+                ? (int) $options['account_id']
+                : ($accountUser?->account_id
+                    ?? ($fromWarehouseId ? Warehouse::where('id', $fromWarehouseId)->value('account_id') : null)
+                    ?? ($toWarehouseId ? Warehouse::where('id', $toWarehouseId)->value('account_id') : null)
+                    ?? 1);
+
+            $guardOptions = [
+                'account_id' => (int) $accountId,
+                'account_user' => $accountUser,
+                'force_negative_stock' => !empty($options['force_negative_stock']),
+                'override_reason' => $options['override_reason'] ?? null,
+            ];
+
+            $shortages = [];
+            if ($fromWarehouseId && $qty > 0 && empty($options['skip_guard'])) {
+                $shortages = StockGuard::checkOrFail($fromWarehouseId, [$pvaId => $qty], $guardOptions);
+            }
+
+            // Lock involved warehouses in deterministic (warehouse_id ASC, pva_id ASC) order
+            $warehouseIds = array_values(array_unique(array_filter([$fromWarehouseId, $toWarehouseId])));
+            sort($warehouseIds);
+
+            $lockedRows = [];
+            foreach ($warehouseIds as $wid) {
+                $lockedRows[$wid] = $this->lockOrCreateWarehousePva($wid, $pvaId);
+            }
+
+            if ($fromWarehouseId) {
+                $fromRow = $lockedRows[$fromWarehouseId];
+                $oldFromQty = (float) $fromRow->quantity;
+                $newFromQty = $oldFromQty - $qty;
+
+                DB::table('warehouse_pva')
+                    ->where('id', $fromRow->id)
+                    ->decrement('quantity', $qty, ['updated_at' => now()]);
+
+                if ($shortages !== [] && $newFromQty < 0) {
+                    $this->logNegativeStockOverride(
+                        (int) $accountId,
+                        $fromWarehouseId,
+                        $pvaId,
+                        $oldFromQty,
+                        $newFromQty,
+                        (string) ($options['override_reason'] ?? ''),
+                        $accountUserId ? (int) $accountUserId : null,
+                        $options['reference_type'] ?? Mouvement::class,
+                        isset($options['reference_id']) ? (int) $options['reference_id'] : (int) $mouvement->id
+                    );
+                }
+            }
+
+            if ($toWarehouseId) {
+                $toRow = $lockedRows[$toWarehouseId];
+                DB::table('warehouse_pva')
+                    ->where('id', $toRow->id)
+                    ->increment('quantity', $qty, ['statut' => 1, 'updated_at' => now()]);
+            }
+        });
+    }
+
+    /**
      * Roll back the physical stock effect of an active Mouvement in WarehousePva.
      * - If `from_warehouse` is set: adds back the deducted quantities.
      * - If `to_warehouse` is set: subtracts the added quantities.
      */
-    public function rollbackMovementStock(Mouvement $mouvement): void
+    public function rollbackMovementStock(Mouvement $mouvement, array $options = []): void
     {
         if ((int) $mouvement->statut !== 1) {
             return;
@@ -126,47 +281,116 @@ class StockMovementService
 
         $lines = MouvementPva::where('mouvement_id', $mouvement->id)
             ->where('statut', 1)
+            ->orderBy('product_variation_attribute_id', 'asc')
+            ->orderBy('id', 'asc')
             ->lockForUpdate()
             ->get();
+
+        if ($lines->isEmpty()) {
+            return;
+        }
+
+        $fromWarehouseId = $mouvement->from_warehouse ? (int) $mouvement->from_warehouse : null;
+        $toWarehouseId = $mouvement->to_warehouse ? (int) $mouvement->to_warehouse : null;
+
+        $accountUser = $options['account_user'] ?? (function_exists('getAccountUser') ? getAccountUser() : null);
+        $accountUserId = $accountUser?->id ?? $mouvement->account_user_id;
+        $accountId = isset($options['account_id']) && (int) $options['account_id'] > 0
+            ? (int) $options['account_id']
+            : ($accountUser?->account_id
+                ?? ($toWarehouseId ? Warehouse::where('id', $toWarehouseId)->value('account_id') : null)
+                ?? ($fromWarehouseId ? Warehouse::where('id', $fromWarehouseId)->value('account_id') : null)
+                ?? 1);
+
+        $shortagesByPva = [];
+        if (!empty($options['enforce_guard_on_reversal']) && $toWarehouseId) {
+            $reversalDemands = [];
+            foreach ($lines as $line) {
+                $pvaId = (int) $line->product_variation_attribute_id;
+                $qty = (float) $line->quantity;
+                if ($pvaId > 0 && $qty > 0) {
+                    $reversalDemands[$pvaId] = ($reversalDemands[$pvaId] ?? 0.0) + $qty;
+                }
+            }
+
+            if ($reversalDemands !== []) {
+                $shortages = StockGuard::checkOrFail($toWarehouseId, $reversalDemands, [
+                    'account_id' => (int) $accountId,
+                    'account_user' => $accountUser,
+                    'force_negative_stock' => !empty($options['force_negative_stock']),
+                    'override_reason' => $options['override_reason'] ?? null,
+                ]);
+                foreach ($shortages as $s) {
+                    $shortagesByPva[(int) $s['pva_id']] = $s;
+                }
+            }
+        }
+
+        // Collect & sort unique (warehouse_id, pva_id) pairs deterministically
+        $pairs = [];
+        foreach ($lines as $line) {
+            $pvaId = (int) $line->product_variation_attribute_id;
+            $qty = (float) $line->quantity;
+            if ($pvaId <= 0 || $qty == 0.0) {
+                continue;
+            }
+            if ($fromWarehouseId) {
+                $pairs["{$fromWarehouseId}:{$pvaId}"] = [$fromWarehouseId, $pvaId];
+            }
+            if ($toWarehouseId) {
+                $pairs["{$toWarehouseId}:{$pvaId}"] = [$toWarehouseId, $pvaId];
+            }
+        }
+
+        if ($pairs === []) {
+            return;
+        }
+
+        usort($pairs, fn (array $a, array $b) => [$a[0], $a[1]] <=> [$b[0], $b[1]]);
+
+        $locked = [];
+        foreach ($pairs as [$wid, $pid]) {
+            $locked["{$wid}:{$pid}"] = $this->lockOrCreateWarehousePva($wid, $pid);
+        }
 
         foreach ($lines as $line) {
             $pvaId = (int) $line->product_variation_attribute_id;
             $qty = (float) $line->quantity;
-
-            if ($qty == 0) {
+            if ($pvaId <= 0 || $qty == 0.0) {
                 continue;
             }
 
-            if ($mouvement->from_warehouse) {
-                $fromWhPva = WarehousePva::firstOrCreate(
-                    [
-                        'warehouse_id' => (int) $mouvement->from_warehouse,
-                        'product_variation_attribute_id' => $pvaId,
-                    ],
-                    [
-                        'quantity' => 0,
-                        'statut' => 1,
-                    ]
-                );
-                $fromWhPva->update([
-                    'quantity' => (float) $fromWhPva->quantity + $qty,
-                ]);
+            if ($fromWarehouseId) {
+                $fromRow = $locked["{$fromWarehouseId}:{$pvaId}"];
+                DB::table('warehouse_pva')
+                    ->where('id', $fromRow->id)
+                    ->increment('quantity', $qty, ['updated_at' => now()]);
             }
 
-            if ($mouvement->to_warehouse) {
-                $toWhPva = WarehousePva::firstOrCreate(
-                    [
-                        'warehouse_id' => (int) $mouvement->to_warehouse,
-                        'product_variation_attribute_id' => $pvaId,
-                    ],
-                    [
-                        'quantity' => 0,
-                        'statut' => 1,
-                    ]
-                );
-                $toWhPva->update([
-                    'quantity' => (float) $toWhPva->quantity - $qty,
-                ]);
+            if ($toWarehouseId) {
+                $toRow = $locked["{$toWarehouseId}:{$pvaId}"];
+                DB::table('warehouse_pva')
+                    ->where('id', $toRow->id)
+                    ->decrement('quantity', $qty, ['updated_at' => now()]);
+            }
+        }
+
+        if ($shortagesByPva !== [] && $toWarehouseId) {
+            foreach ($shortagesByPva as $pvaId => $s) {
+                $newQty = (float) $s['available'] - (float) $s['requested'];
+                if ($newQty < 0) {
+                    $this->logNegativeStockOverride(
+                        (int) $accountId,
+                        $toWarehouseId,
+                        (int) $pvaId,
+                        (float) $s['available'],
+                        $newQty,
+                        (string) ($options['override_reason'] ?? ''),
+                        $accountUserId ? (int) $accountUserId : null,
+                        $options['reference_type'] ?? Mouvement::class,
+                        isset($options['reference_id']) ? (int) $options['reference_id'] : (int) $mouvement->id
+                    );
+                }
             }
         }
     }
@@ -203,15 +427,15 @@ class StockMovementService
      * Synchronize the Exit Movement (Bon de sortie, mouvement_type_id = 6) and WarehousePva stock
      * for a Pickup (Bon de ramassage) based on its current active orders and order lines.
      */
-    public function syncPickupExitMovement(Pickup $pickup): ?Mouvement
+    public function syncPickupExitMovement(Pickup $pickup, array $options = []): ?Mouvement
     {
-        return DB::transaction(function () use ($pickup) {
+        return DB::transaction(function () use ($pickup, $options) {
             $pickup = Pickup::with('orders.activeOrderPvas')->find($pickup->id);
             if (!$pickup || !$pickup->warehouse_id) {
                 return null;
             }
 
-            $accountUser = function_exists('getAccountUser') ? getAccountUser() : null;
+            $accountUser = $options['account_user'] ?? (function_exists('getAccountUser') ? getAccountUser() : null);
             $accountUserId = $accountUser?->id ?? $pickup->account_user_id;
             $accountId = $accountUser?->account_id ?? Warehouse::where('id', $pickup->warehouse_id)->value('account_id') ?? 1;
 
@@ -238,6 +462,7 @@ class StockMovementService
                     $aggregatedPvas[$pvaId]['orders'][] = $orderPva->id;
                 }
             }
+            ksort($aggregatedPvas);
 
             $existingMovement = $pickup->mouvement_id
                 ? Mouvement::where('id', $pickup->mouvement_id)->lockForUpdate()->first()
@@ -256,6 +481,19 @@ class StockMovementService
                 }
                 return $existingMovement;
             }
+
+            // Step 2.5: Batched StockGuard validation BEFORE writing lines
+            $demandsByPvaId = [];
+            foreach ($aggregatedPvas as $pvaId => $pvaData) {
+                $demandsByPvaId[(int) $pvaId] = (float) $pvaData['quantity'];
+            }
+
+            $shortages = StockGuard::checkOrFail($fromWarehouseId, $demandsByPvaId, [
+                'account_id' => (int) $accountId,
+                'account_user' => $accountUser,
+                'force_negative_stock' => !empty($options['force_negative_stock']),
+                'override_reason' => $options['override_reason'] ?? null,
+            ]);
 
             // Step 3: Create or update the Exitslip Mouvement (mouvement_type_id = 6)
             if (!$existingMovement) {
@@ -276,7 +514,7 @@ class StockMovementService
                 MouvementPva::where('mouvement_id', $existingMovement->id)->delete();
             }
 
-            // Step 4: Create fresh MouvementPva lines and deduct stock from WarehousePva
+            // Step 4: Create fresh MouvementPva lines and deduct stock atomically
             foreach ($aggregatedPvas as $pvaData) {
                 $newSop = MouvementPva::create([
                     'product_variation_attribute_id' => $pvaData['id'],
@@ -289,8 +527,7 @@ class StockMovementService
                     'updated_at' => now(),
                 ]);
 
-                // Deduct stock safely using firstOrCreate
-                WarehouseController::mouve($newSop, $existingMovement);
+                $this->mouve($newSop, $existingMovement, array_merge($options, ['skip_guard' => true]));
 
                 if (!empty($pvaData['orders'])) {
                     $orderPivot = [];
@@ -301,6 +538,26 @@ class StockMovementService
                         ];
                     }
                     $newSop->orderPvas()->syncWithoutDetaching($orderPivot);
+                }
+            }
+
+            // Step 5: Audit authorized negative-stock overrides that actually went negative
+            if ($shortages !== []) {
+                foreach ($shortages as $s) {
+                    $newQty = (float) $s['available'] - (float) $s['requested'];
+                    if ($newQty < 0) {
+                        $this->logNegativeStockOverride(
+                            (int) $accountId,
+                            (int) $s['warehouse_id'],
+                            (int) $s['pva_id'],
+                            (float) $s['available'],
+                            $newQty,
+                            (string) ($options['override_reason'] ?? ''),
+                            $accountUserId ? (int) $accountUserId : null,
+                            Pickup::class,
+                            (int) $pickup->id
+                        );
+                    }
                 }
             }
 

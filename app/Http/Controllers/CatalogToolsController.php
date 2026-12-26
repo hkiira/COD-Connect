@@ -11,6 +11,7 @@ use App\Models\Warehouse;
 use App\Http\Controllers\DefaultCodeController;
 use App\Services\CatalogImportExportService;
 use App\Services\CatalogStockService;
+use App\Services\InventorySettingsService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -26,6 +27,7 @@ class CatalogToolsController extends Controller
     public function __construct(
         private readonly CatalogStockService $stock,
         private readonly CatalogImportExportService $files,
+        private readonly InventorySettingsService $inventorySettings,
     ) {
     }
 
@@ -34,6 +36,32 @@ class CatalogToolsController extends Controller
         return (int) getAccountUser()->account_id;
     }
 
+    // region settings
+
+    public function inventorySettings(): JsonResponse
+    {
+        return response()->json([
+            'status' => 'success',
+            'data' => $this->inventorySettings->forAccount($this->accountId()),
+        ]);
+    }
+
+    public function updateInventorySettings(Request $request): JsonResponse
+    {
+        $data = $request->validate([
+            'block_negative_stock' => ['sometimes', 'nullable', 'boolean'],
+            'allow_negative_stock_override' => ['sometimes', 'boolean'],
+            'default_low_stock_threshold' => ['sometimes', 'nullable', 'integer', 'min:1', 'max:65535'],
+        ]);
+
+        return response()->json([
+            'status' => 'success',
+            'data' => $this->inventorySettings->update($this->accountId(), $data),
+        ]);
+    }
+
+    // endregion
+
     // region stock
 
     public function stockAlerts(Request $request): JsonResponse
@@ -41,10 +69,11 @@ class CatalogToolsController extends Controller
         $window = $request->filled('window') ? (int) $request->input('window') : null;
         $coverDays = $request->filled('cover_days') ? (int) $request->input('cover_days') : null;
         $limit = (int) $request->input('limit', 200);
+        $warehouseId = $request->filled('warehouse_id') ? (int) $request->input('warehouse_id') : null;
 
         return response()->json([
             'status' => 'success',
-            'data' => $this->stock->alerts($this->accountId(), $limit, $window, $coverDays),
+            'data' => $this->stock->alerts($this->accountId(), $limit, $window, $coverDays, $warehouseId),
         ]);
     }
 
@@ -228,9 +257,11 @@ class CatalogToolsController extends Controller
     public function stockAdjust(Request $request): JsonResponse
     {
         $data = $request->validate([
-            'warehouse_pva_id' => ['required', 'integer'],
-            'quantity'         => ['required', 'numeric', 'min:0'],
-            'reason'           => ['required', 'string', 'min:3', 'max:255'],
+            'warehouse_pva_id'     => ['required', 'integer'],
+            'quantity'             => ['required', 'numeric'],
+            'reason'               => ['required', 'string', 'min:3', 'max:255'],
+            'force_negative_stock' => ['sometimes', 'boolean'],
+            'override_reason'      => ['sometimes', 'nullable', 'string', 'max:255'],
         ]);
 
         $result = $this->stock->adjust(
@@ -238,7 +269,12 @@ class CatalogToolsController extends Controller
             (int) $data['warehouse_pva_id'],
             (float) $data['quantity'],
             $data['reason'],
-            getAccountUser()->id
+            getAccountUser()->id,
+            [
+                'force_negative_stock' => (bool) ($data['force_negative_stock'] ?? false),
+                'override_reason'      => $data['override_reason'] ?? null,
+                'account_user'         => getAccountUser(),
+            ]
         );
 
         return response()->json(['status' => 'success', 'data' => $result]);

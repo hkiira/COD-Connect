@@ -404,6 +404,8 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
     Route::get('overviews/catalog/quality', [OverviewController::class, 'catalogQuality']);
 
     Route::prefix('catalog-tools')->group(function () {
+        Route::get('inventory-settings', [CatalogToolsController::class, 'inventorySettings']);
+        Route::put('inventory-settings', [CatalogToolsController::class, 'updateInventorySettings']);
         Route::get('stock-alerts', [CatalogToolsController::class, 'stockAlerts']);
         Route::get('stock-reconciliation', [CatalogToolsController::class, 'stockReconciliation']);
         Route::post('stock-adjust', [CatalogToolsController::class, 'stockAdjust']);

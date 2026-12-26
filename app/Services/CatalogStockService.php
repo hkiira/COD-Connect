@@ -7,7 +7,9 @@ use App\Models\Mouvement;
 use App\Models\MouvementPva;
 use App\Models\MouvementType;
 use App\Support\DeliveryMetrics;
+use App\Support\StockGuard;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
 
 /**
@@ -37,9 +39,9 @@ class CatalogStockService
      *
      * @return array{summary: array<string,int|float>, items: array<int,array<string,mixed>>}
      */
-    public function alerts(int $accountId, int $limit = 200, ?int $windowDays = null, ?int $targetCoverDays = null): array
+    public function alerts(int $accountId, int $limit = 200, ?int $windowDays = null, ?int $targetCoverDays = null, ?int $warehouseId = null): array
     {
-        $defaultThreshold = (int) config('inventory.default_low_stock_threshold', 10);
+        $defaultThreshold = app(InventorySettingsService::class)->forAccount($accountId)['default_low_stock_threshold'];
         $window = max(1, $windowDays ?? (int) config('inventory.velocity_window_days', 30));
         $coverDays = max(1, $targetCoverDays ?? $window);
         $statuses = implode(',', self::DEMAND_STATUSES);
@@ -47,14 +49,12 @@ class CatalogStockService
 
         $rows = DB::table('product_variation_attribute as pva')
             ->join('products as p', 'p.id', '=', 'pva.product_id')
-            ->leftJoin('warehouse_pva as w', 'w.product_variation_attribute_id', '=', 'pva.id')
             ->whereNull('pva.deleted_at')->whereNull('p.deleted_at')
             ->where('p.statut', 1)->where('pva.statut', 1)
             ->whereIn('p.id', fn ($q) => $q->select('product_id')->from('account_product')->where('account_id', $accountId))
-            ->groupBy('pva.id', 'p.id', 'p.title', 'p.low_stock_threshold', 'pva.variation_attribute_id', 'pva.code')
+            ->groupBy('pva.id', 'p.id', 'p.title', 'p.low_stock_threshold', 'pva.low_stock_threshold', 'pva.variation_attribute_id', 'pva.code')
             ->selectRaw("pva.id as pva_id, pva.code as pva_code, p.id as product_id, p.title as product_title,
-                COALESCE(NULLIF(p.low_stock_threshold, 0), ?) as threshold,
-                COALESCE(SUM(w.quantity), 0) as stock,
+                COALESCE(NULLIF(pva.low_stock_threshold, 0), NULLIF(p.low_stock_threshold, 0), ?) as threshold,
                 $label as variation,
                 COALESCE(
                     (SELECT s.id FROM suppliers s JOIN supplier_pva sp ON sp.supplier_id = s.id WHERE sp.product_variation_attribute_id = pva.id AND sp.statut = 1 AND s.account_id = ? ORDER BY sp.id DESC LIMIT 1),
@@ -85,16 +85,6 @@ class CatalogStockService
                 (SELECT COALESCE(SUM(op.quantity), 0) FROM order_pva op JOIN orders o ON o.id = op.order_id
                     WHERE op.product_variation_attribute_id = pva.id AND op.deleted_at IS NULL AND o.deleted_at IS NULL
                     AND o.account_id = ? AND o.order_status_id IN (5, 6, 9)) as in_delivery,
-                (SELECT COALESCE(SUM(GREATEST(0, sop.quantity - COALESCE(sop.received_quantity, 0) - COALESCE(sop.cancelled_quantity, 0))), 0)
-                    FROM supplier_order_pva sop
-                    JOIN supplier_orders so ON so.id = sop.supplier_order_id
-                    JOIN suppliers s ON s.id = so.supplier_id
-                    WHERE sop.product_variation_attribute_id = pva.id
-                    AND sop.supplier_receipt_id IS NULL
-                    AND sop.deleted_at IS NULL
-                    AND so.deleted_at IS NULL
-                    AND s.account_id = ?
-                    AND so.statut IN (1, 2)) as pending_supplier_order,
                 (SELECT GROUP_CONCAT(DISTINCT so.code ORDER BY so.id ASC SEPARATOR ', ')
                     FROM supplier_order_pva sop
                     JOIN supplier_orders so ON so.id = sop.supplier_order_id
@@ -115,12 +105,32 @@ class CatalogStockService
                 $accountId,
                 $accountId,
                 $accountId,
-                $accountId,
             ])
-            ->havingRaw('stock <= threshold')
             ->get();
 
-        $items = $rows->map(function ($r) use ($window, $coverDays) {
+        $pvaIds = $rows->pluck('pva_id')->map(fn ($id) => (int) $id)->all();
+        $availability = app(StockAvailabilityService::class)->forPvas($pvaIds, $accountId, $warehouseId);
+
+        $items = $rows->map(function ($r) use ($window, $coverDays, $availability) {
+            $pvaId = (int) $r->pva_id;
+            $avail = $availability[$pvaId] ?? [
+                'on_hand' => 0.0,
+                'reserved' => 0.0,
+                'incoming' => 0.0,
+                'atp' => 0.0,
+                'warehouses' => [],
+            ];
+
+            $onHand = (float) $avail['on_hand'];
+            $reserved = (float) $avail['reserved'];
+            $incoming = (float) $avail['incoming'];
+            $atp = (float) $avail['atp'];
+            $threshold = (int) $r->threshold;
+
+            if ($atp > $threshold && $onHand > $threshold) {
+                return null;
+            }
+
             $sold = (float) $r->sold;
             $deliveredUnits = (float) ($r->delivered_units ?? 0);
             $returnedUnits = (float) ($r->returned_units ?? 0);
@@ -128,15 +138,12 @@ class CatalogStockService
             $grossVelocity = round(($sold + $returnedUnits) / $window, 2);
             $returnRate = DeliveryMetrics::returnRate($deliveredUnits, $returnedUnits);
             $velocity = $netVelocity;
-            $stock = (float) $r->stock;
-            $threshold = (int) $r->threshold;
-            $pendingOrder = (float) ($r->pending_supplier_order ?? 0);
 
             $rawSuggested = $velocity > 0
-                ? (int) max(0, ceil($velocity * $coverDays - max($stock, 0)))
-                : (int) max(0, $threshold - max($stock, 0));
+                ? (int) max(0, ceil($velocity * $coverDays - $atp))
+                : (int) max(0, $threshold - $atp);
 
-            $suggestedAfterPending = (int) max(0, $rawSuggested - $pendingOrder);
+            $suggestedAfterPending = (int) max(0, $rawSuggested - $incoming);
 
             $openCodes = $r->open_order_codes
                 ? array_values(array_filter(explode(', ', (string) $r->open_order_codes)))
@@ -148,33 +155,42 @@ class CatalogStockService
                 'product_id'             => $r->product_id,
                 'product_title'          => $r->product_title,
                 'variation'              => $r->variation,
-                'stock'                  => $stock,
+                'stock'                  => $onHand,
+                'on_hand'                => $onHand,
+                'reserved'               => $reserved,
+                'incoming'               => $incoming,
+                'atp'                    => $atp,
+                'warehouses'             => $avail['warehouses'],
                 'in_delivery'            => (float) $r->in_delivery,
-                'pending_supplier_order' => $pendingOrder,
+                'pending_supplier_order' => $incoming,
                 'open_order_codes'       => $openCodes,
                 'threshold'              => $threshold,
                 'daily_velocity'         => $netVelocity,
                 'net_velocity'           => $netVelocity,
                 'gross_velocity'         => $grossVelocity,
                 'return_rate'            => $returnRate,
-                'days_of_cover'          => $velocity > 0 && $stock > 0 ? round($stock / $velocity, 1) : null,
+                'days_of_cover'          => $velocity > 0 && $atp > 0 ? round($atp / $velocity, 1) : null,
                 'raw_suggested_reorder'  => $rawSuggested,
                 'suggested_reorder'      => $suggestedAfterPending,
                 'supplier_id'            => $r->supplier_id ? (int) $r->supplier_id : null,
                 'supplier_name'          => $r->supplier_name,
                 'supplier_price'         => $r->supplier_price !== null ? (float) $r->supplier_price : null,
-                'level'                  => $stock < 0 ? 'negative' : ($stock == 0 ? 'out' : 'low'),
+                'level'                  => ($onHand < 0 || $atp < 0) ? 'negative' : ($atp == 0 ? 'out' : 'low'),
             ];
-        });
+        })->filter()->values();
 
         $order = ['negative' => 0, 'out' => 1, 'low' => 2];
         $sorted = $items->sort(fn ($a, $b) => [$order[$a['level']], -$a['daily_velocity']] <=> [$order[$b['level']], -$b['daily_velocity']])->values();
+
+        $atpDeficitUnits = (float) $items->sum(fn ($item) => $item['atp'] < 0 ? abs((float) $item['atp']) : 0.0);
 
         return [
             'summary' => [
                 'negative'            => $items->where('level', 'negative')->count(),
                 'out'                 => $items->where('level', 'out')->count(),
                 'low'                 => $items->where('level', 'low')->count(),
+                'reserved_units'      => (float) $items->sum('reserved'),
+                'atp_deficit_units'   => $atpDeficitUnits,
                 'pending_order_units' => (float) $items->sum('pending_supplier_order'),
             ],
             'items' => $sorted->take($limit)->all(),
@@ -257,9 +273,9 @@ class CatalogStockService
      *
      * @return array{old: float, new: float, mouvement_id: int|null}
      */
-    public function adjust(int $accountId, int $warehousePvaId, float $newQuantity, string $reason, ?int $accountUserId): array
+    public function adjust(int $accountId, int $warehousePvaId, float $newQuantity, string $reason, ?int $accountUserId, array $options = []): array
     {
-        return DB::transaction(function () use ($accountId, $warehousePvaId, $newQuantity, $reason, $accountUserId) {
+        return DB::transaction(function () use ($accountId, $warehousePvaId, $newQuantity, $reason, $accountUserId, $options) {
             $line = DB::table('warehouse_pva as w')
                 ->join('warehouses as wh', 'wh.id', '=', 'w.warehouse_id')
                 ->where('w.id', $warehousePvaId)->where('wh.account_id', $accountId)
@@ -273,9 +289,22 @@ class CatalogStockService
             $oldQuantity = (float) $line->quantity;
             $diff = $newQuantity - $oldQuantity;
 
+            if ($newQuantity < 0 && $diff < 0) {
+                StockGuard::checkOrFail(
+                    (int) $line->warehouse_id,
+                    [(int) $line->product_variation_attribute_id => abs($diff)],
+                    [
+                        'account_id' => $accountId,
+                        'account_user' => $options['account_user'] ?? (function_exists('getAccountUser') ? getAccountUser() : null),
+                        'force_negative_stock' => !empty($options['force_negative_stock']),
+                        'override_reason' => $options['override_reason'] ?? $reason,
+                    ]
+                );
+            }
+
             DB::table('warehouse_pva')->where('id', $line->id)->update(['quantity' => $newQuantity, 'updated_at' => now()]);
 
-            DB::table('stock_adjustments')->insert([
+            $auditRow = [
                 'account_id'                      => $accountId,
                 'warehouse_id'                    => $line->warehouse_id,
                 'product_variation_attribute_id'  => $line->product_variation_attribute_id,
@@ -285,7 +314,12 @@ class CatalogStockService
                 'reason'                          => $reason,
                 'created_at'                      => now(),
                 'updated_at'                      => now(),
-            ]);
+            ];
+            if (Schema::hasColumn('stock_adjustments', 'event_type')) {
+                $auditRow['event_type'] = 'adjustment';
+            }
+
+            DB::table('stock_adjustments')->insert($auditRow);
 
             $mouvementId = null;
             if (abs($diff) > 0) {

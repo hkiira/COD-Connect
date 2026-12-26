@@ -914,7 +914,11 @@ class PickupController extends Controller
             $pickup = Pickup::create($pickup_only->all());
             if (isset($request['orders'])) {
                 self::validatePickup(new Request($request['orders']), $pickup);
-                app(\App\Services\StockMovementService::class)->syncPickupExitMovement($pickup);
+                app(\App\Services\StockMovementService::class)->syncPickupExitMovement($pickup, [
+                    'force_negative_stock' => !empty($request['force_negative_stock']),
+                    'override_reason' => $request['override_reason'] ?? null,
+                    'account_user' => getAccountUser(),
+                ]);
             }
             return $pickup->fresh();
         }));
@@ -1345,7 +1349,11 @@ class PickupController extends Controller
 
                 // Always keep the pickup's exit movement synchronized with its active orders and warehouse
                 if (isset($request['ordersToInactive']) || isset($request['ordersToActive']) || isset($request['warehouse_id']) || !$pickup->mouvement_id) {
-                    app(\App\Services\StockMovementService::class)->syncPickupExitMovement($pickup);
+                    app(\App\Services\StockMovementService::class)->syncPickupExitMovement($pickup, [
+                        'force_negative_stock' => !empty($request['force_negative_stock']),
+                        'override_reason' => $request['override_reason'] ?? null,
+                        'account_user' => getAccountUser(),
+                    ]);
                 }
 
                 return Pickup::with('orders')->find($pickup->id);

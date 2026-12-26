@@ -28,6 +28,7 @@ use Illuminate\Support\Facades\Auth;
 use App\Http\Controllers\VariationAttributesController;
 use App\Http\Controllers\HelperFunctions;
 use App\Models\BrandSource;
+use App\Services\StockAvailabilityService;
 use App\Support\ProductOwnership;
 use App\Support\DateRangeNormalizer;
 use App\Support\Products\ProductValidator;
@@ -309,27 +310,21 @@ class ProductController extends Controller
             ],
         ];
 
-        // Get all PVA IDs from products to batch load related data
+        // Get all PVA IDs from products to batch load related data (single query pass, no N+1)
         $pvaIds = collect($products['data'])->flatMap(function ($product) {
             return $product->activePvas->pluck('id');
-        })->unique()->toArray();
+        })->unique()->values()->toArray();
 
-        // Batch load all required data for PVAs
         $orderPvas = !empty($pvaIds) ? OrderPva::whereIn('product_variation_attribute_id', $pvaIds)
-            ->whereIn('order_status_id', [1, 4, 5, 8, 9])
+            ->whereIn('order_status_id', [5, 8, 9])
             ->get()
             ->groupBy('product_variation_attribute_id') : collect();
 
-        $supplierOrderPvas = !empty($pvaIds) ? SupplierOrderPva::whereIn('product_variation_attribute_id', $pvaIds)
-            ->where('statut', 1)
-            ->get()
-            ->groupBy('product_variation_attribute_id') : collect();
+        $availabilityByPva = !empty($pvaIds)
+            ? app(StockAvailabilityService::class)->forPvas($pvaIds, (int) $account)
+            : [];
 
-        $warehousePvas = !empty($pvaIds) ? WarehousePva::whereIn('product_variation_attribute_id', $pvaIds)
-            ->get()
-            ->groupBy('product_variation_attribute_id') : collect();
-
-        $products['data'] = collect($products['data'])->map(function ($product) use ($account, $orderPvas, $supplierOrderPvas, $warehousePvas) {
+        $products['data'] = collect($products['data'])->map(function ($product) use ($account, $orderPvas, $availabilityByPva) {
             $productData = [
                 'id' => $product->id,
                 'title' => $product->title,
@@ -338,27 +333,30 @@ class ProductController extends Controller
                 'image' => $product->principalImage ? collect($product->principalImage->only('id', 'photo', 'photo_dir')) : collect(),
                 'reference' => $product->reference,
                 'created_at' => $product->created_at,
-                'depot_attributes' => $product->activePvas->map(function ($pva) use ($orderPvas, $supplierOrderPvas, $warehousePvas) {
+                'depot_attributes' => $product->activePvas->map(function ($pva) use ($orderPvas, $availabilityByPva) {
                     $pvaOrderPvas = $orderPvas->get($pva->id, collect());
-                    $pvaSupplierOrderPvas = $supplierOrderPvas->get($pva->id, collect());
-                    $pvaWarehousePvas = $warehousePvas->get($pva->id, collect());
-
-                    $deliveryOrders = $pvaOrderPvas->whereIn('order_status_id', [5, 8, 9]);
-                    $pendingOrders = $pvaOrderPvas->whereIn('order_status_id', [1, 4, 5]);
-
-                    $delivery = $deliveryOrders->sum('quantity');
-                    $pending = $pendingOrders->sum('quantity');
-                    $ordered = $pvaSupplierOrderPvas->sum('quantity');
-                    $realStock = $pvaWarehousePvas->sum('quantity');
+                    $delivery = $pvaOrderPvas->sum('quantity');
+                    $avail = $availabilityByPva[(int) $pva->id] ?? [
+                        'on_hand' => 0.0,
+                        'reserved' => 0.0,
+                        'incoming' => 0.0,
+                        'atp' => 0.0,
+                        'warehouses' => [],
+                    ];
 
                     return [
                         'id' => $pva->id,
                         'variation_attributes_id' => $pva->variationAttribute->id ?? null,
                         'delivery' => $delivery,
-                        'real' => $realStock,
-                        'available' => $realStock - $pending,
+                        'real' => $avail['on_hand'],
+                        'available' => $avail['atp'],
+                        'ordered' => $avail['incoming'],
+                        'on_hand' => $avail['on_hand'],
+                        'reserved' => $avail['reserved'],
+                        'atp' => $avail['atp'],
+                        'incoming' => $avail['incoming'],
+                        'warehouses' => $avail['warehouses'],
                         'images' => $pva->images,
-                        'ordered' => $ordered,
                         'attribute' => isset($pva->variationAttribute->childVariationAttributes) ? implode(',', $pva->variationAttribute->childVariationAttributes->map(function ($childV) {
                             return $childV->attribute->title;
                         })->toArray()) : null
@@ -757,23 +755,14 @@ class ProductController extends Controller
 
         $orderPvas = !empty($pvaIds)
             ? OrderPva::whereIn('product_variation_attribute_id', $pvaIds)
-                ->whereIn('order_status_id', [1, 4, 5, 8, 9])
+                ->whereIn('order_status_id', [5, 8, 9])
                 ->get()
                 ->groupBy('product_variation_attribute_id')
             : collect();
 
-        $supplierOrderPvas = !empty($pvaIds)
-            ? SupplierOrderPva::whereIn('product_variation_attribute_id', $pvaIds)
-                ->where('statut', 1)
-                ->get()
-                ->groupBy('product_variation_attribute_id')
-            : collect();
-
-        $warehousePvas = !empty($pvaIds)
-            ? WarehousePva::whereIn('product_variation_attribute_id', $pvaIds)
-                ->get()
-                ->groupBy('product_variation_attribute_id')
-            : collect();
+        $availabilityByPva = !empty($pvaIds)
+            ? app(StockAvailabilityService::class)->forPvas($pvaIds, (int) $account)
+            : [];
 
         $productData = [
             'id' => $product->id,
@@ -783,24 +772,29 @@ class ProductController extends Controller
             'image' => collect($product->principalImage->only('id', 'photo', 'photo_dir')),
             'reference' => $product->reference,
             'created_at' => $product->created_at,
-            'depot_attributes' => $product->activePvas->map(function ($pva) use ($orderPvas, $supplierOrderPvas, $warehousePvas) {
+            'depot_attributes' => $product->activePvas->map(function ($pva) use ($orderPvas, $availabilityByPva) {
                 $pvaOrderPvas = $orderPvas->get($pva->id, collect());
-                $pvaSupplierOrderPvas = $supplierOrderPvas->get($pva->id, collect());
-                $pvaWarehousePvas = $warehousePvas->get($pva->id, collect());
-
-                $deliveryOrders = $pvaOrderPvas->whereIn('order_status_id', [5, 8, 9]);
-                $pendingOrders = $pvaOrderPvas->whereIn('order_status_id', [1, 4, 5]);
-
-                $realStock = $pvaWarehousePvas->sum('quantity');
+                $avail = $availabilityByPva[(int) $pva->id] ?? [
+                    'on_hand' => 0.0,
+                    'reserved' => 0.0,
+                    'incoming' => 0.0,
+                    'atp' => 0.0,
+                    'warehouses' => [],
+                ];
 
                 return [
                     'id' => $pva->id,
                     'variation_attributes_id' => $pva->variationAttribute->id ?? null,
-                    'delivery' => $deliveryOrders->sum('quantity'),
-                    'real' => $realStock,
-                    'available' => $realStock - $pendingOrders->sum('quantity'),
+                    'delivery' => $pvaOrderPvas->sum('quantity'),
+                    'real' => $avail['on_hand'],
+                    'available' => $avail['atp'],
+                    'ordered' => $avail['incoming'],
+                    'on_hand' => $avail['on_hand'],
+                    'reserved' => $avail['reserved'],
+                    'atp' => $avail['atp'],
+                    'incoming' => $avail['incoming'],
+                    'warehouses' => $avail['warehouses'],
                     'images' => $pva->images,
-                    'ordered' => $pvaSupplierOrderPvas->sum('quantity'),
                     'attribute' => isset($pva->variationAttribute->childVariationAttributes)
                         ? implode(',', $pva->variationAttribute->childVariationAttributes->map(function ($childV) {
                             return $childV->attribute->title;

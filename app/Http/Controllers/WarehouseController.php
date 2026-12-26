@@ -11,8 +11,10 @@ use App\Models\ProductVariationAttribute;
 use App\Models\AccountUser;
 use App\Models\Supplier;
 use App\Models\Image;
+use App\Services\StockMovementService;
 use App\Support\Products\ProductFilter;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
 
 class WarehouseController extends Controller
@@ -33,62 +35,120 @@ class WarehouseController extends Controller
         $request['inAccount']=['account_id',getAccountUser()->account_id];
         $filters = HelperFunctions::filterColumns($request, ['id','title']);
         $datas = FilterController::searchs(new Request($request),$model,['id','title'], false,$associated, $filtered);
-        $warehouses= $datas->map(function ($warehouse) {
-            $data['id']=$warehouse->id;
-            $data['code']=$warehouse->code;
-            $data['title']=$warehouse->title;
-            $data['account_id']=$warehouse->account_id;
-            $data['statut']=$warehouse->statut;
-            $data['created_at']=$warehouse->created_at;
-            $data['updated_at']=$warehouse->updated_at;
-            $productDatas = $warehouse->activePvas->map(function ($productVariationAttribute) {
-                if($productVariationAttribute->product){
-                // Créer un tableau avec les données de base du produit
+        $accountId = (int) getAccountUser()->account_id;
+        $allAccountWarehouses = Warehouse::where('account_id', $accountId)
+            ->get(['id', 'warehouse_id', 'warehouse_type_id', 'warehouse_nature_id'])
+            ->keyBy('id');
+
+        $sellableIdsForRoot = function (int $rootId) use ($allAccountWarehouses): array {
+            $descendants = [$rootId => true];
+            $frontier = [$rootId];
+            while ($frontier !== []) {
+                $next = [];
+                foreach ($allAccountWarehouses as $node) {
+                    $nid = (int) $node->id;
+                    if (isset($descendants[$nid])) {
+                        continue;
+                    }
+                    if ($node->warehouse_id !== null && in_array((int) $node->warehouse_id, $frontier, true)) {
+                        $descendants[$nid] = true;
+                        $next[] = $nid;
+                    }
+                }
+                $frontier = $next;
+            }
+
+            $sellable = [];
+            foreach (array_keys($descendants) as $wid) {
+                $node = $allAccountWarehouses->get($wid);
+                if ($node && (int) ($node->warehouse_nature_id ?? 1) === 2) {
+                    continue;
+                }
+                $sellable[] = (int) $wid;
+            }
+
+            return $sellable;
+        };
+
+        $warehouses = $datas->map(function ($warehouse) use ($sellableIdsForRoot) {
+            $data['id'] = $warehouse->id;
+            $data['code'] = $warehouse->code;
+            $data['title'] = $warehouse->title;
+            $data['account_id'] = $warehouse->account_id;
+            $data['statut'] = $warehouse->statut;
+            $data['created_at'] = $warehouse->created_at;
+            $data['updated_at'] = $warehouse->updated_at;
+
+            $sellableWarehouseIds = $sellableIdsForRoot((int) $warehouse->id);
+            $aggregatedRows = $sellableWarehouseIds !== []
+                ? DB::table('warehouse_pva')
+                    ->whereIn('warehouse_id', $sellableWarehouseIds)
+                    ->where('statut', 1)
+                    ->groupBy('product_variation_attribute_id')
+                    ->selectRaw('product_variation_attribute_id, SUM(quantity) as quantity')
+                    ->pluck('quantity', 'product_variation_attribute_id')
+                : collect();
+
+            $pvaModels = $aggregatedRows->isNotEmpty()
+                ? ProductVariationAttribute::with([
+                    'product.images',
+                    'variationAttribute.childVariationAttributes.attribute.typeAttribute',
+                ])->whereIn('id', $aggregatedRows->keys()->all())->get()
+                : collect();
+
+            $productDatas = $pvaModels->map(function ($productVariationAttribute) use ($aggregatedRows) {
+                if ($productVariationAttribute->product) {
                     $pvaData = [
-                        "id" => $productVariationAttribute->id,
-                        "quantity" => $productVariationAttribute->pivot->quantity,
-                        "title" => $productVariationAttribute->product->title,
-                        "created_at" => $productVariationAttribute->product->created_at,
-                        "statut" => $productVariationAttribute->product->statut,
-                        "images" => $productVariationAttribute->product->images,
-                        "product_id" => $productVariationAttribute->product->id
+                        'id' => $productVariationAttribute->id,
+                        'quantity' => (float) ($aggregatedRows[$productVariationAttribute->id] ?? 0),
+                        'title' => $productVariationAttribute->product->title,
+                        'created_at' => $productVariationAttribute->product->created_at,
+                        'statut' => $productVariationAttribute->product->statut,
+                        'images' => $productVariationAttribute->product->images,
+                        'product_id' => $productVariationAttribute->product->id,
                     ];
-                    // Récupérer les variations d'attributs pour chaque produit
-                    $pvaData['variations'] = $productVariationAttribute->variationAttribute->childVariationAttributes->map(function ($childVariationAttribute) {
-                            // Vérifier si l'attribut a un type
-                            if ($childVariationAttribute->attribute->typeAttribute) {
-                                // Retourner les données formatées pour chaque attribut de variation
+                    $pvaData['variations'] = $productVariationAttribute->variationAttribute
+                        ? $productVariationAttribute->variationAttribute->childVariationAttributes->map(function ($childVariationAttribute) {
+                            if ($childVariationAttribute->attribute && $childVariationAttribute->attribute->typeAttribute) {
                                 return [
-                                    "id" => $childVariationAttribute->id,
-                                    "type" => $childVariationAttribute->attribute->typeAttribute->title,
-                                    "value" => $childVariationAttribute->attribute->title
+                                    'id' => $childVariationAttribute->id,
+                                    'type' => $childVariationAttribute->attribute->typeAttribute->title,
+                                    'value' => $childVariationAttribute->attribute->title,
                                 ];
                             }
-                        })->filter(); // Filtrer les valeurs nulles (attributs sans type)
+                            return null;
+                        })->filter()->values()
+                        : collect();
 
                     return $pvaData;
-                } // Retourner les données formatées du produit
+                }
+                return null;
             })->filter();
-            $pvas=[];
-            foreach ($productDatas as $key => $productData) {
-                $pvas[$productData['product_id']][]=["id"=>$productData["id"],"quantity"=>$productData["quantity"],"variations"=>$productData["variations"]];
+
+            $pvas = [];
+            foreach ($productDatas as $productData) {
+                $pvas[$productData['product_id']][] = [
+                    'id' => $productData['id'],
+                    'quantity' => $productData['quantity'],
+                    'variations' => $productData['variations'],
+                ];
             }
-            $data['suppliers']=$warehouse->suppliers;
-            $data['images']=$warehouse->images;
-            
-            $data['users']=$warehouse->users->map(function($user){
+            $data['suppliers'] = $warehouse->suppliers;
+            $data['images'] = $warehouse->images;
+
+            $data['users'] = $warehouse->users->map(function ($user) {
                 return $user->user;
             });
-            $products=[];
-            foreach ($productDatas as $key => $productData) {
-                $products[$productData['product_id']]["product_id"] = $productData['product_id'];
-                $products[$productData['product_id']]["title"] = $productData['title'];
-                $products[$productData['product_id']]["created_at"] = $productData['created_at'];
-                $products[$productData['product_id']]["statut"] = $productData['statut'];
-                $products[$productData['product_id']]["images"] = $productData['images'];
-                $products[$productData['product_id']]["productVariations"]=$pvas[$productData['product_id']];
+            $products = [];
+            foreach ($productDatas as $productData) {
+                $products[$productData['product_id']]['product_id'] = $productData['product_id'];
+                $products[$productData['product_id']]['title'] = $productData['title'];
+                $products[$productData['product_id']]['created_at'] = $productData['created_at'];
+                $products[$productData['product_id']]['statut'] = $productData['statut'];
+                $products[$productData['product_id']]['images'] = $productData['images'];
+                $products[$productData['product_id']]['productVariations'] = $pvas[$productData['product_id']];
             }
-            $data['products']=collect($products)->values();
+            $data['products'] = collect($products)->values();
             return $data;
         });
         $datas =  HelperFunctions::getPagination(collect($warehouses), $filters['pagination']['per_page'], $filters['pagination']['current_page']);
@@ -184,34 +244,10 @@ class WarehouseController extends Controller
     //     }
     // }
 
-    public static function mouve($pvamouvement,$mouvement){
-        $warehousedProduct=null;
-        $warehousePva=null;
-        if($mouvement->from_warehouse){
-            $warehousePva=WarehousePva::where(['warehouse_id'=>$mouvement->from_warehouse,'product_variation_attribute_id'=>$pvamouvement->product_variation_attribute_id])->first();
-            if(!$warehousePva)
-                $warehousePva=WarehousePva::create([
-                    'product_variation_attribute_id'=>$pvamouvement->product_variation_attribute_id,
-                    'quantity'=>0,
-                    'warehouse_id'=>$mouvement->from_warehouse,
-                    'statut'=>1
-                ]);
-        }
-        if($mouvement->to_warehouse){
-            $warehousedProduct=WarehousePva::where(['warehouse_id'=>$mouvement->to_warehouse,'product_variation_attribute_id'=>$pvamouvement->product_variation_attribute_id])->first();
-            if(!$warehousedProduct)
-                $warehousedProduct=WarehousePva::create([
-                    'product_variation_attribute_id'=>$pvamouvement->product_variation_attribute_id,
-                    'quantity'=>0,
-                    'warehouse_id'=>$mouvement->to_warehouse,
-                    'statut'=>1
-                ]);
-        }
-        if($mouvement->from_warehouse)
-            $warehousePva->update(['quantity'=>($warehousePva->quantity-$pvamouvement->quantity)]);
-        if($mouvement->to_warehouse)
-            $warehousedProduct->update(['quantity'=>($warehousedProduct->quantity+$pvamouvement->quantity)]);
-       
+    public static function mouve($pvamouvement, $mouvement, array $options = [])
+    {
+        app(StockMovementService::class)->mouve($pvamouvement, $mouvement, $options);
+
         return "ok";
     }
 

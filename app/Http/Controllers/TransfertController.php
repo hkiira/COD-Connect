@@ -14,7 +14,10 @@ use App\Models\User;
 use App\Models\ProductVariationAttribute;
 use App\Models\SupplierOrderProduct;
 use App\Models\SupplierOrderPva;
+use App\Services\StockMovementService;
+use App\Support\StockGuard;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
 
 class TransfertController extends Controller
@@ -237,55 +240,93 @@ class TransfertController extends Controller
                 'data' => $validator->errors(),
             ]);
         };
-        $transferts = collect($requests->except('_method'))->map(function ($request) {
-            if (isset($request['validate']) && $request['validate'] == 1)
-                $request['statut'] = 2;
-            $transfert_only = collect($request)->only('id', 'from_warehouse', 'to_warehouse', 'description', 'statut');
-            $transfert = Mouvement::find($transfert_only['id']);
-            $transfert->update($transfert_only->all());
-            if (isset($request['productVariationAttributes'])) {
-                //récupérer les ids produits de la commandes 
-                $transfertProducts = MouvementPva::where('mouvement_id', $request['id'])->get();
-                $transfertProductIds = collect($request['productVariationAttributes'])->pluck('id')->toArray();
-                //récupérer les enregistrements a supprimée
-                $mouvementPvaToDeletes = $transfertProducts->map(function ($transfertProduct) use ($transfertProductIds) {
-                    if (!in_array($transfertProduct->product_variation_attribute_id, $transfertProductIds))
-                        return $transfertProduct->id;
-                })->filter();
-                //supprimer les produits manquant
-                $mouvementPvaToDeletes->map(function ($mouvementPvaToDelete) {
-                    $transfertProduct = MouvementPva::find($mouvementPvaToDelete);
-                    $transfertProduct->delete();
-                });
-                foreach ($request['productVariationAttributes'] as $pvaData) {
-                    $isExist = MouvementPva::where(['product_variation_attribute_id' => $pvaData['id'], 'mouvement_id' => $transfert->id, 'statut' => 1])->first();
-                    if ($isExist) {
-                        $isExist->update([
-                            'quantity' => (isset($pvaData['quantity'])) ? $pvaData['quantity'] : $isExist->quantity,
-                            'price' => (isset($pvaData['price'])) ? $pvaData['price'] : $isExist->price,
-                        ]);
-                        if (isset($request['validate']) && $request['validate'] == 1) {
-                            WarehouseController::mouve($isExist, $transfert);
-                        }
-                    } else {
+        $transferts = DB::transaction(function () use ($requests) {
+            $movementService = app(StockMovementService::class);
+            $accountUser = getAccountUser();
+            $accountId = (int) $accountUser->account_id;
 
-                        $newSop = MouvementPva::create([
-                            'product_variation_attribute_id' => $pvaData['id'],
-                            'mouvement_id' => $transfert->id,
-                            'quantity' => $pvaData["quantity"],
-                            'price' => (isset($pvaData['price'])) ? $pvaData['price'] : 0,
-                            'account_user_id' => getAccountUser()->id,
-                            'created_at' => now(),
-                            'updated_at' => now()
-                        ]);
-                        if (isset($request['validate']) && $request['validate'] == 1) {
-                            WarehouseController::mouve($newSop, $transfert);
+            return collect($requests->except('_method'))->map(function ($request) use ($movementService, $accountUser, $accountId) {
+                if (isset($request['validate']) && $request['validate'] == 1) {
+                    $request['statut'] = 2;
+                }
+                $overrideOptions = [
+                    'force_negative_stock' => !empty($request['force_negative_stock']),
+                    'override_reason' => $request['override_reason'] ?? null,
+                    'account_user' => $accountUser,
+                    'account_id' => $accountId,
+                ];
+                $transfert_only = collect($request)->only('id', 'from_warehouse', 'to_warehouse', 'description', 'statut');
+                $transfert = Mouvement::where('id', $transfert_only['id'])->lockForUpdate()->firstOrFail();
+                $transfert->update($transfert_only->all());
+                if (isset($request['productVariationAttributes'])) {
+                    $shortages = [];
+                    $isValidating = isset($request['validate']) && $request['validate'] == 1;
+                    if ($isValidating && $transfert->from_warehouse) {
+                        $demandsByPva = [];
+                        foreach ($request['productVariationAttributes'] as $pvaData) {
+                            $pid = (int) $pvaData['id'];
+                            $qty = (float) $pvaData['quantity'];
+                            if ($pid > 0 && $qty > 0) {
+                                $demandsByPva[$pid] = ($demandsByPva[$pid] ?? 0.0) + $qty;
+                            }
+                        }
+                        ksort($demandsByPva);
+                        $shortages = StockGuard::checkOrFail((int) $transfert->from_warehouse, $demandsByPva, $overrideOptions);
+                    }
+                    $transfertProducts = MouvementPva::where('mouvement_id', $request['id'])->get();
+                    $transfertProductIds = collect($request['productVariationAttributes'])->pluck('id')->toArray();
+                    $mouvementPvaToDeletes = $transfertProducts->map(function ($transfertProduct) use ($transfertProductIds) {
+                        if (!in_array($transfertProduct->product_variation_attribute_id, $transfertProductIds))
+                            return $transfertProduct->id;
+                    })->filter();
+                    $mouvementPvaToDeletes->map(function ($mouvementPvaToDelete) {
+                        $transfertProduct = MouvementPva::find($mouvementPvaToDelete);
+                        $transfertProduct->delete();
+                    });
+                    foreach ($request['productVariationAttributes'] as $pvaData) {
+                        $isExist = MouvementPva::where(['product_variation_attribute_id' => $pvaData['id'], 'mouvement_id' => $transfert->id, 'statut' => 1])->first();
+                        if ($isExist) {
+                            $isExist->update([
+                                'quantity' => (isset($pvaData['quantity'])) ? $pvaData['quantity'] : $isExist->quantity,
+                                'price' => (isset($pvaData['price'])) ? $pvaData['price'] : $isExist->price,
+                            ]);
+                            if ($isValidating) {
+                                $movementService->mouve($isExist, $transfert, array_merge($overrideOptions, ['skip_guard' => true]));
+                            }
+                        } else {
+                            $newSop = MouvementPva::create([
+                                'product_variation_attribute_id' => $pvaData['id'],
+                                'mouvement_id' => $transfert->id,
+                                'quantity' => $pvaData["quantity"],
+                                'price' => (isset($pvaData['price'])) ? $pvaData['price'] : 0,
+                                'account_user_id' => $accountUser->id,
+                                'created_at' => now(),
+                                'updated_at' => now()
+                            ]);
+                            if ($isValidating) {
+                                $movementService->mouve($newSop, $transfert, array_merge($overrideOptions, ['skip_guard' => true]));
+                            }
+                        }
+                    }
+                    foreach ($shortages as $s) {
+                        $newQty = (float) $s['available'] - (float) $s['requested'];
+                        if ($newQty < 0) {
+                            $movementService->logNegativeStockOverride(
+                                $accountId,
+                                (int) $s['warehouse_id'],
+                                (int) $s['pva_id'],
+                                (float) $s['available'],
+                                $newQty,
+                                (string) ($overrideOptions['override_reason'] ?? ''),
+                                (int) $accountUser->id,
+                                Mouvement::class,
+                                (int) $transfert->id
+                            );
                         }
                     }
                 }
-            }
-            $transfert = Mouvement::find($transfert->id);
-            return $transfert;
+                return Mouvement::find($transfert->id);
+            });
         });
         return response()->json([
             'statut' => 1,

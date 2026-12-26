@@ -720,7 +720,11 @@ class SupplierReceiptController extends Controller
 
                 // 1. If the receipt was previously validated, deallocate FIFO & roll back stock first
                 if ((int) $supplierReceipt->statut >= SupplierReceipt::STATUS_VALIDATED) {
-                    $procurementService->unvalidateReceipt($supplierReceipt);
+                    $procurementService->unvalidateReceipt($supplierReceipt, [
+                        'force_negative_stock' => !empty($request['force_negative_stock']),
+                        'override_reason' => $request['override_reason'] ?? null,
+                        'account_user' => $accountUser,
+                    ]);
                     $supplierReceipt = $supplierReceipt->fresh();
                 }
 
@@ -832,7 +836,7 @@ class SupplierReceiptController extends Controller
     /**
      * Unvalidate (Dévalider) a validated SupplierReceipt back to Draft (POST api/supplier_receipts/{id}/unvalidate)
      */
-    public function unvalidateReceiptAction($id, SupplierProcurementService $procurementService)
+    public function unvalidateReceiptAction(Request $request, $id, SupplierProcurementService $procurementService)
     {
         $supplierReceipt = $this->findOwnedReceipt($id);
         if (! $supplierReceipt) {
@@ -842,7 +846,11 @@ class SupplierReceiptController extends Controller
             ], 404);
         }
 
-        $updated = $procurementService->unvalidateReceipt($supplierReceipt);
+        $updated = $procurementService->unvalidateReceipt($supplierReceipt, [
+            'force_negative_stock' => $request->boolean('force_negative_stock'),
+            'override_reason' => $request->input('override_reason'),
+            'account_user' => getAccountUser(),
+        ]);
 
         return response()->json([
             'statut' => 1,

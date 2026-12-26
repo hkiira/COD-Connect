@@ -22,7 +22,10 @@ class SupplierOrderPva extends Model
         'price',
         'account_user_id',
         'sop_type_id',
-        'statut'
+        'statut',
+        'wac_before',
+        'wac_after',
+        'stock_before_wac',
     ];
 
     public function supplierOrder()

@@ -12,8 +12,15 @@ class ProductVariationAttribute extends Model
     protected $table = 'product_variation_attribute';
     protected $casts = [
         'meta' => 'array', // Auto-casts JSON to an array
+        'low_stock_threshold' => 'integer',
+        'wac_cost' => 'decimal:4',
+        'last_receipt_cost' => 'decimal:4',
     ];
-    protected $fillable = ['code', 'barcode', 'meta', 'product_id', 'variation_attribute_id', 'product_variation_attribute_id', 'quantity', 'account_id', 'statut'];
+    protected $fillable = [
+        'code', 'barcode', 'meta', 'product_id', 'variation_attribute_id',
+        'product_variation_attribute_id', 'quantity', 'account_id', 'statut',
+        'low_stock_threshold', 'wac_cost', 'last_receipt_cost',
+    ];
     public function offers()
     {
         return $this->morphToMany(Offer::class, 'offerable')

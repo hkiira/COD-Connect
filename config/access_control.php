@@ -284,6 +284,10 @@ return [
         'overviews/logistics/billing/orders' => ['GET' => 'reports.view'],
         'overviews/logistics/billing/dispute-export' => ['GET' => 'reports.view'],
         'overviews*' => ['GET' => 'reports.view', '*' => 'reports.view'],
+        'catalog-tools/inventory-settings' => [
+            'GET' => ['catalog.view', 'inventory.view', 'settings.manage'],
+            'PUT' => ['inventory.manage', 'settings.manage'],
+        ],
         'catalog-tools*' => ['GET' => 'catalog.view', '*' => 'catalog.manage'],
         'afra*' => ['GET' => 'integrations.manage', '*' => 'integrations.manage'],
         'review-questions*' => ['GET' => 'orders.view', '*' => 'orders.edit'],

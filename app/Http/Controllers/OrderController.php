@@ -609,62 +609,13 @@ class OrderController extends Controller
             return [];
         }
 
-        // 1. Physical stock in active warehouses (statut = 1)
-        $warehouseStocks = WarehousePva::whereIn('product_variation_attribute_id', $pvaIds)
-            ->where('statut', 1)
-            ->groupBy('product_variation_attribute_id')
-            ->selectRaw('product_variation_attribute_id, COALESCE(SUM(quantity), 0) as physical_stock')
-            ->pluck('physical_stock', 'product_variation_attribute_id');
+        $resolvedAccountId = $accountId ?: (function_exists('getAccountUser') ? (getAccountUser()?->account_id ?: null) : null);
 
-        // 2. Confirmed products reserving real stock virtually before delivery/pickup (statuses 4: Confirmed, 5: In preparation)
-        $confirmedQuery = OrderPva::whereIn('product_variation_attribute_id', $pvaIds)
-            ->whereNull('deleted_at')
-            ->where(function ($q) {
-                $q->whereIn('order_status_id', [4, 5])
-                  ->orWhere(function ($sub) {
-                      $sub->whereNull('order_status_id')
-                          ->whereHas('order', fn ($oq) => $oq->whereIn('order_status_id', [4, 5]));
-                  })
-                  ->orWhereHas('order', function ($oq) {
-                      $oq->whereIn('order_status_id', [4, 5])
-                         ->whereNotIn('order_pva.order_status_id', [2, 3, 8]);
-                  });
-            })
-            ->whereHas('order', function ($oq) {
-                $oq->whereNull('pickup_id')->whereNull('shipment_id');
-            });
-        if ($accountId) {
-            $confirmedQuery->whereHas('order', fn ($oq) => $oq->where('account_id', $accountId));
-        }
-        $confirmedStocks = $confirmedQuery->groupBy('product_variation_attribute_id')
-            ->selectRaw('product_variation_attribute_id, COALESCE(SUM(quantity), 0) as confirmed_qty')
-            ->pluck('confirmed_qty', 'product_variation_attribute_id');
+        $availabilityByPva = $resolvedAccountId
+            ? app(\App\Services\StockAvailabilityService::class)->forPvas($pvaIds, (int) $resolvedAccountId)
+            : [];
 
-        // 3. Open orders reserving stock before delivery (statuses 1: Pending, 4: Confirmed, 5: In preparation)
-        $pendingQuery = OrderPva::whereIn('product_variation_attribute_id', $pvaIds)
-            ->whereNull('deleted_at')
-            ->where(function ($q) {
-                $q->whereIn('order_status_id', [1, 4, 5])
-                  ->orWhere(function ($sub) {
-                      $sub->whereNull('order_status_id')
-                          ->whereHas('order', fn ($oq) => $oq->whereIn('order_status_id', [1, 4, 5]));
-                  })
-                  ->orWhereHas('order', function ($oq) {
-                      $oq->whereIn('order_status_id', [1, 4, 5])
-                         ->whereNotIn('order_pva.order_status_id', [2, 3, 8]);
-                  });
-            })
-            ->whereHas('order', function ($oq) {
-                $oq->whereNull('pickup_id')->whereNull('shipment_id');
-            });
-        if ($accountId) {
-            $pendingQuery->whereHas('order', fn ($oq) => $oq->where('account_id', $accountId));
-        }
-        $pendingStocks = $pendingQuery->groupBy('product_variation_attribute_id')
-            ->selectRaw('product_variation_attribute_id, COALESCE(SUM(quantity), 0) as pending_qty')
-            ->pluck('pending_qty', 'product_variation_attribute_id');
-
-        // 4. En souffrance (trouble / delayed delivery: status 8 or 9)
+        // En souffrance (trouble / delayed delivery: status 8 or 9)
         $troubleQuery = OrderPva::whereIn('product_variation_attribute_id', $pvaIds)
             ->whereNull('deleted_at')
             ->where(function ($q) {
@@ -673,52 +624,40 @@ class OrderController extends Controller
                       $oq->whereIn('order_status_id', [8, 9]);
                   });
             });
-        if ($accountId) {
-            $troubleQuery->whereHas('order', fn ($oq) => $oq->where('account_id', $accountId));
+        if ($resolvedAccountId) {
+            $troubleQuery->whereHas('order', fn ($oq) => $oq->where('account_id', $resolvedAccountId));
         }
         $troubleStocks = $troubleQuery->groupBy('product_variation_attribute_id')
             ->selectRaw('product_variation_attribute_id, COALESCE(SUM(quantity), 0) as trouble_qty')
             ->pluck('trouble_qty', 'product_variation_attribute_id');
 
-        // 5. En attente d'arrivage men les supplier orders (supplier_order_pva where supplier_receipt_id is null)
-        $arrivingQuery = SupplierOrderPva::whereIn('product_variation_attribute_id', $pvaIds)
-            ->whereNull('deleted_at')
-            ->whereNull('supplier_receipt_id')
-            ->whereHas('supplierOrder', function ($q) use ($accountId) {
-                $q->whereNull('deleted_at')->where('statut', '!=', 3);
-                if ($accountId) {
-                    $q->where(function ($sq) use ($accountId) {
-                        $sq->whereHas('supplier', fn ($sup) => $sup->where('account_id', $accountId))
-                           ->orWhereHas('warehouse', fn ($wh) => $wh->where('account_id', $accountId))
-                           ->orWhereHas('accountUser', fn ($au) => $au->where('account_id', $accountId));
-                    });
-                }
-            });
-        $arrivingStocks = $arrivingQuery->groupBy('product_variation_attribute_id')
-            ->selectRaw('product_variation_attribute_id, COALESCE(SUM(quantity), 0) as arriving_qty')
-            ->pluck('arriving_qty', 'product_variation_attribute_id');
-
         $result = [];
         foreach ($pvaIds as $id) {
-            $physical = (int) ($warehouseStocks[$id] ?? 0);
-            $confirmed = (int) ($confirmedStocks[$id] ?? 0);
-            $pending = (int) ($pendingStocks[$id] ?? 0);
+            $avail = $availabilityByPva[$id] ?? [
+                'on_hand' => 0.0,
+                'reserved' => 0.0,
+                'incoming' => 0.0,
+                'atp' => 0.0,
+            ];
+            $onHand = (float) $avail['on_hand'];
+            $reserved = (float) $avail['reserved'];
+            $atp = (float) $avail['atp'];
+            $incoming = (float) $avail['incoming'];
             $trouble = (int) ($troubleStocks[$id] ?? 0);
-            $arriving = (int) ($arrivingStocks[$id] ?? 0);
-
-            // Virtually decrement confirmed orders from real stock: real = physical - confirmed
-            $real = $physical - $confirmed;
-            $available = $physical - $pending;
 
             $result[$id] = [
-                'physical_stock' => $physical,
-                'confirmed_stock' => $confirmed,
-                'available_stock' => $available,
-                'real_stock' => $real,
+                'physical_stock' => $onHand,
+                'confirmed_stock' => $reserved,
+                'available_stock' => $atp,
+                'real_stock' => $atp,
                 'souffrance_quantity' => $trouble,
                 'souffrance' => $trouble,
-                'arriving_stock' => $arriving,
-                'incoming_stock' => $arriving,
+                'arriving_stock' => $incoming,
+                'incoming_stock' => $incoming,
+                'on_hand' => $onHand,
+                'reserved' => $reserved,
+                'atp' => $atp,
+                'incoming' => $incoming,
             ];
         }
 

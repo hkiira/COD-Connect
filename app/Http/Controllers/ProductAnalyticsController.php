@@ -14,6 +14,7 @@ use App\Support\DateRangeNormalizer;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 
 class ProductAnalyticsController extends Controller
 {
@@ -248,6 +249,9 @@ class ProductAnalyticsController extends Controller
             $adjQuery->where('sa.warehouse_id', (int) $request->input('warehouse_id'));
         }
 
+        $hasEventType = Schema::hasColumn('stock_adjustments', 'event_type');
+        $eventTypeSelect = $hasEventType ? 'sa.event_type,' : "'adjustment' as event_type,";
+
         $rawAdjustments = $adjQuery->selectRaw("
             sa.id,
             sa.created_at,
@@ -260,6 +264,7 @@ class ProductAnalyticsController extends Controller
             sa.new_quantity,
             (sa.new_quantity - sa.old_quantity) as quantity_diff,
             sa.reason,
+            $eventTypeSelect
             u.name as user_name
         ")
             ->orderByDesc('sa.created_at')
@@ -268,11 +273,17 @@ class ProductAnalyticsController extends Controller
 
         $adjustmentItems = $rawAdjustments->map(function ($row) {
             $diff = (float) $row->quantity_diff;
+            $eventType = (string) ($row->event_type ?? 'adjustment');
+            $typeLabel = $eventType === 'negative_stock_override'
+                ? 'Forçage stock négatif'
+                : "Ajustement d'inventaire";
+
             return [
                 'id' => "adj-{$row->id}",
                 'date' => $row->created_at,
                 'type' => 'adjustment',
-                'type_label' => "Ajustement d'inventaire",
+                'event_type' => $eventType,
+                'type_label' => $typeLabel,
                 'direction' => $diff >= 0 ? 'in' : 'out',
                 'quantity' => $diff,
                 'variation' => $row->variation ?: ($row->pva_code ?: 'Standard'),
@@ -345,6 +356,17 @@ class ProductAnalyticsController extends Controller
                         'in_transit_orders' => 0,
                         'in_trouble_orders' => 0,
                         'total_revenue' => 0,
+                        'avg_unit_cost' => null,
+                        'total_cogs' => 0,
+                        'cost_coverage_pct' => null,
+                        'uncosted_revenue' => 0,
+                        'gross_margin' => null,
+                        'gross_margin_pct' => null,
+                        'delivery_fees' => 0,
+                        'return_fees' => 0,
+                        'cod_fee_drag' => 0,
+                        'cod_net_margin' => null,
+                        'cod_net_margin_pct' => null,
                         'delivery_rate' => null,
                         'return_rate' => null,
                         'current_real_stock' => 0,
@@ -447,19 +469,39 @@ class ProductAnalyticsController extends Controller
             'revenue' => round((float) $r->revenue, 2),
         ])->all();
 
-        // 3. Breakdown by Variation
+        // 3. Breakdown by Variation (including moving WAC & tenant-scoped supplier cost fallback)
+        $hasWacCol = Schema::hasColumn('product_variation_attribute', 'wac_cost');
+        $hasLastReceiptCol = Schema::hasColumn('product_variation_attribute', 'last_receipt_cost');
+        $wacSelect = $hasWacCol ? 'pva.wac_cost,' : 'NULL as wac_cost,';
+        $lastReceiptSelect = $hasLastReceiptCol ? 'pva.last_receipt_cost,' : 'NULL as last_receipt_cost,';
+
         $variationStatsRaw = DB::table('product_variation_attribute as pva')
             ->where('pva.product_id', $id)
             ->whereNull('pva.deleted_at')
             ->leftJoin('warehouse_pva as wp', 'wp.product_variation_attribute_id', '=', 'pva.id')
             ->groupBy('pva.id', 'pva.code', 'pva.variation_attribute_id')
+            ->when($hasWacCol, fn ($q) => $q->groupBy('pva.wac_cost'))
+            ->when($hasLastReceiptCol, fn ($q) => $q->groupBy('pva.last_receipt_cost'))
             ->selectRaw("
                 pva.id as pva_id,
                 pva.code as pva_code,
+                $wacSelect
+                $lastReceiptSelect
                 $label as variation,
                 COALESCE(SUM(wp.quantity), 0) as real_stock
             ")
             ->get();
+
+        $supplierAvgByPva = DB::table('supplier_pva as sp')
+            ->join('suppliers as s', 's.id', '=', 'sp.supplier_id')
+            ->whereIn('sp.product_variation_attribute_id', $pvaIds)
+            ->where('s.account_id', $accountId)
+            ->where('sp.price', '>', 0)
+            ->groupBy('sp.product_variation_attribute_id')
+            ->selectRaw('sp.product_variation_attribute_id as pva_id, AVG(sp.price) as avg_price')
+            ->pluck('avg_price', 'pva_id');
+
+        $productCostPrice = (float) ($product->cost_price ?? 0);
 
         $pvaSalesQuery = (clone $ordersQuery)->selectRaw("
             op.product_variation_attribute_id as pva_id,
@@ -470,15 +512,162 @@ class ProductAnalyticsController extends Controller
             COALESCE(SUM(CASE WHEN o.order_status_id IN (7, 10) THEN op.price * op.quantity ELSE 0 END), 0) as revenue
         ")->groupBy('op.product_variation_attribute_id')->get()->keyBy('pva_id');
 
-        $variations = $variationStatsRaw->map(function ($row) use ($pvaSalesQuery) {
-            $sales = $pvaSalesQuery->get($row->pva_id);
+        // SAFEGUARD 2: Prorate order carrier fees across lines by revenue share (fallback to quantity share when order total rev <= 0)
+        $feeLinesQuery = DB::table('order_pva as op')
+            ->join('orders as o', 'o.id', '=', 'op.order_id')
+            ->whereIn('op.product_variation_attribute_id', $pvaIds)
+            ->where('o.account_id', $accountId)
+            ->whereIn('o.order_status_id', [7, 10, 11])
+            ->whereNull('op.deleted_at')
+            ->whereNull('o.deleted_at')
+            ->whereRaw('COALESCE(op.order_status_id, 0) NOT IN (2, 3)');
+
+        if ($dateFrom) {
+            $feeLinesQuery->where('o.created_at', '>=', $dateFrom);
+        }
+        if ($dateTo) {
+            $feeLinesQuery->where('o.created_at', '<=', $dateTo);
+        }
+        if (!$isCustomRange && $startDate) {
+            $feeLinesQuery->where('o.created_at', '>=', $startDate);
+        }
+
+        $feeLines = $feeLinesQuery->selectRaw('
+            o.id as order_id,
+            o.order_status_id,
+            COALESCE(NULLIF(o.real_carrier_price, 0), NULLIF(o.carrier_price, 0), 0) as carrier_fee,
+            op.product_variation_attribute_id as pva_id,
+            op.price,
+            op.quantity
+        ')->get();
+
+        $deliveryFeesByPva = [];
+        $returnFeesByPva = [];
+
+        if ($feeLines->isNotEmpty()) {
+            $feeOrderIds = $feeLines->pluck('order_id')->unique()->values()->all();
+            $orderTotals = DB::table('order_pva as op_all')
+                ->whereIn('op_all.order_id', $feeOrderIds)
+                ->whereNull('op_all.deleted_at')
+                ->whereRaw('COALESCE(op_all.order_status_id, 0) NOT IN (2, 3)')
+                ->groupBy('op_all.order_id')
+                ->selectRaw('
+                    op_all.order_id,
+                    COALESCE(SUM(op_all.price * op_all.quantity), 0) as total_rev,
+                    COALESCE(SUM(op_all.quantity), 0) as total_qty
+                ')
+                ->get()
+                ->keyBy('order_id');
+
+            foreach ($feeLines as $fl) {
+                $carrierFee = (float) $fl->carrier_fee;
+                if ($carrierFee <= 0) {
+                    continue;
+                }
+                $totals = $orderTotals->get($fl->order_id);
+                $orderTotalRev = (float) ($totals->total_rev ?? 0);
+                $orderTotalQty = (float) ($totals->total_qty ?? 0);
+                $lineQty = (float) $fl->quantity;
+                $lineRev = (float) $fl->price * $lineQty;
+
+                if ($orderTotalRev > 0) {
+                    $share = $lineRev / $orderTotalRev;
+                } elseif ($orderTotalQty > 0) {
+                    $share = $lineQty / $orderTotalQty;
+                } else {
+                    $share = 0.0;
+                }
+
+                $prorated = $carrierFee * $share;
+                $pvaId = (int) $fl->pva_id;
+
+                if (in_array((int) $fl->order_status_id, [7, 10], true)) {
+                    $deliveryFeesByPva[$pvaId] = ($deliveryFeesByPva[$pvaId] ?? 0.0) + $prorated;
+                } elseif ((int) $fl->order_status_id === 11) {
+                    $returnFeesByPva[$pvaId] = ($returnFeesByPva[$pvaId] ?? 0.0) + $prorated;
+                }
+            }
+        }
+
+        $totalDeliveredRevenue = (float) ($kpisRaw->total_revenue ?? 0);
+        $costedRevenue = 0.0;
+        $uncostedRevenue = 0.0;
+        $totalCogs = 0.0;
+        $costedUnits = 0.0;
+        $unitCostSamples = [];
+        $totalDeliveryFees = 0.0;
+        $totalReturnFees = 0.0;
+
+        $variations = $variationStatsRaw->map(function ($row) use (
+            $pvaSalesQuery,
+            $supplierAvgByPva,
+            $productCostPrice,
+            $deliveryFeesByPva,
+            $returnFeesByPva,
+            &$costedRevenue,
+            &$uncostedRevenue,
+            &$totalCogs,
+            &$costedUnits,
+            &$unitCostSamples,
+            &$totalDeliveryFees,
+            &$totalReturnFees
+        ) {
+            $pvaId = (int) $row->pva_id;
+            $sales = $pvaSalesQuery->get($pvaId);
             $uOrdered = (float) ($sales->units_ordered ?? 0);
             $uDelivered = (float) ($sales->units_delivered ?? 0);
             $uReturned = (float) ($sales->units_returned ?? 0);
             $revenue = (float) ($sales->revenue ?? 0);
 
+            $wacCost = $row->wac_cost !== null && (float) $row->wac_cost > 0 ? round((float) $row->wac_cost, 4) : null;
+            $lastReceiptCost = $row->last_receipt_cost !== null && (float) $row->last_receipt_cost > 0 ? round((float) $row->last_receipt_cost, 4) : null;
+            $supplierCost = isset($supplierAvgByPva[$pvaId]) && (float) $supplierAvgByPva[$pvaId] > 0 ? round((float) $supplierAvgByPva[$pvaId], 4) : null;
+
+            if ($wacCost !== null) {
+                $unitCost = $wacCost;
+                $costSource = 'wac';
+            } elseif ($productCostPrice > 0) {
+                $unitCost = round($productCostPrice, 4);
+                $costSource = 'product';
+            } elseif ($supplierCost !== null) {
+                $unitCost = $supplierCost;
+                $costSource = 'supplier';
+            } else {
+                $unitCost = null;
+                $costSource = 'none';
+            }
+
+            $deliveryFees = (float) ($deliveryFeesByPva[$pvaId] ?? 0.0);
+            $returnFees = (float) ($returnFeesByPva[$pvaId] ?? 0.0);
+            $codFeeDrag = $deliveryFees + $returnFees;
+
+            $totalDeliveryFees += $deliveryFees;
+            $totalReturnFees += $returnFees;
+
+            $cogs = null;
+            $grossMargin = null;
+            $grossMarginPct = null;
+            $codNetMargin = null;
+            $codNetMarginPct = null;
+
+            if ($unitCost !== null) {
+                $unitCostSamples[] = $unitCost;
+                $lineCogs = $uDelivered * $unitCost;
+                $cogs = round($lineCogs, 2);
+                $grossMargin = round($revenue - $lineCogs, 2);
+                $grossMarginPct = $revenue > 0 ? round((($revenue - $lineCogs) / $revenue) * 100, 2) : null;
+                $codNetMargin = round($revenue - $lineCogs - $codFeeDrag, 2);
+                $codNetMarginPct = $revenue > 0 ? round((($revenue - $lineCogs - $codFeeDrag) / $revenue) * 100, 2) : null;
+
+                $costedRevenue += $revenue;
+                $totalCogs += $lineCogs;
+                $costedUnits += $uDelivered;
+            } else {
+                $uncostedRevenue += $revenue;
+            }
+
             return [
-                'pva_id' => $row->pva_id,
+                'pva_id' => $pvaId,
                 'pva_code' => $row->pva_code,
                 'variation' => $row->variation ?: ($row->pva_code ?: 'Standard'),
                 'real_stock' => (float) $row->real_stock,
@@ -489,8 +678,32 @@ class ProductAnalyticsController extends Controller
                 'revenue' => round($revenue, 2),
                 'delivery_rate' => DeliveryMetrics::deliveryRate($uDelivered, $uReturned),
                 'return_rate' => DeliveryMetrics::returnRate($uDelivered, $uReturned),
+                'unit_cost' => $unitCost,
+                'wac_cost' => $wacCost,
+                'last_receipt_cost' => $lastReceiptCost,
+                'cost_source' => $costSource,
+                'cogs' => $cogs,
+                'gross_margin' => $grossMargin,
+                'gross_margin_pct' => $grossMarginPct,
+                'delivery_fees' => round($deliveryFees, 2),
+                'return_fees' => round($returnFees, 2),
+                'cod_fee_drag' => round($codFeeDrag, 2),
+                'cod_net_margin' => $codNetMargin,
+                'cod_net_margin_pct' => $codNetMarginPct,
             ];
         })->all();
+
+        $totalCodFeeDrag = $totalDeliveryFees + $totalReturnFees;
+        $avgUnitCost = $costedUnits > 0
+            ? round($totalCogs / $costedUnits, 2)
+            : (count($unitCostSamples) > 0 ? round(array_sum($unitCostSamples) / count($unitCostSamples), 2) : null);
+        $costCoveragePct = $totalDeliveredRevenue > 0
+            ? round(($costedRevenue / $totalDeliveredRevenue) * 100, 2)
+            : null;
+        $overallGrossMargin = $costedRevenue > 0 ? round($costedRevenue - $totalCogs, 2) : null;
+        $overallGrossMarginPct = $costedRevenue > 0 ? round((($costedRevenue - $totalCogs) / $costedRevenue) * 100, 2) : null;
+        $overallCodNetMargin = $costedRevenue > 0 ? round(($costedRevenue - $totalCogs) - $totalCodFeeDrag, 2) : null;
+        $overallCodNetMarginPct = $costedRevenue > 0 ? round(((($costedRevenue - $totalCogs) - $totalCodFeeDrag) / $costedRevenue) * 100, 2) : null;
 
         $statusDistribution = [
             'delivered'    => $deliveredOrders,
@@ -518,8 +731,19 @@ class ProductAnalyticsController extends Controller
                     'out_of_stock_orders' => (int) ($kpisRaw->out_of_stock_orders ?? 0),
                     'in_transit_orders' => (int) ($kpisRaw->in_transit_orders ?? 0),
                     'in_trouble_orders' => (int) ($kpisRaw->in_trouble_orders ?? 0),
-                    'total_revenue' => round((float) ($kpisRaw->total_revenue ?? 0), 2),
-                    'avg_order_value' => $deliveredOrders > 0 ? round((float) ($kpisRaw->total_revenue ?? 0) / $deliveredOrders, 2) : 0,
+                    'total_revenue' => round($totalDeliveredRevenue, 2),
+                    'avg_order_value' => $deliveredOrders > 0 ? round($totalDeliveredRevenue / $deliveredOrders, 2) : 0,
+                    'avg_unit_cost' => $avgUnitCost,
+                    'total_cogs' => round($totalCogs, 2),
+                    'cost_coverage_pct' => $costCoveragePct,
+                    'uncosted_revenue' => round($uncostedRevenue, 2),
+                    'gross_margin' => $overallGrossMargin,
+                    'gross_margin_pct' => $overallGrossMarginPct,
+                    'delivery_fees' => round($totalDeliveryFees, 2),
+                    'return_fees' => round($totalReturnFees, 2),
+                    'cod_fee_drag' => round($totalCodFeeDrag, 2),
+                    'cod_net_margin' => $overallCodNetMargin,
+                    'cod_net_margin_pct' => $overallCodNetMarginPct,
                     'delivery_rate' => $deliveryRate,
                     'return_rate' => $returnRate,
                     'current_real_stock' => $currentRealStock,

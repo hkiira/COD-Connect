@@ -14,7 +14,10 @@ use App\Models\AccountUser;
 use App\Models\Account;
 use App\Models\Warehouse;
 use App\Models\User;
+use App\Services\StockMovementService;
+use App\Support\StockGuard;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
 
 class DeplacementController extends Controller
@@ -268,10 +271,6 @@ class DeplacementController extends Controller
                     if (!$warehousePva) {
                         $fail("Warehouse product not found");
                     }
-                    $quantity = (float) ($requests[$firstIndex]['productVariationAttributes'][$keys[2] ?? null]['quantity'] ?? 0);
-                    if ($message = \App\Support\StockGuard::insufficient((int) $warehouseId, (int) $value, $quantity)) {
-                        $fail($message);
-                    }
                 },
             ],
             '*.productVariationAttributes.*.quantity' => 'required|numeric',
@@ -283,62 +282,103 @@ class DeplacementController extends Controller
                 'data' => $validator->errors(),
             ]);
         };
-        $deplacements = collect($requests->except('_method'))->map(function ($request) {
-            $request["account_user_id"] = getAccountUser()->id;
-            $account_id = getAccountUser()->account_id;
-            $request['code'] = DefaultCodeController::getAccountCode('Deplacement', $account_id);
-            $request['mouvement_type_id'] = 1;
-            $deplacement_only = collect($request)->only('code', 'mouvement_type_id', 'from_warehouse', 'to_warehouse', 'description', 'statut', 'account_user_id');
-            $deplacement = Mouvement::create($deplacement_only->all());
-            if (isset($request['productVariationAttributes'])) {
-                if ($deplacement->statut == 1) {
-                    $inventoryAfter[] = [
-                        "mouvement_id" => $deplacement->id,
-                        "inventory_type_id" => 2,
-                        "warehouse_id" => $deplacement->from_warehouse,
-                        "productVariationAttributes" => collect($request['productVariationAttributes'])->pluck('id')->toArray()
-                    ];
-                    $inventoryAfter[] = [
-                        "mouvement_id" => $deplacement->id,
-                        "inventory_type_id" => 2,
-                        "warehouse_id" => $deplacement->to_warehouse,
-                        "productVariationAttributes" => collect($request['productVariationAttributes'])->pluck('id')->toArray()
-                    ];
-                    InventoryController::store(new Request($inventoryAfter));
-                }
-                foreach ($request['productVariationAttributes'] as $pvaData) {
-                    $newSop = MouvementPva::create([
-                        'product_variation_attribute_id' => $pvaData["id"],
-                        'mouvement_id' => $deplacement->id,
-                        'quantity' => $pvaData["quantity"],
-                        'price' => (isset($pvaData["price"])) ? $pvaData["price"] : 0,
-                        'account_user_id' => getAccountUser()->id,
-                        'created_at' => now(),
-                        'updated_at' => now(),
-                        'sop_type_id' => 1,
-                    ]);
+        $deplacements = DB::transaction(function () use ($requests) {
+            $movementService = app(StockMovementService::class);
+            $accountUser = getAccountUser();
+            $account_id = (int) $accountUser->account_id;
+
+            return collect($requests->except('_method'))->map(function ($request) use ($movementService, $accountUser, $account_id) {
+                $request["account_user_id"] = $accountUser->id;
+                $request['code'] = DefaultCodeController::getAccountCode('Deplacement', $account_id);
+                $request['mouvement_type_id'] = 1;
+                $overrideOptions = [
+                    'force_negative_stock' => !empty($request['force_negative_stock']),
+                    'override_reason' => $request['override_reason'] ?? null,
+                    'account_user' => $accountUser,
+                    'account_id' => $account_id,
+                ];
+                $deplacement_only = collect($request)->only('code', 'mouvement_type_id', 'from_warehouse', 'to_warehouse', 'description', 'statut', 'account_user_id');
+                $deplacement = Mouvement::create($deplacement_only->all());
+                if (isset($request['productVariationAttributes'])) {
+                    $shortages = [];
+                    if ((int) $deplacement->statut === 1 && $deplacement->from_warehouse) {
+                        $demandsByPva = [];
+                        foreach ($request['productVariationAttributes'] as $pvaData) {
+                            $pid = (int) $pvaData['id'];
+                            $qty = (float) $pvaData['quantity'];
+                            if ($pid > 0 && $qty > 0) {
+                                $demandsByPva[$pid] = ($demandsByPva[$pid] ?? 0.0) + $qty;
+                            }
+                        }
+                        ksort($demandsByPva);
+                        $shortages = StockGuard::checkOrFail((int) $deplacement->from_warehouse, $demandsByPva, $overrideOptions);
+                    }
 
                     if ($deplacement->statut == 1) {
-                        WarehouseController::mouve($newSop, $deplacement);
+                        $inventoryAfter[] = [
+                            "mouvement_id" => $deplacement->id,
+                            "inventory_type_id" => 2,
+                            "warehouse_id" => $deplacement->from_warehouse,
+                            "productVariationAttributes" => collect($request['productVariationAttributes'])->pluck('id')->toArray()
+                        ];
+                        $inventoryAfter[] = [
+                            "mouvement_id" => $deplacement->id,
+                            "inventory_type_id" => 2,
+                            "warehouse_id" => $deplacement->to_warehouse,
+                            "productVariationAttributes" => collect($request['productVariationAttributes'])->pluck('id')->toArray()
+                        ];
+                        InventoryController::store(new Request($inventoryAfter));
+                    }
+                    foreach ($request['productVariationAttributes'] as $pvaData) {
+                        $newSop = MouvementPva::create([
+                            'product_variation_attribute_id' => $pvaData["id"],
+                            'mouvement_id' => $deplacement->id,
+                            'quantity' => $pvaData["quantity"],
+                            'price' => (isset($pvaData["price"])) ? $pvaData["price"] : 0,
+                            'account_user_id' => $accountUser->id,
+                            'created_at' => now(),
+                            'updated_at' => now(),
+                            'sop_type_id' => 1,
+                        ]);
+
+                        if ($deplacement->statut == 1) {
+                            $movementService->mouve($newSop, $deplacement, array_merge($overrideOptions, ['skip_guard' => true]));
+                        }
+                    }
+                    foreach ($shortages as $s) {
+                        $newQty = (float) $s['available'] - (float) $s['requested'];
+                        if ($newQty < 0) {
+                            $movementService->logNegativeStockOverride(
+                                $account_id,
+                                (int) $s['warehouse_id'],
+                                (int) $s['pva_id'],
+                                (float) $s['available'],
+                                $newQty,
+                                (string) ($overrideOptions['override_reason'] ?? ''),
+                                (int) $accountUser->id,
+                                Mouvement::class,
+                                (int) $deplacement->id
+                            );
+                        }
+                    }
+                    if ($deplacement->statut == 1) {
+                        $inventoryBefore[] = [
+                            "mouvement_id" => $deplacement->id,
+                            "inventory_type_id" => 3,
+                            "warehouse_id" => $deplacement->from_warehouse,
+                            "productVariationAttributes" => collect($request['productVariationAttributes'])->pluck('id')->toArray()
+                        ];
+                        $inventoryBefore[] = [
+                            "mouvement_id" => $deplacement->id,
+                            "inventory_type_id" => 3,
+                            "warehouse_id" => $deplacement->to_warehouse,
+                            "productVariationAttributes" => collect($request['productVariationAttributes'])->pluck('id')->toArray()
+                        ];
+                        InventoryController::store(new Request($inventoryBefore));
                     }
                 }
-                if ($deplacement->statut == 1) {
-                    $inventoryBefore[] = [
-                        "mouvement_id" => $deplacement->id,
-                        "inventory_type_id" => 3,
-                        "warehouse_id" => $deplacement->from_warehouse,
-                        "productVariationAttributes" => collect($request['productVariationAttributes'])->pluck('id')->toArray()
-                    ];
-                    $inventoryBefore[] = [
-                        "mouvement_id" => $deplacement->id,
-                        "inventory_type_id" => 3,
-                        "warehouse_id" => $deplacement->to_warehouse,
-                        "productVariationAttributes" => collect($request['productVariationAttributes'])->pluck('id')->toArray()
-                    ];
-                    InventoryController::store(new Request($inventoryBefore));
-                }
-            }
-            return $deplacement;
+                return $deplacement;
+            });
         });
         return response()->json([
             'statut' => 1,
@@ -442,82 +482,119 @@ class DeplacementController extends Controller
                 'data' => $validator->errors(),
             ]);
         };
-        $deplacements = collect($requests->except('_method'))->map(function ($request) {
-            $deplacement_only = collect($request)->only('id', 'to_warehouse', 'from_warehouse', 'description', 'statut');
-            $deplacement = Mouvement::find($deplacement_only['id']);
-            $deplacement->update($deplacement_only->all());
-            if (isset($request['productVariationAttributes'])) {
-                if ($deplacement->statut == 1) {
-                    $inventoryAfter[] = [
-                        "mouvement_id" => $deplacement->id,
-                        "inventory_type_id" => 2,
-                        "warehouse_id" => $deplacement->from_warehouse,
-                        "productVariationAttributes" => collect($request['productVariationAttributes'])->pluck('id')->toArray()
-                    ];
-                    $inventoryAfter[] = [
-                        "mouvement_id" => $deplacement->id,
-                        "inventory_type_id" => 2,
-                        "warehouse_id" => $deplacement->to_warehouse,
-                        "productVariationAttributes" => collect($request['productVariationAttributes'])->pluck('id')->toArray()
-                    ];
-                    InventoryController::store(new Request($inventoryAfter));
-                }
-                //récupérer les ids produits de la commandes 
-                $deplacementProducts = MouvementPva::where('mouvement_id', $request['id'])->get();
-                $deplacementProductIds = collect($request['productVariationAttributes'])->pluck('id')->toArray();
-                //récupérer les enregistrements a supprimée
-                $mouvementPvaToDeletes = $deplacementProducts->map(function ($deplacementProduct) use ($deplacementProductIds) {
-                    if (!in_array($deplacementProduct->product_variation_attribute_id, $deplacementProductIds))
-                        return $deplacementProduct->id;
-                })->filter();
-                //supprimer les produits manquant
-                $mouvementPvaToDeletes->map(function ($mouvementPvaToDelete) {
-                    $deplacementProduct = MouvementPva::find($mouvementPvaToDelete);
-                    $deplacementProduct->delete();
-                });
-                foreach ($request['productVariationAttributes'] as $pvaData) {
-                    $isExist = MouvementPva::where(['product_variation_attribute_id' => $pvaData['id'], 'mouvement_id' => $deplacement->id, 'statut' => 1])->first();
-                    if ($isExist) {
-                        $isExist->update([
-                            'quantity' => (isset($pvaData['quantity'])) ? $pvaData['quantity'] : $isExist->quantity,
-                            'price' => (isset($pvaData['price'])) ? $pvaData['price'] : $isExist->price,
-                        ]);
-                        if ($deplacement->statut == 1) {
-                            WarehouseController::mouve($isExist, $deplacement);
+        $deplacements = DB::transaction(function () use ($requests) {
+            $movementService = app(StockMovementService::class);
+            $accountUser = getAccountUser();
+            $accountId = (int) $accountUser->account_id;
+
+            return collect($requests->except('_method'))->map(function ($request) use ($movementService, $accountUser, $accountId) {
+                $overrideOptions = [
+                    'force_negative_stock' => !empty($request['force_negative_stock']),
+                    'override_reason' => $request['override_reason'] ?? null,
+                    'account_user' => $accountUser,
+                    'account_id' => $accountId,
+                ];
+                $deplacement_only = collect($request)->only('id', 'to_warehouse', 'from_warehouse', 'description', 'statut');
+                $deplacement = Mouvement::where('id', $deplacement_only['id'])->lockForUpdate()->firstOrFail();
+                $deplacement->update($deplacement_only->all());
+                if (isset($request['productVariationAttributes'])) {
+                    $shortages = [];
+                    if ((int) $deplacement->statut === 1 && $deplacement->from_warehouse) {
+                        $demandsByPva = [];
+                        foreach ($request['productVariationAttributes'] as $pvaData) {
+                            $pid = (int) $pvaData['id'];
+                            $qty = (float) $pvaData['quantity'];
+                            if ($pid > 0 && $qty > 0) {
+                                $demandsByPva[$pid] = ($demandsByPva[$pid] ?? 0.0) + $qty;
+                            }
                         }
-                    } else {
-                        $newSop = MouvementPva::create([
-                            'product_variation_attribute_id' => $pvaData['id'],
-                            'mouvement_id' => $deplacement->id,
-                            'quantity' => $pvaData["quantity"],
-                            'price' => (isset($pvaData['price'])) ? $pvaData['price'] : 0,
-                            'account_user_id' => getAccountUser()->id,
-                            'created_at' => now(),
-                            'updated_at' => now()
-                        ]);
-                        if ($deplacement->statut == 1) {
-                            WarehouseController::mouve($newSop, $deplacement);
+                        ksort($demandsByPva);
+                        $shortages = StockGuard::checkOrFail((int) $deplacement->from_warehouse, $demandsByPva, $overrideOptions);
+                    }
+                    if ($deplacement->statut == 1) {
+                        $inventoryAfter[] = [
+                            "mouvement_id" => $deplacement->id,
+                            "inventory_type_id" => 2,
+                            "warehouse_id" => $deplacement->from_warehouse,
+                            "productVariationAttributes" => collect($request['productVariationAttributes'])->pluck('id')->toArray()
+                        ];
+                        $inventoryAfter[] = [
+                            "mouvement_id" => $deplacement->id,
+                            "inventory_type_id" => 2,
+                            "warehouse_id" => $deplacement->to_warehouse,
+                            "productVariationAttributes" => collect($request['productVariationAttributes'])->pluck('id')->toArray()
+                        ];
+                        InventoryController::store(new Request($inventoryAfter));
+                    }
+                    $deplacementProducts = MouvementPva::where('mouvement_id', $request['id'])->get();
+                    $deplacementProductIds = collect($request['productVariationAttributes'])->pluck('id')->toArray();
+                    $mouvementPvaToDeletes = $deplacementProducts->map(function ($deplacementProduct) use ($deplacementProductIds) {
+                        if (!in_array($deplacementProduct->product_variation_attribute_id, $deplacementProductIds))
+                            return $deplacementProduct->id;
+                    })->filter();
+                    $mouvementPvaToDeletes->map(function ($mouvementPvaToDelete) {
+                        $deplacementProduct = MouvementPva::find($mouvementPvaToDelete);
+                        $deplacementProduct->delete();
+                    });
+                    foreach ($request['productVariationAttributes'] as $pvaData) {
+                        $isExist = MouvementPva::where(['product_variation_attribute_id' => $pvaData['id'], 'mouvement_id' => $deplacement->id, 'statut' => 1])->first();
+                        if ($isExist) {
+                            $isExist->update([
+                                'quantity' => (isset($pvaData['quantity'])) ? $pvaData['quantity'] : $isExist->quantity,
+                                'price' => (isset($pvaData['price'])) ? $pvaData['price'] : $isExist->price,
+                            ]);
+                            if ($deplacement->statut == 1) {
+                                $movementService->mouve($isExist, $deplacement, array_merge($overrideOptions, ['skip_guard' => true]));
+                            }
+                        } else {
+                            $newSop = MouvementPva::create([
+                                'product_variation_attribute_id' => $pvaData['id'],
+                                'mouvement_id' => $deplacement->id,
+                                'quantity' => $pvaData["quantity"],
+                                'price' => (isset($pvaData['price'])) ? $pvaData['price'] : 0,
+                                'account_user_id' => $accountUser->id,
+                                'created_at' => now(),
+                                'updated_at' => now()
+                            ]);
+                            if ($deplacement->statut == 1) {
+                                $movementService->mouve($newSop, $deplacement, array_merge($overrideOptions, ['skip_guard' => true]));
+                            }
                         }
                     }
+                    foreach ($shortages as $s) {
+                        $newQty = (float) $s['available'] - (float) $s['requested'];
+                        if ($newQty < 0) {
+                            $movementService->logNegativeStockOverride(
+                                $accountId,
+                                (int) $s['warehouse_id'],
+                                (int) $s['pva_id'],
+                                (float) $s['available'],
+                                $newQty,
+                                (string) ($overrideOptions['override_reason'] ?? ''),
+                                (int) $accountUser->id,
+                                Mouvement::class,
+                                (int) $deplacement->id
+                            );
+                        }
+                    }
+                    if ($deplacement->statut == 1) {
+                        $inventoryBefore[] = [
+                            "mouvement_id" => $deplacement->id,
+                            "inventory_type_id" => 3,
+                            "warehouse_id" => $deplacement->from_warehouse,
+                            "productVariationAttributes" => collect($request['productVariationAttributes'])->pluck('id')->toArray()
+                        ];
+                        $inventoryBefore[] = [
+                            "mouvement_id" => $deplacement->id,
+                            "inventory_type_id" => 3,
+                            "warehouse_id" => $deplacement->to_warehouse,
+                            "productVariationAttributes" => collect($request['productVariationAttributes'])->pluck('id')->toArray()
+                        ];
+                        InventoryController::store(new Request($inventoryBefore));
+                    }
                 }
-                if ($deplacement->statut == 1) {
-                    $inventoryBefore[] = [
-                        "mouvement_id" => $deplacement->id,
-                        "inventory_type_id" => 3,
-                        "warehouse_id" => $deplacement->from_warehouse,
-                        "productVariationAttributes" => collect($request['productVariationAttributes'])->pluck('id')->toArray()
-                    ];
-                    $inventoryBefore[] = [
-                        "mouvement_id" => $deplacement->id,
-                        "inventory_type_id" => 3,
-                        "warehouse_id" => $deplacement->to_warehouse,
-                        "productVariationAttributes" => collect($request['productVariationAttributes'])->pluck('id')->toArray()
-                    ];
-                    InventoryController::store(new Request($inventoryBefore));
-                }
-            }
-            $deplacement = Mouvement::find($deplacement->id);
-            return $deplacement;
+                return Mouvement::find($deplacement->id);
+            });
         });
         return response()->json([
             'statut' => 1,
