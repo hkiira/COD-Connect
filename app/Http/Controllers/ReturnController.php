@@ -17,47 +17,55 @@ use Illuminate\Support\Facades\Validator;
 
 class ReturnController extends Controller
 {
+    private function accountUserIds(): array
+    {
+        $accountId = (int) getAccountUser()->account_id;
+
+        return AccountUser::where('account_id', $accountId)->pluck('id')->all();
+    }
+
     public function index(Request $request)
     {
-        $account_user = User::find(Auth::user()->id)->accountUsers->first();
-        $accounts_users = Account::find($account_user->account_id)->accountUsers->pluck('id')->toArray();
+        $accountUserIds = $this->accountUserIds();
 
-        $return = AccountUser::with(['returns' => function ($query) use ($request) {
-            $query->with('toWarehouse');
-        }])->whereIn('id', $accounts_users)->first();
-
+        $returns = Mouvement::where('mouvement_type_id', 1)
+            ->whereIn('account_user_id', $accountUserIds)
+            ->with('toWarehouse')
+            ->latest('id')
+            ->get();
 
         return response()->json([
             'statut' => 1,
-            'data' => $return->returns
+            'data' => $returns,
         ]);
     }
 
     public function create(Request $request)
     {
-        $account_user = User::find(Auth::user()->id)->accountUsers->first();
-        $accounts_users = Account::find($account_user->account_id)->accountUsers->pluck('id')->toArray();
+        $accountUser = getAccountUser();
+        $accountUserIds = $this->accountUserIds();
         $validator = Validator::make($request->all(), [
-            'warehouse_id' => 'required|exists:warehouses,id,account_id,' . $account_user->account_id,
+            'warehouse_id' => 'required|exists:warehouses,id,account_id,' . $accountUser->account_id,
         ]);
         if ($validator->fails()) {
             return response()->json([
                 'Validation Error invoice', $validator->errors()
-            ]);
+            ], 422);
         };
 
-        $mouvements = AccountUser::with(['returns' => function ($query) use ($request) {
-            $query->where('warehouse_id', $request->supplier_id)
-                ->with(['mouvementProducts' => function ($query) {
-                    $query->where('quantity', '>', 0)
-                        ->with(['productVariationAttribute' => function ($query) {
-                            $query->with('product.images', 'variationAttribute.childVariationAttributes.attribute');
-                        }]);
-                }]);
-        }])->whereIn('id', $accounts_users)->first()->returns;
-        $mouvement_product_variationAttribute = collect($mouvements)->map(function ($supplier_order) {
-            return $supplier_order->supplierOrderProduct;
-        })->collapse()->sortby('created_at')->unique('product_variation_attribute_id')->values()->toArray();
+        $mouvements = Mouvement::where('mouvement_type_id', 1)
+            ->whereIn('account_user_id', $accountUserIds)
+            ->where('to_warehouse', $request->warehouse_id)
+            ->with(['mouvementPvas' => function ($query) {
+                $query->where('quantity', '>', 0)
+                    ->with(['productVariationAttribute' => function ($query) {
+                        $query->with('product.images', 'variationAttribute.childVariationAttributes.attribute');
+                    }]);
+            }])
+            ->get();
+        $mouvement_product_variationAttribute = $mouvements->map(function ($mouvement) {
+            return $mouvement->mouvementPvas;
+        })->collapse()->sortBy('created_at')->unique('product_variation_attribute_id')->values()->toArray();
         return response()->json([
             'statut' => 1,
             'data' => $mouvement_product_variationAttribute
@@ -358,32 +366,27 @@ class ReturnController extends Controller
 
     public function edit($id)
     {
-        $account_user = User::find(Auth::user()->id)->accountUsers->first();
-        $accounts_users = account::find($account_user->account_id)->accountUsers->pluck('id')->toArray();
-        $validator = Validator::make(['id' => $id], [
-            'id' => 'exists:mouvements,id,account_user_id,' . $account_user->id,
-        ]);
-        if ($validator->fails()) {
+        $accountUserIds = $this->accountUserIds();
+        $mouvement = Mouvement::where('mouvement_type_id', 1)
+            ->whereIn('account_user_id', $accountUserIds)
+            ->with(['mouvementPvas.productVariationAttribute.product.principalImage', 'mouvementPvas.productVariationAttribute.variationAttribute.childVariationAttributes', 'toWarehouse'])
+            ->find($id);
+        if (!$mouvement) {
             return response()->json([
-                'Validation Error invoice', $validator->errors()
-            ]);
-        };
-        $supplier_order = Mouvement::find($id);
-        if ($supplier_order->statut == 1) {
+                'statut' => 0,
+                'data' => 'not exist',
+            ], 404);
+        }
+        if ($mouvement->statut == 1) {
             return response()->json([
                 'statut' => 0,
                 'data' => 'déja validé, vous n\'avez pas le droit'
             ]);
         }
-        $products = AccountUser::with(['returns' => function ($query) use ($id) {
-            $query->with(['mouvementProducts' => function ($query) use ($id) {
-                $query->with(['productVariationAttribute.product.principalImage', 'productVariationAttribute.variationAttribute.childVariationAttributes']);
-            }])->simplePaginate(10, ['*'], 'page', 1);
-        }])->whereIn('id', $accounts_users)->first();
 
         return response()->json([
             'statut' => 1,
-            'supplier receipt' => $products
+            'supplier receipt' => $mouvement
         ]);
     }
     public function update(Request $requests)
@@ -535,10 +538,16 @@ class ReturnController extends Controller
 
     public function destroy($id)
     {
-        $mouvement = Mouvement::find($id);
-        if ($mouvement) {
-            app(\App\Services\StockMovementService::class)->reverseAndDeleteMovement($mouvement);
+        $mouvement = Mouvement::where('mouvement_type_id', 1)
+            ->whereIn('account_user_id', $this->accountUserIds())
+            ->find($id);
+        if (!$mouvement) {
+            return response()->json([
+                'statut' => 0,
+                'data' => 'not exist',
+            ], 404);
         }
+        app(\App\Services\StockMovementService::class)->reverseAndDeleteMovement($mouvement);
         return response()->json([
             'statut' => 1,
             'data' => $mouvement,

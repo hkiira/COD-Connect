@@ -8,10 +8,48 @@ use App\Models\Role;
 use App\Models\Account;
 use App\Models\AccountUser;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Validator;
 
 class RoleController extends Controller
 {
+    private const RESERVED_ADMIN_NAMES = [
+        'admin',
+        'administrateur',
+        'adminss',
+        'super-admin',
+        'super admin',
+        'owner',
+    ];
+
+    private const ADMIN_PROFILES = [
+        'admin',
+        'super_admin',
+    ];
+
+    private function normalizeRoleName(mixed $name): string
+    {
+        return mb_strtolower(trim((string) $name));
+    }
+
+    private function isReservedAdminName(mixed $name): bool
+    {
+        return in_array($this->normalizeRoleName($name), self::RESERVED_ADMIN_NAMES, true);
+    }
+
+    private function isAdminProfile(mixed $profile): bool
+    {
+        return in_array(mb_strtolower(trim((string) $profile)), self::ADMIN_PROFILES, true);
+    }
+
+    private function invalidateAccountAccessCache(int $accountId): void
+    {
+        if (Schema::hasColumn('account_user', 'access_version')) {
+            AccountUser::where('account_id', $accountId)->increment('access_version');
+        }
+        app(\App\Services\AccessPermissionService::class)->forgetRequestCache();
+        app(\Spatie\Permission\PermissionRegistrar::class)->forgetCachedPermissions();
+    }
     public function index(Request $request)
     {
         // Affiche la liste des permissions
@@ -63,66 +101,89 @@ class RoleController extends Controller
 
     public function store(Request $request)
     {
-        
         $validator = Validator::make($request->all(), [
             '*.name' => [ // Validate title field
                 'required', // Title is required
                 'max:255', // Title should not exceed 255 characters
-                function ($attribute, $value, $fail){ // Custom validation rule
+                function ($attribute, $value, $fail) {
+                    if ($this->isReservedAdminName($value)) {
+                        $fail('reserved admin role name');
+                        return;
+                    }
                     // Call the function to rename removed records
                     RestoreController::renameRemovedRecords('role', 'name', $value);
                     $titleModel = Role::where('name', $value)->first();
                     if ($titleModel) {
-                        $fail("exist"); 
+                        $fail("exist");
+                    }
+                },
+            ],
+            '*.access_profile' => [
+                'nullable',
+                'string',
+                function ($attribute, $value, $fail) {
+                    if ($value !== null && $this->isAdminProfile($value)) {
+                        $fail('cannot assign admin profile');
                     }
                 },
             ],
             '*.permissions.*' => 'exists:permissions,id',
             '*.role_type_id' => 'required|exists:role_types,id',
         ]);
-        
-        
-        if($validator->fails()){
+
+        if ($validator->fails()) {
             return response()->json([
                 'statut' => 0,
                 'data' => $validator->errors(),
-            ]);       
-        };
+            ], 422);
+        }
+
         $accountId = (int) getAccountUser()->account_id;
         $roles = collect($request->all())->map(function ($role) use ($accountId) {
-            $data=collect($role);
-            $role_only=collect($role)->only('name','statut','role_type_id','permissions');
+            $data = collect($role);
             $accessService = app(\App\Services\AccessPermissionService::class);
-            $profileKey = $data['access_profile'] ?? $accessService->profileKeyForName((string) $data['name']);
-            $autoSync = array_key_exists('auto_sync_permissions', $data->all())
-                ? (bool) $data['auto_sync_permissions']
-                : (bool) $profileKey;
-            $permissionIds = $autoSync && $profileKey
-                ? $accessService->permissionIdsForProfile($profileKey)
+            $requestedProfile = isset($data['access_profile']) && is_string($data['access_profile']) && trim($data['access_profile']) !== ''
+                ? mb_strtolower(trim($data['access_profile']))
+                : null;
+            $autoSyncRequested = filter_var($data['auto_sync_permissions'] ?? false, FILTER_VALIDATE_BOOLEAN);
+            $autoSync = $autoSyncRequested && $requestedProfile !== null && !$this->isAdminProfile($requestedProfile);
+
+            $permissionIds = $autoSync && $requestedProfile
+                ? $accessService->permissionIdsForProfile($requestedProfile)
                 : collect($data['permissions'] ?? [])->filter(fn ($id) => is_numeric($id))->map(fn ($id) => (int) $id)->values()->all();
             $this->assertCanDelegate($permissionIds);
-            $role_only['access_profile'] = $autoSync ? $profileKey : null;
-            $role_only['auto_sync_permissions'] = $autoSync;
-            $role = Role::create($role_only->all());
+
+            $attributes = [
+                'name' => trim((string) $data['name']),
+                'guard_name' => 'api',
+                'statut' => isset($data['statut']) ? (int) $data['statut'] : 1,
+                'role_type_id' => (int) $data['role_type_id'],
+                'access_profile' => $autoSync ? $requestedProfile : null,
+                'auto_sync_permissions' => $autoSync,
+            ];
+
+            $role = Role::create($attributes);
             DB::table('model_has_roles')->updateOrInsert([
                 'role_id' => $role->id,
                 'model_type' => Account::class,
                 'model_id' => $accountId,
             ], []);
-            if($permissionIds){
+            if ($permissionIds) {
                 foreach ($permissionIds as $permissionId) {
                     $permission = Permission::find($permissionId);
-                    if($permission){
+                    if ($permission) {
                         $role->givePermissionTo($permission);
                     }
                 }
             }
-            if ($autoSync && $profileKey) {
+            if ($autoSync && $requestedProfile) {
                 $accessService->syncRoleDefaults($role);
             }
             return $role;
         });
-    
+
+        $this->invalidateAccountAccessCache($accountId);
+
         return response()->json([
             'statut' => 1,
             'data' => $roles,
@@ -160,69 +221,112 @@ class RoleController extends Controller
         ]);
     }
 
-    public function update(Request $request, $id,$local=false)
+    public function update(Request $request, $id, $local = false)
     {
+        $accountRoleIds = $this->accountRoleIds();
         $validator = Validator::make($request->all(), [
-            '*.id' => 'required|exists:roles,id|max:255',
+            '*.id' => [
+                'required',
+                'exists:roles,id',
+                function ($attribute, $value, $fail) use ($accountRoleIds) {
+                    if (!in_array((int) $value, $accountRoleIds, true)) {
+                        $fail('not exist');
+                    }
+                },
+            ],
             '*.name' => [ // Validate name field
                 'required', // name is required
                 'max:255', // name should not exceed 255 characters
                 function ($attribute, $value, $fail) use ($request) { // Custom validation rule
+                    if ($this->isReservedAdminName($value)) {
+                        $fail('reserved admin role name');
+                        return;
+                    }
                     // Call the function to rename removed records
-                    RestoreController::renameRemovedRecords('permission', 'name', $value);
-                    
+                    RestoreController::renameRemovedRecords('role', 'name', $value);
+
                     // Extract index from attribute name
                     $index = str_replace(['*', '.name'], '', $attribute);
-                    
+
                     // Get the ID and name from the request
-                    $id = $request->input("{$index}.id"); // Get ID from request
+                    $roleId = $request->input("{$index}.id"); // Get ID from request
                     $nameModel = Role::where('name', $value)->first(); // Find model by name
-                    $idModel = Role::where('id', $id)->first(); // Find model by ID
-                    
-                    // Check if a Permission with the same name exists but with a different ID
+                    $idModel = Role::where('id', $roleId)->first(); // Find model by ID
+
+                    // Check if a Role with the same name exists but with a different ID
                     if ($nameModel && $idModel && $nameModel->id !== $idModel->id) {
                         $fail("exist"); // Validation fails with custom message
+                    }
+                },
+            ],
+            '*.access_profile' => [
+                'nullable',
+                'string',
+                function ($attribute, $value, $fail) {
+                    if ($value !== null && $this->isAdminProfile($value)) {
+                        $fail('cannot assign admin profile');
+                    }
+                },
+            ],
+            '*.auto_sync_permissions' => [
+                'nullable',
+                'boolean',
+                function ($attribute, $value, $fail) use ($request) {
+                    if (!filter_var($value, FILTER_VALIDATE_BOOLEAN)) {
+                        return;
+                    }
+                    $index = str_replace(['*', '.auto_sync_permissions'], '', $attribute);
+                    $profile = $request->input("{$index}.access_profile");
+                    $name = $request->input("{$index}.name");
+                    if ($this->isAdminProfile($profile) || $this->isReservedAdminName($name)) {
+                        $fail('cannot promote role to admin');
                     }
                 },
             ],
             '*.permissionsToActive.*' => 'exists:permissions,id',
             '*.permissionsToInactive.*' => 'exists:permissions,id',
         ]);
-        if($validator->fails()){
+        if ($validator->fails()) {
             return response()->json([
                 'statut' => 0,
                 'data' => $validator->errors(),
-            ]);       
-        };
+            ], 422);
+        }
         foreach ($request->all() as $roleData) {
             $this->assertCanDelegate(
                 collect($roleData['permissionsToActive'] ?? [])
-                    ->filter(fn ($id) => is_numeric($id))
-                    ->map(fn ($id) => (int) $id)
+                    ->filter(fn ($pid) => is_numeric($pid))
+                    ->map(fn ($pid) => (int) $pid)
                     ->values()
                     ->all()
             );
         }
-        $roles = collect($request->all())->map(function ($role) use ($id) {
-            $role_all=collect($role)->all();
-            $role = Role::whereIn('id', $this->accountRoleIds())->findOrFail($role_all['id']);
+        $roles = collect($request->all())->map(function ($role) use ($accountRoleIds) {
+            $role_all = collect($role)->all();
+            $role = Role::whereIn('id', $accountRoleIds)->findOrFail($role_all['id']);
             abort_if($role->template_key, 422, 'Standard roles must be customized before editing.');
-            if(isset($role_all['permissionsToActive'])){
-                foreach ($role_all['permissionsToActive'] as $key => $permissionId) {
+            abort_if($this->isReservedAdminName($role->name) || $this->isAdminProfile($role->access_profile), 422, 'System administrator roles cannot be modified here.');
+            if (isset($role_all['permissionsToActive'])) {
+                foreach ($role_all['permissionsToActive'] as $permissionId) {
                     $permission = Permission::find($permissionId);
-                    $role->givePermissionTo($permission);
+                    if ($permission) {
+                        $role->givePermissionTo($permission);
+                    }
                 }
             }
-            if(isset($role_all['permissionsToInactive'])){
-                foreach ($role_all['permissionsToInactive'] as $key => $permissionId) {
+            if (isset($role_all['permissionsToInactive'])) {
+                foreach ($role_all['permissionsToInactive'] as $permissionId) {
                     $permission = Permission::find($permissionId);
-                    $role->revokePermissionTo($permission);
+                    if ($permission) {
+                        $role->revokePermissionTo($permission);
+                    }
                 }
             }
-            $role->update($role_all);
+            $role->update(collect($role_all)->only('name', 'statut', 'role_type_id')->all());
             return $role;
-            
         });
+
+        $this->invalidateAccountAccessCache((int) getAccountUser()->account_id);
 
         return response()->json([
             'statut' => 1,
@@ -230,15 +334,28 @@ class RoleController extends Controller
         ]);
     }
 
-    
+
     public function destroy($id)
     {
-        $role = Role::whereIn('id', $this->accountRoleIds())->findOrFail($id);
-        abort_if($role->template_key, 422, 'Standard roles cannot be deleted.');
+        $role = Role::whereIn('id', $this->accountRoleIds())->find($id);
+        if (!$role) {
+            return response()->json([
+                'statut' => 0,
+                'data' => 'not exist',
+            ], 404);
+        }
+        if ($role->template_key || $this->isReservedAdminName($role->name) || $this->isAdminProfile($role->access_profile)) {
+            return response()->json([
+                'statut' => 0,
+                'data' => 'Standard or system roles cannot be deleted.',
+            ], 422);
+        }
         $role->delete();
+        $this->invalidateAccountAccessCache((int) getAccountUser()->account_id);
+
         return response()->json([
             'statut' => 1,
-            'data ' => $role,
+            'data' => $role,
         ]);
     }
 

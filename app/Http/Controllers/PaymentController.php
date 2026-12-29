@@ -9,6 +9,7 @@ use App\Models\Payment;
 use App\Models\PaymentMethod;
 use App\Models\Paymentable;
 use App\Models\Supplier;
+use App\Services\OperationsOverviewService;
 use App\Services\PaymentLedgerService;
 use App\Support\Products\ProductFilter;
 use App\Support\DateRangeNormalizer;
@@ -17,6 +18,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class PaymentController extends Controller
 {
@@ -307,6 +309,59 @@ class PaymentController extends Controller
     public function movements(Request $request)
     {
         return response()->json(['statut' => 1, 'data' => $this->ledger->movements($request)]);
+    }
+
+    public function exportMovements(Request $request): StreamedResponse
+    {
+        $query = $this->ledger->movementsQuery($request)->orderBy('id', 'desc');
+        $filename = 'payment-movements-' . now()->format('Y-m-d-His') . '.csv';
+
+        return response()->streamDownload(function () use ($query) {
+            $out = fopen('php://output', 'w');
+            fwrite($out, "\xEF\xBB\xBF");
+            fputcsv($out, [
+                'Code',
+                'Title',
+                'Category',
+                'Direction',
+                'Amount',
+                'Status',
+                'Source Type',
+                'Source Code',
+                'User',
+                'Created At',
+            ]);
+
+            $query->chunk(500, function ($transactions) use ($out) {
+                foreach ($transactions as $transaction) {
+                    $source = null;
+                    try {
+                        $source = $transaction->source;
+                    } catch (\Throwable) {
+                        // Legacy polymorphic rows can reference deleted models.
+                    }
+                    $user = $transaction->accountUser?->user;
+                    $userName = $user ? trim(($user->firstname ?? '') . ' ' . ($user->lastname ?? '')) : '';
+
+                    fputcsv($out, [
+                        OperationsOverviewService::csvCell($transaction->code),
+                        OperationsOverviewService::csvCell($transaction->title),
+                        OperationsOverviewService::csvCell($transaction->category),
+                        OperationsOverviewService::csvCell($transaction->direction),
+                        OperationsOverviewService::csvCell(number_format((float) $transaction->amount, 2, '.', '')),
+                        OperationsOverviewService::csvCell((int) $transaction->statut),
+                        OperationsOverviewService::csvCell($transaction->transaction_type ? class_basename($transaction->transaction_type) : ''),
+                        OperationsOverviewService::csvCell($source?->code ?? ''),
+                        OperationsOverviewService::csvCell($userName),
+                        OperationsOverviewService::csvCell(optional($transaction->created_at)->toISOString() ?? ''),
+                    ]);
+                }
+            });
+
+            fclose($out);
+        }, $filename, [
+            'Content-Type' => 'text/csv; charset=UTF-8',
+        ]);
     }
 
     public function beneficiaries()

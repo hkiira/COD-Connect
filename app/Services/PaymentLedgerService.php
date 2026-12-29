@@ -602,9 +602,11 @@ class PaymentLedgerService
         ])->all();
     }
 
-    public function movements(Request $request): array
+    public function movementsQuery(Request $request): Builder
     {
-        $query = Transaction::query()->whereIn('account_user_id', $this->accountUserIds())->with(['transactionType', 'accountUser.user']);
+        $query = Transaction::query()
+            ->whereIn('account_user_id', $this->accountUserIds())
+            ->with(['transactionType', 'accountUser.user']);
         if ($request->filled('search')) {
             $query->where(fn ($q) => $q->where('code', 'like', '%' . $request->input('search') . '%')
                 ->orWhere('title', 'like', '%' . $request->input('search') . '%'));
@@ -627,6 +629,13 @@ class PaymentLedgerService
         if ($request->filled('direction')) {
             $query->where('direction', $request->string('direction')->toString());
         }
+
+        return $query;
+    }
+
+    public function movements(Request $request): array
+    {
+        $query = $this->movementsQuery($request);
 
         return $query->latest('id')->paginate(
             (int) $request->input('per_page', $request->input('pagination.per_page', 25)),

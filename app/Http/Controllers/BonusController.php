@@ -13,6 +13,13 @@ use Illuminate\Support\Facades\Validator;
 
 class BonusController extends Controller
 {
+    private function accountCompensationQuery()
+    {
+        $accountUserIds = AccountUser::where('account_id', getAccountUser()->account_id)->pluck('id')->toArray();
+
+        return AccountCompensation::whereIn('account_user_id', $accountUserIds);
+    }
+
     public static function index(Request $request)
     {
         $request = collect($request->query())->toArray();
@@ -39,13 +46,12 @@ class BonusController extends Controller
             });
             //
             $commissions['productVariationAttributes'] = $data->productVariationAttributes->map(function ($pva) {
-
-                return $pva->only('id', 'firstname', 'lastname');
+                return $pva->only('id', 'code');
             });
             $commissions['brands'] = $data->brands->map(function ($brand) {
                 return $brand->only('id', 'title');
             });
-            $commissions['sources'] = $data->sourcs->map(function ($source) {
+            $commissions['sources'] = $data->sources->map(function ($source) {
                 return $source->only('id', 'title');
             });
             //
@@ -67,7 +73,7 @@ class BonusController extends Controller
             $commissions['countries'] = $data->countries->map(function ($country) {
                 return $country->only('id', 'title');
             });
-            $commissions['regions'] = $data->cities->map(function ($region) {
+            $commissions['regions'] = $data->regions->map(function ($region) {
                 return $region->only('id', 'title');
             });
             $commissions['cities'] = $data->cities->map(function ($city) {
@@ -102,7 +108,7 @@ class BonusController extends Controller
         }
         if (isset($request['roles']['inactive'])) {
             $model = 'App\\Models\\Role';
-            $request['sources']['inactive']['where'] = ['column' => 'statut', 'value' => 1];
+            $request['roles']['inactive']['where'] = ['column' => 'statut', 'value' => 1];
             $data['roles']['inactive'] = FilterController::searchs(new Request($request['roles']['inactive']), $model, ['id', 'name'], true);
         }
         if (isset($request['customerTypes']['inactive'])) {
@@ -373,7 +379,13 @@ class BonusController extends Controller
     public function edit(Request $request, $id)
     {
         $request = collect($request->query())->toArray();
-        $commission = AccountCompensation::find($id);
+        $commission = $this->accountCompensationQuery()->find($id);
+        if (!$commission) {
+            return response()->json([
+                'statut' => 0,
+                'data' => 'not exist',
+            ], 404);
+        }
         $commissionBrands = $commission->brands->pluck('id')->toArray();
         $commissionSources = $commission->sources->pluck('id')->toArray();
         $commissionCustomerTypes = $commission->customerTypes->pluck('id')->toArray();
@@ -527,7 +539,8 @@ class BonusController extends Controller
             foreach ($categories as $category) {
                 $formattedCategories[] = TaxonomyController::formatTaxonomy($category);
             }
-            $data['categories']['active'] =  HelperFunctions::getPagination(collect($formattedCategories), $request['categories']['active']['pagination']['per_page'], $request['categories']['inactive']['pagination']['current_page']);
+            $categoryFilters = HelperFunctions::filterColumns($request['categories']['active'], ['id', 'code', 'title']);
+            $data['categories']['active'] = HelperFunctions::getPagination(collect($formattedCategories), $categoryFilters['pagination']['per_page'], $categoryFilters['pagination']['current_page']);
         }
         return response()->json([
             'statut' => 1,
@@ -538,7 +551,15 @@ class BonusController extends Controller
     public function update(Request $requests, $id)
     {
         $validator = Validator::make($requests->except('_method'), [
-            '*.id' => 'required|exists:commissions,id',
+            '*.id' => [
+                'required',
+                'exists:account_compensation,id',
+                function ($attribute, $value, $fail) {
+                    if (!$this->accountCompensationQuery()->where('id', $value)->exists()) {
+                        $fail('not exist');
+                    }
+                },
+            ],
             '*.statut' => 'required|int',
             '*.started' => 'date',
             '*.expired' => 'date',
@@ -573,17 +594,18 @@ class BonusController extends Controller
             return response()->json([
                 'statut' => 0,
                 'data' => $validator->errors(),
-            ]);
+            ], 422);
         };
         $commissions = collect($requests->except('_method'))->map(function ($request) {
+            $request['account_user_id'] = getAccountUser()->id;
             $commission_only = collect($request)->only('effective_date', 'statut', 'start_date', 'end_date');
-            $commission = AccountCompensation::find($request['id']);
+            $commission = $this->accountCompensationQuery()->findOrFail($request['id']);
             $commission->update($commission_only->all());
 
             if (isset($request['warehousesToInactive'])) {
                 foreach ($request['warehousesToInactive'] as $key => $warehouseId) {
                     $commission->warehouses()->syncWithoutDetaching([$warehouseId => [
-                        'statut' => 0, 'account_user_id' => getAccountUser()->id, "account_user_id" => $request['account_user_id'],
+                        'statut' => 0, 'account_user_id' => $request['account_user_id'],
                         'created_at' => now(),
                         'updated_at' => now()
                     ]]);
@@ -592,7 +614,7 @@ class BonusController extends Controller
             if (isset($request['warehousesToActive'])) {
                 foreach ($request['warehousesToActive'] as $key => $warehouseId) {
                     $commission->warehouses()->syncWithoutDetaching([$warehouseId => [
-                        'statut' => 1, 'account_user_id' => getAccountUser()->id, "account_user_id" => $request['account_user_id'],
+                        'statut' => 1, 'account_user_id' => $request['account_user_id'],
                         'created_at' => now(),
                         'updated_at' => now()
                     ]]);
@@ -602,7 +624,7 @@ class BonusController extends Controller
             if (isset($request['categoriesToInactive'])) {
                 foreach ($request['categoriesToInactive'] as $key => $taxonomyId) {
                     $commission->taxonomies()->syncWithoutDetaching([$taxonomyId => [
-                        'statut' => 0, 'account_user_id' => getAccountUser()->id, "account_user_id" => $request['account_user_id'],
+                        'statut' => 0, 'account_user_id' => $request['account_user_id'],
                         'created_at' => now(),
                         'updated_at' => now()
                     ]]);
@@ -611,7 +633,7 @@ class BonusController extends Controller
             if (isset($request['categoriesToActive'])) {
                 foreach ($request['categoriesToActive'] as $key => $taxonomyId) {
                     $commission->taxonomies()->syncWithoutDetaching([$taxonomyId => [
-                        'statut' => 1, 'account_user_id' => getAccountUser()->id, "account_user_id" => $request['account_user_id'],
+                        'statut' => 1, 'account_user_id' => $request['account_user_id'],
                         'created_at' => now(),
                         'updated_at' => now()
                     ]]);
@@ -621,7 +643,7 @@ class BonusController extends Controller
             if (isset($request['countriesToInactive'])) {
                 foreach ($request['countriesToInactive'] as $key => $countryId) {
                     $commission->countries()->syncWithoutDetaching([$countryId => [
-                        'statut' => 0, 'account_user_id' => getAccountUser()->id, "account_user_id" => $request['account_user_id'],
+                        'statut' => 0, 'account_user_id' => $request['account_user_id'],
                         'created_at' => now(),
                         'updated_at' => now()
                     ]]);
@@ -630,7 +652,7 @@ class BonusController extends Controller
             if (isset($request['countriesToActive'])) {
                 foreach ($request['countriesToActive'] as $key => $countryId) {
                     $commission->countries()->syncWithoutDetaching([$countryId => [
-                        'statut' => 1, 'account_user_id' => getAccountUser()->id, "account_user_id" => $request['account_user_id'],
+                        'statut' => 1, 'account_user_id' => $request['account_user_id'],
                         'created_at' => now(),
                         'updated_at' => now()
                     ]]);
@@ -640,7 +662,7 @@ class BonusController extends Controller
             if (isset($request['regionsToInactive'])) {
                 foreach ($request['regionsToInactive'] as $key => $regionId) {
                     $commission->regions()->syncWithoutDetaching([$regionId => [
-                        'statut' => 0, 'account_user_id' => getAccountUser()->id, "account_user_id" => $request['account_user_id'],
+                        'statut' => 0, 'account_user_id' => $request['account_user_id'],
                         'created_at' => now(),
                         'updated_at' => now()
                     ]]);
@@ -649,7 +671,7 @@ class BonusController extends Controller
             if (isset($request['regionsToActive'])) {
                 foreach ($request['regionsToActive'] as $key => $regionId) {
                     $commission->regions()->syncWithoutDetaching([$regionId => [
-                        'statut' => 1, 'account_user_id' => getAccountUser()->id, "account_user_id" => $request['account_user_id'],
+                        'statut' => 1, 'account_user_id' => $request['account_user_id'],
                         'created_at' => now(),
                         'updated_at' => now()
                     ]]);
@@ -659,7 +681,7 @@ class BonusController extends Controller
             if (isset($request['citiesToInactive'])) {
                 foreach ($request['citiesToInactive'] as $key => $cityId) {
                     $commission->cities()->syncWithoutDetaching([$cityId => [
-                        'statut' => 0, 'account_user_id' => getAccountUser()->id, "account_user_id" => $request['account_user_id'],
+                        'statut' => 0, 'account_user_id' => $request['account_user_id'],
                         'created_at' => now(),
                         'updated_at' => now()
                     ]]);
@@ -668,7 +690,7 @@ class BonusController extends Controller
             if (isset($request['citiesToActive'])) {
                 foreach ($request['citiesToActive'] as $key => $cityId) {
                     $commission->cities()->syncWithoutDetaching([$cityId => [
-                        'statut' => 1, 'account_user_id' => getAccountUser()->id, "account_user_id" => $request['account_user_id'],
+                        'statut' => 1, 'account_user_id' => $request['account_user_id'],
                         'created_at' => now(),
                         'updated_at' => now()
                     ]]);
@@ -678,7 +700,7 @@ class BonusController extends Controller
             if (isset($request['brandsToInactive'])) {
                 foreach ($request['brandsToInactive'] as $key => $brandId) {
                     $commission->brands()->syncWithoutDetaching([$brandId => [
-                        'statut' => 0, 'account_user_id' => getAccountUser()->id, "account_user_id" => $request['account_user_id'],
+                        'statut' => 0, 'account_user_id' => $request['account_user_id'],
                         'created_at' => now(),
                         'updated_at' => now()
                     ]]);
@@ -687,7 +709,7 @@ class BonusController extends Controller
             if (isset($request['brandsToActive'])) {
                 foreach ($request['brandsToActive'] as $key => $brandId) {
                     $commission->brands()->syncWithoutDetaching([$brandId => [
-                        'statut' => 1, 'account_user_id' => getAccountUser()->id, "account_user_id" => $request['account_user_id'],
+                        'statut' => 1, 'account_user_id' => $request['account_user_id'],
                         'created_at' => now(),
                         'updated_at' => now()
                     ]]);
@@ -697,7 +719,7 @@ class BonusController extends Controller
             if (isset($request['sourcesToInactive'])) {
                 foreach ($request['sourcesToInactive'] as $key => $sourceId) {
                     $commission->sources()->syncWithoutDetaching([$sourceId => [
-                        'statut' => 0, 'account_user_id' => getAccountUser()->id, "account_user_id" => $request['account_user_id'],
+                        'statut' => 0, 'account_user_id' => $request['account_user_id'],
                         'created_at' => now(),
                         'updated_at' => now()
                     ]]);
@@ -706,7 +728,7 @@ class BonusController extends Controller
             if (isset($request['sourcesToActive'])) {
                 foreach ($request['sourcesToActive'] as $key => $sourceId) {
                     $commission->sources()->syncWithoutDetaching([$sourceId => [
-                        'statut' => 1, 'account_user_id' => getAccountUser()->id, "account_user_id" => $request['account_user_id'],
+                        'statut' => 1, 'account_user_id' => $request['account_user_id'],
                         'created_at' => now(),
                         'updated_at' => now()
                     ]]);
@@ -716,7 +738,7 @@ class BonusController extends Controller
             if (isset($request['brandSourcesToInactive'])) {
                 foreach ($request['brandSourcesToInactive'] as $key => $brandSourceId) {
                     $commission->brandSources()->syncWithoutDetaching([$brandSourceId => [
-                        'statut' => 0, 'account_user_id' => getAccountUser()->id, "account_user_id" => $request['account_user_id'],
+                        'statut' => 0, 'account_user_id' => $request['account_user_id'],
                         'created_at' => now(),
                         'updated_at' => now()
                     ]]);
@@ -725,7 +747,7 @@ class BonusController extends Controller
             if (isset($request['brandSourcesToActive'])) {
                 foreach ($request['brandSourcesToActive'] as $key => $brandSourceId) {
                     $commission->brandSources()->syncWithoutDetaching([$brandSourceId => [
-                        'statut' => 1, 'account_user_id' => getAccountUser()->id, "account_user_id" => $request['account_user_id'],
+                        'statut' => 1, 'account_user_id' => $request['account_user_id'],
                         'created_at' => now(),
                         'updated_at' => now()
                     ]]);
@@ -735,7 +757,7 @@ class BonusController extends Controller
             if (isset($request['customersToInactive'])) {
                 foreach ($request['customersToInactive'] as $key => $customerId) {
                     $commission->customers()->syncWithoutDetaching([$customerId => [
-                        'statut' => 0, 'account_user_id' => getAccountUser()->id, "account_user_id" => $request['account_user_id'],
+                        'statut' => 0, 'account_user_id' => $request['account_user_id'],
                         'created_at' => now(),
                         'updated_at' => now()
                     ]]);
@@ -744,7 +766,7 @@ class BonusController extends Controller
             if (isset($request['customersToActive'])) {
                 foreach ($request['customersToActive'] as $key => $customerId) {
                     $commission->customers()->syncWithoutDetaching([$customerId => [
-                        'statut' => 1, 'account_user_id' => getAccountUser()->id, "account_user_id" => $request['account_user_id'],
+                        'statut' => 1, 'account_user_id' => $request['account_user_id'],
                         'created_at' => now(),
                         'updated_at' => now()
                     ]]);
@@ -754,7 +776,7 @@ class BonusController extends Controller
             if (isset($request['customerTypesToInactive'])) {
                 foreach ($request['customerTypesToInactive'] as $key => $customerTypeId) {
                     $commission->customerTypes()->syncWithoutDetaching([$customerTypeId => [
-                        'statut' => 0, 'account_user_id' => getAccountUser()->id, "account_user_id" => $request['account_user_id'],
+                        'statut' => 0, 'account_user_id' => $request['account_user_id'],
                         'created_at' => now(),
                         'updated_at' => now()
                     ]]);
@@ -763,7 +785,7 @@ class BonusController extends Controller
             if (isset($request['customerTypesToActive'])) {
                 foreach ($request['customerTypesToActive'] as $key => $customerTypeId) {
                     $commission->customerTypes()->syncWithoutDetaching([$customerTypeId => [
-                        'statut' => 1, 'account_user_id' => getAccountUser()->id, "account_user_id" => $request['account_user_id'],
+                        'statut' => 1, 'account_user_id' => $request['account_user_id'],
                         'created_at' => now(),
                         'updated_at' => now()
                     ]]);
@@ -773,7 +795,7 @@ class BonusController extends Controller
             if (isset($request['productVariationAttributesToInactive'])) {
                 foreach ($request['productVariationAttributesToInactive'] as $key => $productVariationAttributeId) {
                     $commission->productVariationAttributes()->syncWithoutDetaching([$productVariationAttributeId => [
-                        'statut' => 0, 'account_user_id' => getAccountUser()->id, "account_user_id" => $request['account_user_id'],
+                        'statut' => 0, 'account_user_id' => $request['account_user_id'],
                         'created_at' => now(),
                         'updated_at' => now()
                     ]]);
@@ -782,7 +804,7 @@ class BonusController extends Controller
             if (isset($request['productVariationAttributesToActive'])) {
                 foreach ($request['productVariationAttributesToActive'] as $key => $productVariationAttributeId) {
                     $commission->productVariationAttributes()->syncWithoutDetaching([$productVariationAttributeId => [
-                        'statut' => 1, 'account_user_id' => getAccountUser()->id, "account_user_id" => $request['account_user_id'],
+                        'statut' => 1, 'account_user_id' => $request['account_user_id'],
                         'created_at' => now(),
                         'updated_at' => now()
                     ]]);
@@ -792,7 +814,7 @@ class BonusController extends Controller
             if (isset($request['productsToInactive'])) {
                 foreach ($request['productsToInactive'] as $key => $productId) {
                     $commission->products()->syncWithoutDetaching([$productId => [
-                        'statut' => 0, 'account_user_id' => getAccountUser()->id, "account_user_id" => $request['account_user_id'],
+                        'statut' => 0, 'account_user_id' => $request['account_user_id'],
                         'created_at' => now(),
                         'updated_at' => now()
                     ]]);
@@ -801,7 +823,7 @@ class BonusController extends Controller
             if (isset($request['productsToActive'])) {
                 foreach ($request['productsToActive'] as $key => $productId) {
                     $commission->products()->syncWithoutDetaching([$productId => [
-                        'statut' => 1, 'account_user_id' => getAccountUser()->id, "account_user_id" => $request['account_user_id'],
+                        'statut' => 1, 'account_user_id' => $request['account_user_id'],
                         'created_at' => now(),
                         'updated_at' => now()
                     ]]);
@@ -811,7 +833,7 @@ class BonusController extends Controller
             if (isset($request['giftsToInactive'])) {
                 foreach ($request['giftsToInactive'] as $key => $productId) {
                     $commission->products()->syncWithoutDetaching([$productId => [
-                        'statut' => 0, 'gift' => 1, 'product_id' => $productId, 'account_user_id' => getAccountUser()->id, "account_user_id" => $request['account_user_id'],
+                        'statut' => 0, 'gift' => 1, 'product_id' => $productId, 'account_user_id' => $request['account_user_id'],
                         'created_at' => now(),
                         'updated_at' => now()
                     ]]);
@@ -820,14 +842,14 @@ class BonusController extends Controller
             if (isset($request['giftsToActive'])) {
                 foreach ($request['giftsToActive'] as $key => $productId) {
                     $commission->products()->syncWithoutDetaching([$productId => [
-                        'statut' => 1, 'gift' => 1, 'product_id' => $productId, 'account_user_id' => getAccountUser()->id, "account_user_id" => $request['account_user_id'],
+                        'statut' => 1, 'gift' => 1, 'product_id' => $productId, 'account_user_id' => $request['account_user_id'],
                         'created_at' => now(),
                         'updated_at' => now()
                     ]]);
                 }
             }
 
-            $commission = AccountCompensation::find($commission->id);
+            $commission = $this->accountCompensationQuery()->find($commission->id);
 
             return $commission;
         });
@@ -842,7 +864,13 @@ class BonusController extends Controller
 
     public function destroy($id)
     {
-        $commission = AccountCompensation::find($id);
+        $commission = $this->accountCompensationQuery()->find($id);
+        if (!$commission) {
+            return response()->json([
+                'statut' => 0,
+                'data' => 'not exist',
+            ], 404);
+        }
         $commission->delete();
         return response()->json([
             'statut' => 1,

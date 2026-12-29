@@ -11,6 +11,46 @@ use Illuminate\Support\Facades\Schema;
 class AccountCleanupService
 {
     /**
+     * Count all financial ledger rows (including soft-deleted) owned by the account's users.
+     *
+     * @param array<int, int> $auIds
+     * @return array{payments_count: int, transactions_count: int, expenses_count: int, shipments_count: int, financial_records_count: int}
+     */
+    private function financialCounts(array $auIds): array
+    {
+        if (empty($auIds)) {
+            return [
+                'payments_count' => 0,
+                'transactions_count' => 0,
+                'expenses_count' => 0,
+                'shipments_count' => 0,
+                'financial_records_count' => 0,
+            ];
+        }
+
+        $paymentsCount = Schema::hasTable('payments')
+            ? DB::table('payments')->whereIn('account_user_id', $auIds)->count()
+            : 0;
+        $transactionsCount = Schema::hasTable('transactions')
+            ? DB::table('transactions')->whereIn('account_user_id', $auIds)->count()
+            : 0;
+        $expensesCount = Schema::hasTable('expenses')
+            ? DB::table('expenses')->whereIn('account_user_id', $auIds)->count()
+            : 0;
+        $shipmentsCount = Schema::hasTable('shipments')
+            ? DB::table('shipments')->whereIn('account_user_id', $auIds)->count()
+            : 0;
+
+        return [
+            'payments_count' => $paymentsCount,
+            'transactions_count' => $transactionsCount,
+            'expenses_count' => $expensesCount,
+            'shipments_count' => $shipmentsCount,
+            'financial_records_count' => $paymentsCount + $transactionsCount + $expensesCount + $shipmentsCount,
+        ];
+    }
+
+    /**
      * List all accounts with key metadata, counts, and deletion eligibility.
      */
     public function listAccounts(?int $currentAccountId = null): array
@@ -26,14 +66,17 @@ class AccountCleanupService
                 $warehousesCount = Schema::hasTable('warehouses')
                     ? DB::table('warehouses')->where('account_id', $id)->where('warehouse_type_id', 1)->count()
                     : 0;
-                $usersCount = DB::table('account_user')->where('account_id', $id)->count();
+                $auIds = DB::table('account_user')->where('account_id', $id)->pluck('id')->all();
+                $usersCount = count($auIds);
+                $financial = $this->financialCounts($auIds);
+                $financialRecordsCount = $financial['financial_records_count'];
 
-                $isEmpty = ($ordersCount === 0 && $customersCount === 0 && $productsCount === 0);
+                $isEmpty = ($ordersCount === 0 && $customersCount === 0 && $productsCount === 0 && $financialRecordsCount === 0);
                 $isSystemRoot = ($id === 1);
                 $isCurrentSession = ($currentAccountId !== null && $id === (int) $currentAccountId);
 
-                $isProtected = $isSystemRoot || $isCurrentSession || ($ordersCount > 0);
-                $canDelete = !$isProtected && ($ordersCount === 0);
+                $isProtected = $isSystemRoot || $isCurrentSession || ($ordersCount > 0) || ($financialRecordsCount > 0);
+                $canDelete = !$isProtected && ($ordersCount === 0) && ($financialRecordsCount === 0);
 
                 $blockReason = null;
                 if ($isSystemRoot) {
@@ -42,6 +85,8 @@ class AccountCleanupService
                     $blockReason = 'Currently active account in this session.';
                 } elseif ($ordersCount > 0) {
                     $blockReason = "Account contains {$ordersCount} order(s). Merge account first.";
+                } elseif ($financialRecordsCount > 0) {
+                    $blockReason = "Account contains {$financialRecordsCount} financial ledger record(s) (payments: {$financial['payments_count']}, transactions: {$financial['transactions_count']}, expenses: {$financial['expenses_count']}, shipments: {$financial['shipments_count']}).";
                 }
 
                 return [
@@ -55,6 +100,11 @@ class AccountCleanupService
                     'products_count' => $productsCount,
                     'warehouses_count' => $warehousesCount,
                     'users_count' => $usersCount,
+                    'payments_count' => $financial['payments_count'],
+                    'transactions_count' => $financial['transactions_count'],
+                    'expenses_count' => $financial['expenses_count'],
+                    'shipments_count' => $financial['shipments_count'],
+                    'financial_records_count' => $financialRecordsCount,
                     'is_empty' => $isEmpty,
                     'is_protected' => $isProtected,
                     'can_delete' => $canDelete,
@@ -76,6 +126,7 @@ class AccountCleanupService
             }
 
             $auIds = DB::table('account_user')->where('account_id', $accountId)->pluck('id')->all();
+            $financial = $this->financialCounts($auIds);
 
             return [
                 'account' => [
@@ -90,6 +141,11 @@ class AccountCleanupService
                 'products_count' => DB::table('account_product')->where('account_id', $accountId)->count(),
                 'warehouses_count' => Schema::hasTable('warehouses') ? DB::table('warehouses')->where('account_id', $accountId)->count() : 0,
                 'users_count' => count($auIds),
+                'payments_count' => $financial['payments_count'],
+                'transactions_count' => $financial['transactions_count'],
+                'expenses_count' => $financial['expenses_count'],
+                'shipments_count' => $financial['shipments_count'],
+                'financial_records_count' => $financial['financial_records_count'],
                 'brands_count' => Schema::hasTable('brands') ? DB::table('brands')->where('account_id', $accountId)->count() : 0,
                 'sources_count' => Schema::hasTable('sources') ? DB::table('sources')->where('account_id', $accountId)->count() : 0,
                 'carriers_count' => Schema::hasTable('account_carrier') ? DB::table('account_carrier')->where('account_id', $accountId)->count() : 0,
@@ -126,6 +182,12 @@ class AccountCleanupService
             $ordersCount = DB::table('orders')->where('account_id', $accountId)->count();
             if ($ordersCount > 0) {
                 throw new Exception("Account #{$accountId} contains {$ordersCount} orders and cannot be deleted. Please merge it into another account first.");
+            }
+
+            $auIdsForFinancial = DB::table('account_user')->where('account_id', $accountId)->pluck('id')->all();
+            $financial = $this->financialCounts($auIdsForFinancial);
+            if ($financial['financial_records_count'] > 0) {
+                throw new Exception("Account #{$accountId} contains {$financial['financial_records_count']} financial ledger record(s) (payments: {$financial['payments_count']}, transactions: {$financial['transactions_count']}, expenses: {$financial['expenses_count']}, shipments: {$financial['shipments_count']}) and cannot be deleted.");
             }
 
             $customersCount = DB::table('customers')->where('account_id', $accountId)->count();

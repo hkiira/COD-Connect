@@ -28,6 +28,84 @@ class ShipmentController extends Controller
         return Shipment::whereIn('account_user_id', $accountUserIds);
     }
 
+    /**
+     * Compute order totals for a collection of orders, excluding cancelled order lines (order_status_id IN (2, 3)).
+     *
+     * @return array{gross: float, discount: float, shipping: float}
+     */
+    private function computeShipmentOrderTotals($orders): array
+    {
+        $ordersGross = (float) $orders->flatMap(fn ($order) => $order->orderPvas)
+            ->filter(fn ($orderPva) => !in_array((int) $orderPva->order_status_id, [2, 3], true))
+            ->reduce(fn ($carry, $orderPva) => $carry + ((float) $orderPva->quantity * (float) $orderPva->price), 0.0);
+        $ordersDiscount = (float) $orders->sum(fn ($order) => (float) ($order->discount ?? 0));
+        $ordersShipping = (float) $orders->sum(fn ($order) => (float) ($order->real_carrier_price ?? 0));
+
+        return [
+            'gross' => round($ordersGross, 2),
+            'discount' => round($ordersDiscount, 2),
+            'shipping' => round($ordersShipping, 2),
+        ];
+    }
+
+    /**
+     * Compute consistent shipment cash_received vs net_paid vs remaining_balance over active Shipment transactions.
+     *
+     * @return array{
+     *     inflows: float,
+     *     withdrawals_total: float,
+     *     carrier_fee_outflows: float,
+     *     non_fee_outflows: float,
+     *     cash_received: float,
+     *     net_paid: float,
+     *     orders_net_expected: float,
+     *     remaining_balance: float
+     * }
+     */
+    private function computeShipmentPaymentSummary(Shipment $shipment, float $ordersGross, float $ordersDiscount, float $ordersShipping): array
+    {
+        $transactions = $shipment->transactions()
+            ->where('transaction_type', Shipment::class)
+            ->where('statut', 1)
+            ->whereNull('deleted_at')
+            ->get(['amount', 'direction', 'category', 'transaction_type_id']);
+
+        $inflowRows = $transactions->filter(
+            fn ($t) => $t->direction === 'in' || ($t->direction === null && (int) $t->transaction_type_id === 1)
+        );
+        $outflowRows = $transactions->filter(
+            fn ($t) => $t->direction === 'out' || ($t->direction === null && (int) $t->transaction_type_id === 2)
+        );
+
+        $inflows = (float) $inflowRows->sum('amount');
+        $allOutflows = (float) $outflowRows->sum('amount');
+
+        $hasExplicitCarrierFee = $outflowRows->contains(fn ($t) => $t->category === 'carrier_fee');
+        if ($hasExplicitCarrierFee) {
+            $carrierFeeOutflows = (float) $outflowRows->where('category', 'carrier_fee')->sum('amount');
+        } else {
+            $legacyFeeOutflows = (float) $outflowRows->where('category', 'shipment')->sum('amount');
+            $carrierFeeOutflows = $ordersShipping > 0 ? min($legacyFeeOutflows, $ordersShipping) : $legacyFeeOutflows;
+        }
+
+        $nonFeeOutflows = max(0.0, $allOutflows - $carrierFeeOutflows);
+        $cashReceived = round($inflows - $nonFeeOutflows, 2);
+        $netPaid = round($inflows - $allOutflows, 2);
+        $ordersNetExpected = round($ordersGross - $ordersDiscount - $ordersShipping, 2);
+        $remainingBalance = round($ordersNetExpected - $cashReceived, 2);
+
+        return [
+            'inflows' => round($inflows, 2),
+            'withdrawals_total' => round($allOutflows, 2),
+            'carrier_fee_outflows' => round($carrierFeeOutflows, 2),
+            'non_fee_outflows' => round($nonFeeOutflows, 2),
+            'cash_received' => $cashReceived,
+            'net_paid' => $netPaid,
+            'orders_net_expected' => $ordersNetExpected,
+            'remaining_balance' => $remainingBalance,
+        ];
+    }
+
     public function index(Request $request)
     {
         // Clean, Eloquent-based index for Shipments, similar to OrderController
@@ -37,9 +115,7 @@ class ShipmentController extends Controller
         $sortBy = isset($params['sort']['column']) ? $params['sort']['column'] : 'created_at';
         $sortOrder = isset($params['sort']['order']) ? $params['sort']['order'] : 'desc';
 
-        $query = Shipment::query();
-        $query->where('account_user_id', getAccountUser()->id)
-              ->whereHas('childShipments');
+        $query = $this->accountShipmentsQuery()->whereHas('childShipments');
 
         // Filtering
         if (!empty($params['warehouses'])) {
@@ -85,20 +161,28 @@ class ShipmentController extends Controller
         $shipments = $query->orderBy($sortBy, $sortOrder)
             ->skip($page * $limit)
             ->take($limit)
-            ->with(['carrier', 'warehouse', 'accountUser.user', 'shipmentType', 'childShipments.orders.orderPvas'])
+            ->with([
+                'carrier',
+                'warehouse',
+                'accountUser.user',
+                'shipmentType',
+                'childShipments.orders.orderPvas',
+                'transactions' => fn ($q) => $q->where('transaction_type', Shipment::class)->where('statut', 1),
+            ])
             ->get();
 
         $data = $shipments->map(function ($shipment) {
             $orders = $shipment->childShipments->flatMap(function ($child) {
                 return $child->orders;
             });
-            $total = $orders->flatMap(function ($order) {
-                return $order->orderPvas;
-            })->reduce(function ($carry, $orderPva) {
-                return $carry + ($orderPva->quantity * $orderPva->price);
-            }, 0);
-            $shipping = $orders->sum('real_carrier_price');
-            
+            $orderTotals = $this->computeShipmentOrderTotals($orders);
+            $summary = $this->computeShipmentPaymentSummary(
+                $shipment,
+                $orderTotals['gross'],
+                $orderTotals['discount'],
+                $orderTotals['shipping']
+            );
+
             return [
                 'id' => $shipment->id,
                 'code' => $shipment->code,
@@ -120,9 +204,11 @@ class ShipmentController extends Controller
                 'carrier' => $shipment->carrier,
                 'warehouse' => $shipment->warehouse ? $shipment->warehouse->only('id', 'title') : null,
                 'count' => $orders->count(),
-                'total' => $total,
-                'shipping' => $shipping,
-                'paid' => $shipment->transactions()->where('transaction_type', 'App\Models\Shipment')->sum('amount'),
+                'total' => $orderTotals['gross'],
+                'shipping' => $orderTotals['shipping'],
+                'paid' => $summary['cash_received'],
+                'net_paid' => $summary['net_paid'],
+                'remaining_balance' => $summary['remaining_balance'],
                 'transactions' => $shipment->transactions,
             ];
         });
@@ -467,6 +553,7 @@ class ShipmentController extends Controller
                         
                         $transactionData[] = [
                             "type" => "shipment",
+                            "category" => "carrier_fee",
                             "amount" => $carrierTotal,
                             "transaction_type_id" => 2,
                             "transaction_id" => $shipment->id
@@ -563,26 +650,69 @@ class ShipmentController extends Controller
         }
         // Add transaction.active to response if present in request
         if (isset($request['transactions']['active'])) {
-            // Assuming there is a transactions() relationship on the Shipment model
-            // and 'active' means statut == 1 (or adjust as per your business logic)
-            $activeTransactions = $shipment->transactions()
-                ->where('statut', 1)
+            $txReq = is_array($request['transactions']['active']) ? $request['transactions']['active'] : [];
+            $txPerPage = isset($txReq['pagination']['per_page'])
+                ? (int) $txReq['pagination']['per_page']
+                : (isset($txReq['per_page']) ? (int) $txReq['per_page'] : 10);
+            $txPerPage = max(1, min(200, $txPerPage));
+            $txPage = isset($txReq['pagination']['current_page'])
+                ? (int) $txReq['pagination']['current_page']
+                : (isset($txReq['current_page']) ? (int) $txReq['current_page'] : 0);
+            $txPage = max(0, $txPage);
+            $txSortOrder = strtolower((string) ($txReq['sort'][0]['order'] ?? $txReq['sort']['order'] ?? 'desc')) === 'asc'
+                ? 'asc'
+                : 'desc';
+
+            $txQuery = $shipment->transactions()
+                ->where('transaction_type', Shipment::class)
+                ->where('statut', 1);
+            $txTotal = (clone $txQuery)->count();
+
+            $activeTransactions = $txQuery
+                ->with('transactionType')
+                ->orderBy('created_at', $txSortOrder)
+                ->orderBy('id', $txSortOrder)
+                ->skip($txPage * $txPerPage)
+                ->take($txPerPage)
                 ->get()
                 ->map(function ($transaction) {
-                    // Return only relevant fields, adjust as needed
                     return [
                         'id' => $transaction->id,
-                        'amount' => $transaction->amount ?? null,
-                        'transaction_type' => $transaction->transactionType->only('id', 'title') ?? null,
+                        'code' => $transaction->code,
+                        'amount' => $transaction->amount !== null ? (float) $transaction->amount : null,
+                        'direction' => $transaction->direction,
+                        'category' => $transaction->category,
+                        'transaction_type_id' => $transaction->transaction_type_id,
+                        'transaction_type' => $transaction->transactionType ? $transaction->transactionType->only('id', 'title') : null,
                         'statut' => $transaction->statut,
                         'created_at' => $transaction->created_at,
                         'updated_at' => $transaction->updated_at,
-                        // Add more fields as needed
                     ];
                 });
+
+            $shipment->loadMissing('childShipments.orders.orderPvas');
+            $ordersForSummary = $shipment->childShipments->flatMap(fn ($child) => $child->orders);
+            $orderTotals = $this->computeShipmentOrderTotals($ordersForSummary);
+            $summary = $this->computeShipmentPaymentSummary(
+                $shipment,
+                $orderTotals['gross'],
+                $orderTotals['discount'],
+                $orderTotals['shipping']
+            );
+
             $data['transactions']['active'] = [
                 'statut' => 1,
                 'data' => $activeTransactions,
+                'total' => $txTotal,
+                'per_page' => $txPerPage,
+                'current_page' => $txPage + 1,
+                'summary' => [
+                    'net_paid' => $summary['net_paid'],
+                    'cash_received' => $summary['cash_received'],
+                    'withdrawals_total' => $summary['withdrawals_total'],
+                    'orders_net_expected' => $summary['orders_net_expected'],
+                    'remaining_balance' => $summary['remaining_balance'],
+                ],
             ];
         }
         if (isset($request['orders']['all'])) {
@@ -1140,6 +1270,7 @@ class ShipmentController extends Controller
                 if($carrierTotal!=0){
                     $transactionData[] = [
                         "type" => "shipment",
+                        "category" => "carrier_fee",
                         "amount" => $carrierTotal,
                         "transaction_type_id" =>2,
                         "transaction_id" => $shipment->id
@@ -1202,7 +1333,7 @@ class ShipmentController extends Controller
     {
         $shipment = $this->accountShipmentsQuery()->with([
             'carrier',
-            'transactions.transactionType',
+            'transactions' => fn ($q) => $q->where('transaction_type', Shipment::class)->where('statut', 1)->with('transactionType'),
             'childShipments.orders.customer',
             'childShipments.orders.orderPvas'
         ])->find($id);
@@ -1219,18 +1350,23 @@ class ShipmentController extends Controller
         })->values();
 
         $ordersData = $orders->map(function ($order) {
-            $orderTotal = $order->orderPvas->sum(function ($pva) {
-                return $pva->price * $pva->quantity;
-            });
+            $orderTotal = (float) $order->orderPvas
+                ->filter(fn ($pva) => !in_array((int) $pva->order_status_id, [2, 3], true))
+                ->sum(function ($pva) {
+                    return (float) $pva->price * (float) $pva->quantity;
+                });
+            $discount = (float) ($order->discount ?? 0);
+            $carrierPrice = (float) ($order->real_carrier_price ?? 0);
 
             return [
                 'id' => $order->id,
                 'code' => $order->code,
                 'shipping_code' => $order->shipping_code,
                 'customer' => $order->customer ? $order->customer->only('id', 'name') : null,
-                'total' => $orderTotal,
-                'discount' => (float) $order->discount,
-                'net' => $orderTotal - (float) $order->discount,
+                'total' => round($orderTotal, 2),
+                'discount' => round($discount, 2),
+                'carrier_price' => round($carrierPrice, 2),
+                'net' => round($orderTotal - $discount - $carrierPrice, 2),
             ];
         })->values();
 
@@ -1238,21 +1374,21 @@ class ShipmentController extends Controller
             return [
                 'id' => $transaction->id,
                 'amount' => (float) $transaction->amount,
+                'direction' => $transaction->direction,
+                'category' => $transaction->category,
                 'transaction_type_id' => $transaction->transaction_type_id,
                 'transaction_type' => $transaction->transactionType ? $transaction->transactionType->only('id', 'title') : null,
                 'created_at' => $transaction->created_at,
             ];
         })->values();
 
-        $ordersNetTotal = $ordersData->sum(function ($order) {
-            return $order['net'];
-        });
-
-        $transactionsType1 = $shipment->transactions->where('transaction_type_id', 1)->sum('amount');
-        $transactionsType2 = $shipment->transactions->where('transaction_type_id', 2)->sum('amount');
-        $transactionsImpact = (float) $transactionsType1 - (float) $transactionsType2;
-
-        $totalAmount = $ordersNetTotal - $transactionsImpact;
+        $orderTotals = $this->computeShipmentOrderTotals($orders);
+        $summary = $this->computeShipmentPaymentSummary(
+            $shipment,
+            $orderTotals['gross'],
+            $orderTotals['discount'],
+            $orderTotals['shipping']
+        );
 
         return response()->json([
             'statut' => 1,
@@ -1262,9 +1398,14 @@ class ShipmentController extends Controller
                 'orders' => $ordersData,
                 'transactions' => $transactionsData,
                 'totals' => [
-                    'orders_net_total' => $ordersNetTotal,
-                    'transactions_impact' => $transactionsImpact,
-                    'total_amount' => $totalAmount,
+                    'orders_gross_total' => $orderTotals['gross'],
+                    'orders_discount_total' => $orderTotals['discount'],
+                    'orders_shipping_total' => $orderTotals['shipping'],
+                    'orders_net_total' => $summary['orders_net_expected'],
+                    'cash_received' => $summary['cash_received'],
+                    'net_paid' => $summary['net_paid'],
+                    'transactions_impact' => $summary['cash_received'],
+                    'total_amount' => $summary['remaining_balance'],
                 ],
             ],
         ]);
@@ -1274,7 +1415,7 @@ class ShipmentController extends Controller
     {
         $shipment = $this->accountShipmentsQuery()->with([
             'carrier',
-            'transactions.transactionType',
+            'transactions' => fn ($q) => $q->where('transaction_type', Shipment::class)->where('statut', 1)->with('transactionType'),
             'childShipments.orders.customer',
             'childShipments.orders.orderPvas'
         ])->find($id);
@@ -1291,19 +1432,23 @@ class ShipmentController extends Controller
         })->values();
 
         $ordersData = $orders->map(function ($order) {
-            $orderTotal = $order->orderPvas->sum(function ($pva) {
-                return $pva->price * $pva->quantity;
-            });
+            $orderTotal = (float) $order->orderPvas
+                ->filter(fn ($pva) => !in_array((int) $pva->order_status_id, [2, 3], true))
+                ->sum(function ($pva) {
+                    return (float) $pva->price * (float) $pva->quantity;
+                });
+            $discount = (float) ($order->discount ?? 0);
+            $carrierPrice = (float) ($order->real_carrier_price ?? 0);
 
             return [
                 'id' => $order->id,
                 'code' => $order->code,
                 'shipping_code' => $order->shipping_code,
                 'customer' => $order->customer ? $order->customer->name : '-',
-                'total' => (float) $orderTotal,
-                'discount' => (float) $order->discount,
-                'carrier_price' => (float) $order->real_carrier_price,
-                'net' => (float) $orderTotal - (float) $order->discount- (float) $order->real_carrier_price,
+                'total' => round($orderTotal, 2),
+                'discount' => round($discount, 2),
+                'carrier_price' => round($carrierPrice, 2),
+                'net' => round($orderTotal - $discount - $carrierPrice, 2),
             ];
         })->values();
 
@@ -1317,15 +1462,17 @@ class ShipmentController extends Controller
             ];
         })->values();
 
-        $ordersNetTotal = $ordersData->sum(function ($order) {
-            return $order['net'];
-        });
+        $orderTotals = $this->computeShipmentOrderTotals($orders);
+        $summary = $this->computeShipmentPaymentSummary(
+            $shipment,
+            $orderTotals['gross'],
+            $orderTotals['discount'],
+            $orderTotals['shipping']
+        );
 
-        $transactionsType1 = $shipment->transactions->where('transaction_type_id', 1)->sum('amount');
-        $transactionsType2 = $shipment->transactions->where('transaction_type_id', 2)->sum('amount');
-        $transactionsImpact = (float) $transactionsType1 - (float) $transactionsType2;
-
-        $totalAmount = $ordersNetTotal - $transactionsImpact;
+        $ordersNetTotal = $summary['orders_net_expected'];
+        $transactionsImpact = $summary['cash_received'];
+        $totalAmount = $summary['remaining_balance'];
 
         $carrierTitle = $shipment->carrier ? htmlspecialchars($shipment->carrier->title) : 'N/A';
         $shipmentCode = htmlspecialchars((string) $shipment->code);

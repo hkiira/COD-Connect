@@ -303,6 +303,23 @@ class FilterController extends Controller
                 $object = "App\\Models\\Brand";
                 $inAccount = true;
                 break;
+            case 'expense_types':
+                $accountUserIds = AccountUser::where('account_id', getAccountUser()->account_id)->pluck('id')->toArray();
+                $query = \App\Models\ExpenseType::query()
+                    ->where(function ($q) use ($accountUserIds) {
+                        $q->whereIn('account_user_id', $accountUserIds)->orWhereNull('account_user_id');
+                    })
+                    ->where(function ($q) {
+                        $q->whereNull('statut')->orWhere('statut', 1);
+                    });
+                if ($id) {
+                    $query->where('id', $id);
+                }
+                return [
+                    "statut" => 1,
+                    "type" => $model,
+                    "data" => $query->get(['id', 'title'])->toArray(),
+                ];
             case 'payment_methods':
                 $object = "App\\Models\\PaymentMethod";
                 break;
@@ -873,6 +890,23 @@ class FilterController extends Controller
                 $selectElement = ['id', 'title'];
                 $inAccount = true;
                 break;
+            case 'expense_types':
+                $accountUserIds = AccountUser::where('account_id', getAccountUser()->account_id)->pluck('id')->toArray();
+                $query = \App\Models\ExpenseType::query()
+                    ->where(function ($q) use ($accountUserIds) {
+                        $q->whereIn('account_user_id', $accountUserIds)->orWhereNull('account_user_id');
+                    })
+                    ->where(function ($q) {
+                        $q->whereNull('statut')->orWhere('statut', 1);
+                    });
+                if ($id) {
+                    $query->where('id', $id);
+                }
+                return [
+                    "statut" => 1,
+                    "type" => $model,
+                    "data" => $query->get(['id', 'title'])->toArray(),
+                ];
             case 'payment_methods':
                 $object = "App\\Models\\PaymentMethod";
                 $results = $object::get();

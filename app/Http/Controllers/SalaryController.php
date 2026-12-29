@@ -38,8 +38,9 @@ class SalaryController extends Controller
             $salary['users'] = $data->activeAccountUsers->map(function ($accountUser) {
                 return $accountUser->user->only('id', 'firstname', 'lastname');
             });
-            $salary['amount'] = $data->defaultSalary->first()->amount;
-            $salary['effective_date'] = $data->defaultSalary->first()->effective_date;
+            $defaultSalary = $data->defaultSalary->first();
+            $salary['amount'] = $defaultSalary?->amount;
+            $salary['effective_date'] = $defaultSalary?->effective_date;
             return $salary;
         });
         $filters = HelperFunctions::filterColumns($request, ['id', 'code', 'title']);
@@ -57,7 +58,7 @@ class SalaryController extends Controller
             $request['users']['inactive']['whereArray'] = ['column' => 'id', 'values' => $accountUsers];
             $request['users']['inactive']['whereIn'][] = ['table' => 'accounts', 'column' => 'account_id', 'value' => $account];
             $datas = FilterController::searchs(new Request($request['users']['inactive']), $model, ['id', 'code', 'firstname', 'lastname'], false)->map(function ($user) use ($account) {
-                $user->id = $user->accountUsers()->where(['account_id' => $account, 'statut' => 1])->first()->id;
+                $user->id = $user->accountUsers()->where(['account_id' => $account, 'statut' => 1])->first()?->id;
                 return $user;
             });
             $filters = HelperFunctions::filterColumns($request['users']['inactive'], ['id', 'code', 'firstname', 'lastname']);
@@ -120,7 +121,6 @@ class SalaryController extends Controller
                     $compensation->roles()->syncWithoutDetaching([$role['id'] => [
                         "amount" => $role['amount'],
                         "account_user_id" => $request['account_user_id'],
-                        "effective_date" => $request['effective_date'],
                         "effective_date" => Carbon::parse($role['effective_date']),
                         'created_at' => now(),
                         'updated_at' => now()
@@ -167,8 +167,9 @@ class SalaryController extends Controller
         $salaryData = $salary;
         $data = [];
         if (isset($request['salaryInfo'])) {
-            $salaryData['amount'] = $salary->defaultSalary->first()->amount;
-            $salaryData['effective_date'] = $salary->defaultSalary->first()->effective_date;
+            $defaultSalary = $salary->defaultSalary->first();
+            $salaryData['amount'] = $defaultSalary?->amount;
+            $salaryData['effective_date'] = $defaultSalary?->effective_date;
             $salary->compensation;
             $data["salaryInfo"]['data'] = collect($salaryData)->except('default_compensation');
         }
@@ -188,8 +189,8 @@ class SalaryController extends Controller
             $request['roles']['active']['whereArray'] = ['column' => 'id', 'values' => $salaryRoles];
             $datas = FilterController::searchs(new Request($request['roles']['active']), $model, ['id', 'name'], false, $associated)->map(function ($role) use ($salary) {
                 $activeCompensation = $role->activeCompensations->where('id', $salary->id)->first();
-                $role['effective_date'] = $activeCompensation->pivot->effective_date;
-                $role['amount'] = $activeCompensation->pivot->amount;
+                $role['effective_date'] = $activeCompensation?->pivot?->effective_date;
+                $role['amount'] = $activeCompensation?->pivot?->amount;
                 return $role->only("id", "name", "guard_name", "created_at", "updated_at", "deleted_at", "statut", "role_type_id", "effective_date", "amount");
             });
             $filters = HelperFunctions::filterColumns($request['roles']['active'], ['id', 'code', 'name']);
@@ -202,7 +203,7 @@ class SalaryController extends Controller
             $request['users']['inactive']['whereNotArray'] = ['column' => 'id', 'values' => $salaryAccountUsers];
             $request['users']['inactive']['whereIn'][] = ['table' => 'accounts', 'column' => 'account_id', 'value' => $account];
             $datas = FilterController::searchs(new Request($request['users']['inactive']), $model, ['id', 'code', 'firstname', 'lastname'], false)->map(function ($user) use ($account) {
-                $user->id = $user->accountUsers()->where(['account_id' => $account, 'statut' => 1])->first()->id;
+                $user->id = $user->accountUsers()->where(['account_id' => $account, 'statut' => 1])->first()?->id;
                 return $user->only("id", "code", "name", "firstname", "lastname", "cin", "birthday", "email", "email_verified_at", "statut", "created_at", "updated_at", "deleted_at");
             });
             $filters = HelperFunctions::filterColumns($request['users']['inactive'], ['id', 'code', 'firstname', 'lastname']);
@@ -214,7 +215,7 @@ class SalaryController extends Controller
             $request['users']['active']['whereArray'] = ['column' => 'id', 'values' => $salaryAccountUsers];
             $request['users']['active']['whereIn'][] = ['table' => 'accounts', 'column' => 'account_id', 'value' => $account];
             $datas = FilterController::searchs(new Request($request['users']['active']), $model, ['id', 'code', 'firstname', 'lastname'], false)->map(function ($user) use ($account, $salary) {
-                $user->id = $user->accountUsers()->where(['account_id' => $account, 'statut' => 1])->first()->id;
+                $user->id = $user->accountUsers()->where(['account_id' => $account, 'statut' => 1])->first()?->id;
                 return $user->only("id", "code", "name", "firstname", "lastname", "cin", "birthday", "email", "email_verified_at", "statut", "created_at", "updated_at", "deleted_at", "role_type_id", "effective_date", "amount");
             });
             $filters = HelperFunctions::filterColumns($request['users']['active'], ['id', 'code', 'firstname', 'lastname']);
@@ -275,17 +276,26 @@ class SalaryController extends Controller
             $request['account_user_id'] = getAccountUser()->id;
             $compensation_only = collect($request)->only('statut');
             $compensation = $this->accountCompensationQuery()->findOrFail($request['id']);
-            $oldereffectiveDate = Carbon::parse($compensation->defaultSalary->first()->effective_date);
-            $neweffectiveDate = Carbon::parse($request['effective_date']);
-            if (($oldereffectiveDate != $neweffectiveDate) || ($compensation->defaultSalary->first()->amount != $request['amount'])) {
-                $defaultCompensationable = Compensationable::find($compensation->defaultSalary->first()->id);
-                $defaultCompensationable->update(['statut' => 0]);
-                $newCompensationable = Compensationable::create([
+            $defaultSalary = $compensation->defaultSalary->first();
+            $neweffectiveDate = isset($request['effective_date']) ? Carbon::parse($request['effective_date']) : now();
+            if (!$defaultSalary) {
+                Compensationable::create([
                     'account_compensation_id' => $compensation->id,
                     "account_user_id" => $request['account_user_id'],
                     "amount" => $request['amount'],
-                    "effective_date" => Carbon::parse($request['effective_date']),
+                    "effective_date" => $neweffectiveDate,
                 ]);
+            } else {
+                $oldereffectiveDate = $defaultSalary->effective_date ? Carbon::parse($defaultSalary->effective_date) : null;
+                if (($oldereffectiveDate == null || $oldereffectiveDate != $neweffectiveDate) || ($defaultSalary->amount != $request['amount'])) {
+                    $defaultSalary->update(['statut' => 0]);
+                    Compensationable::create([
+                        'account_compensation_id' => $compensation->id,
+                        "account_user_id" => $request['account_user_id'],
+                        "amount" => $request['amount'],
+                        "effective_date" => $neweffectiveDate,
+                    ]);
+                }
             }
             $compensation->update($compensation_only->all());
             if (isset($request['rolesToActive'])) {

@@ -25,11 +25,13 @@ class CatalogOverviewService
     /** En livraison */
     public const IN_TRANSIT = [6];
 
-    /** Unit cost of an order line: product cost price, else the average supplier price of that variation. */
-    private const LINE_COST = 'COALESCE(NULLIF(p.cost_price, 0), (SELECT AVG(sp.price) FROM supplier_pva sp WHERE sp.product_variation_attribute_id = pva.id AND sp.price > 0))';
+    /** Tenant-scoped check: product has a known cost via own cost_price, active variation WAC, or active account supplier price. */
+    private function productHasCostSql(int $accountId): string
+    {
+        $acctId = (int) $accountId;
 
-    /** Product has a known cost: own cost price or a priced supplier variation. */
-    private const PRODUCT_HAS_COST = '(p.cost_price > 0 OR EXISTS (SELECT 1 FROM supplier_pva sp JOIN product_variation_attribute v ON v.id = sp.product_variation_attribute_id WHERE v.product_id = p.id AND sp.price > 0))';
+        return "(p.cost_price > 0 OR EXISTS (SELECT 1 FROM product_variation_attribute v WHERE v.product_id = p.id AND v.deleted_at IS NULL AND v.wac_cost > 0) OR EXISTS (SELECT 1 FROM supplier_pva sp JOIN product_variation_attribute v ON v.id = sp.product_variation_attribute_id JOIN suppliers s ON s.id = sp.supplier_id WHERE v.product_id = p.id AND v.deleted_at IS NULL AND s.account_id = {$acctId} AND s.deleted_at IS NULL AND sp.statut = 1 AND sp.price > 0))";
+    }
 
     /** type_attributes.title matching a size (TAILLE, size, Sizes, Pointure…), case-insensitive. */
     private const SIZE_TYPE_PATTERN = 'size|taille|pointure';
@@ -173,7 +175,7 @@ class CatalogOverviewService
         }
 
         $healthy = $this->ownedProducts($accountId)
-            ->whereRaw(self::PRODUCT_HAS_COST)
+            ->whereRaw($this->productHasCostSql($accountId))
             ->whereExists(fn ($q) => $q->select(DB::raw(1))->from('product_brand_source as pbs')
                 ->whereColumn('pbs.product_id', 'p.id')->whereNull('pbs.deleted_at'))
             ->whereExists(fn ($q) => $q->select(DB::raw(1))->from('taxonomy_product as tp')
@@ -253,7 +255,7 @@ class CatalogOverviewService
             ->from('taxonomy_product as tp')->join('account_product as ap', 'ap.id', '=', 'tp.account_product_id')
             ->whereColumn('ap.product_id', 'p.id')->where('ap.account_id', $accountId)->whereNull('tp.deleted_at'))->count();
 
-        $withoutCost = $this->ownedProducts($accountId)->whereRaw('NOT ' . self::PRODUCT_HAS_COST)->count();
+        $withoutCost = $this->ownedProducts($accountId)->whereRaw('NOT ' . $this->productHasCostSql($accountId))->count();
 
         $duplicateCategories = DB::table('taxonomies as t')
             ->join('taxonomy_product as tp', 'tp.taxonomy_id', '=', 't.id')
@@ -306,7 +308,7 @@ class CatalogOverviewService
             ->whereColumn('ap.product_id', 'p.id')->where('ap.account_id', $accountId)->whereNull('tp.deleted_at')));
 
         $withoutCostRows = $this->ownedProducts($accountId)
-            ->whereRaw('NOT ' . self::PRODUCT_HAS_COST)
+            ->whereRaw('NOT ' . $this->productHasCostSql($accountId))
             ->orderBy('p.title')
             ->get(['p.id', 'p.title']);
 
@@ -559,6 +561,7 @@ class CatalogOverviewService
             ->join('product_variation_attribute as pva', 'pva.id', '=', 'op.product_variation_attribute_id')
             ->where('o.account_id', $accountId)
             ->whereNull('o.deleted_at')->whereNull('op.deleted_at')
+            ->whereRaw('COALESCE(op.order_status_id, 0) NOT IN (2, 3)')
             ->whereBetween('o.created_at', $range);
     }
 

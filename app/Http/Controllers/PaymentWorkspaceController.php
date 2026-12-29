@@ -3,13 +3,16 @@
 namespace App\Http\Controllers;
 
 use App\Models\{AccountCarrier, AccountCompensation, AccountUser, Carrier, Compensation, Compensationable, CompensationGoal, ComparisonOperator, Expense, ExpenseType, Payment, Paymentable, PaymentMethod, Supplier, Transaction};
+use App\Services\OperationsOverviewService;
 use App\Services\PaymentLedgerService;
 use App\Services\OrderCommissionService;
 use App\Services\AccessPermissionService;
 use App\Support\DateRangeNormalizer;
+use Illuminate\Database\Query\Builder as QueryBuilder;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 
 /** Read model and atomic commands for the single payment workspace. No schema changes. */
 class PaymentWorkspaceController extends Controller
@@ -48,41 +51,8 @@ class PaymentWorkspaceController extends Controller
         ] : []));
     }
 
-    public function index(Request $request)
+    private function buildWorkspaceDocsQuery(Request $request, array $accountUsers): QueryBuilder
     {
-        $accountUsers = $this->ledger->accountUserIds();
-        $perPage = min(100, max(1, (int) $request->input('per_page', 20)));
-        $page = max(1, (int) $request->input('page', 1));
-        $today = now()->toDateString();
-
-        $options = [
-            'users' => $accountUsers === [] ? [] : AccountUser::with('user')->whereIn('id', $accountUsers)->get()->map(fn ($u) => ['id' => $u->id, 'title' => trim($u->user?->firstname . ' ' . $u->user?->lastname)]),
-            'suppliers' => Supplier::where('account_id', $this->ledger->accountId())->get(['id', 'title']),
-            'carriers' => AccountCarrier::where('account_id', $this->ledger->accountId())->with('carrier')->get()->map(fn ($c) => ['id' => $c->id, 'title' => $c->carrier?->title]),
-            'payment_methods' => PaymentMethod::get(['id', 'title']),
-            'expense_types' => $accountUsers === [] ? [] : ExpenseType::whereIn('account_user_id', $accountUsers)->get(['id', 'title']),
-            'compensations' => Compensation::with('compensationType')->get()->map(fn ($c) => ['id' => $c->id, 'title' => $c->title, 'code' => $c->code, 'type' => $c->compensationType?->code]),
-            'goals' => CompensationGoal::get(['id', 'title']),
-            'operators' => ComparisonOperator::get(['id', 'title', 'symbol']),
-        ];
-
-        if ($accountUsers === []) {
-            return response()->json(['statut' => 1, 'data' => [
-                'summary' => [
-                    'remaining' => 0.0,
-                    'paid' => 0.0,
-                    'draft_count' => 0,
-                    'pending_count' => 0,
-                    'overdue_count' => 0,
-                    'counts' => (object) [],
-                ],
-                'payments' => ['data' => [], 'total' => 0, 'per_page' => $perPage, 'current_page' => $page],
-                'options' => $options,
-                'rules' => [],
-                'unallocated_lines' => [],
-            ]]);
-        }
-
         $placeholders = implode(',', array_fill(0, count($accountUsers), '?'));
 
         $paymentTotalsSub = DB::table('paymentables')
@@ -228,6 +198,140 @@ class PaymentWorkspaceController extends Controller
         if ($rangeEnd) {
             $docsQuery->whereRaw('COALESCE(date_debut, date_end, DATE(created_at)) <= ?', [$rangeEnd->toDateString()]);
         }
+
+        return $docsQuery;
+    }
+
+    public function export(Request $request): StreamedResponse
+    {
+        $accountUsers = $this->ledger->accountUserIds();
+        $filename = 'payments-workspace-' . now()->format('Y-m-d-His') . '.csv';
+
+        return response()->streamDownload(function () use ($request, $accountUsers) {
+            $out = fopen('php://output', 'w');
+            fwrite($out, "\xEF\xBB\xBF");
+            fputcsv($out, [
+                'Source',
+                'Code',
+                'Type',
+                'Payee',
+                'Description',
+                'Date Start',
+                'Date End',
+                'Total',
+                'Paid',
+                'Remaining',
+                'Status',
+                'Created At',
+            ]);
+
+            if ($accountUsers === []) {
+                fclose($out);
+                return;
+            }
+
+            $statusLabels = [
+                PaymentLedgerService::STATUS_DRAFT => 'Draft',
+                PaymentLedgerService::STATUS_APPROVED => 'Pending',
+                PaymentLedgerService::STATUS_PAID => 'Paid',
+                PaymentLedgerService::STATUS_PARTIAL => 'Partial',
+                PaymentLedgerService::STATUS_CANCELLED => 'Cancelled',
+            ];
+
+            $filteredQuery = $this->buildWorkspaceDocsQuery($request, $accountUsers);
+            if ($request->filled('payment_type')) {
+                $filteredQuery->where('payment_type', (string) $request->input('payment_type'));
+            }
+            if ($request->filled('statut')) {
+                $filteredQuery->where('statut', (int) $request->input('statut'));
+            }
+            if ($request->filled('search')) {
+                $term = '%' . mb_strtolower((string) $request->input('search')) . '%';
+                $filteredQuery->whereRaw(
+                    "LOWER(CONCAT_WS(' ', code, description, payee_text)) LIKE ?",
+                    [$term]
+                );
+            }
+
+            $chunkSize = 500;
+            $page = 1;
+            while (true) {
+                $rows = (clone $filteredQuery)
+                    ->orderByDesc('created_at')
+                    ->orderByDesc('doc_id')
+                    ->forPage($page, $chunkSize)
+                    ->get();
+
+                if ($rows->isEmpty()) {
+                    break;
+                }
+
+                foreach ($rows as $row) {
+                    $statusLabel = $statusLabels[(int) $row->statut] ?? (string) $row->statut;
+                    fputcsv($out, [
+                        OperationsOverviewService::csvCell($row->source),
+                        OperationsOverviewService::csvCell($row->code),
+                        OperationsOverviewService::csvCell($row->payment_type),
+                        OperationsOverviewService::csvCell($row->payee_text),
+                        OperationsOverviewService::csvCell($row->description),
+                        OperationsOverviewService::csvCell($row->date_debut),
+                        OperationsOverviewService::csvCell($row->date_end),
+                        OperationsOverviewService::csvCell(number_format((float) $row->total_amount, 2, '.', '')),
+                        OperationsOverviewService::csvCell(number_format((float) $row->paid_amount, 2, '.', '')),
+                        OperationsOverviewService::csvCell(number_format((float) $row->remaining_amount, 2, '.', '')),
+                        OperationsOverviewService::csvCell($statusLabel),
+                        OperationsOverviewService::csvCell($row->created_at),
+                    ]);
+                }
+
+                if ($rows->count() < $chunkSize) {
+                    break;
+                }
+                $page++;
+            }
+
+            fclose($out);
+        }, $filename, [
+            'Content-Type' => 'text/csv; charset=UTF-8',
+        ]);
+    }
+
+    public function index(Request $request)
+    {
+        $accountUsers = $this->ledger->accountUserIds();
+        $perPage = min(100, max(1, (int) $request->input('per_page', 20)));
+        $page = max(1, (int) $request->input('page', 1));
+        $today = now()->toDateString();
+
+        $options = [
+            'users' => $accountUsers === [] ? [] : AccountUser::with('user')->whereIn('id', $accountUsers)->get()->map(fn ($u) => ['id' => $u->id, 'title' => trim($u->user?->firstname . ' ' . $u->user?->lastname)]),
+            'suppliers' => Supplier::where('account_id', $this->ledger->accountId())->get(['id', 'title']),
+            'carriers' => AccountCarrier::where('account_id', $this->ledger->accountId())->with('carrier')->get()->map(fn ($c) => ['id' => $c->id, 'title' => $c->carrier?->title]),
+            'payment_methods' => PaymentMethod::get(['id', 'title']),
+            'expense_types' => $accountUsers === [] ? [] : ExpenseType::whereIn('account_user_id', $accountUsers)->get(['id', 'title']),
+            'compensations' => Compensation::with('compensationType')->get()->map(fn ($c) => ['id' => $c->id, 'title' => $c->title, 'code' => $c->code, 'type' => $c->compensationType?->code]),
+            'goals' => CompensationGoal::get(['id', 'title']),
+            'operators' => ComparisonOperator::get(['id', 'title', 'symbol']),
+        ];
+
+        if ($accountUsers === []) {
+            return response()->json(['statut' => 1, 'data' => [
+                'summary' => [
+                    'remaining' => 0.0,
+                    'paid' => 0.0,
+                    'draft_count' => 0,
+                    'pending_count' => 0,
+                    'overdue_count' => 0,
+                    'counts' => (object) [],
+                ],
+                'payments' => ['data' => [], 'total' => 0, 'per_page' => $perPage, 'current_page' => $page],
+                'options' => $options,
+                'rules' => [],
+                'unallocated_lines' => [],
+            ]]);
+        }
+
+        $docsQuery = $this->buildWorkspaceDocsQuery($request, $accountUsers);
 
         $summaryRow = (clone $docsQuery)->selectRaw("
             COALESCE(SUM(CASE WHEN statut NOT IN (2, 4) AND remaining_amount > 0 THEN remaining_amount ELSE 0 END), 0) as remaining,

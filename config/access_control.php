@@ -166,6 +166,7 @@ return [
         // the approve/settle check after this baseline view check.
         'payments/workspace/bulk' => ['POST' => 'payments.view'],
         'payments/workspace/rules*' => ['GET' => 'payments.view', 'POST' => 'payments.manage', 'PUT' => 'payments.manage'],
+        'payments/workspace/export' => ['GET' => 'payments.view'],
         'payments/workspace*' => ['GET' => 'payments.view', 'POST' => 'payments.calculate'],
         'payments/*/calculate' => ['POST' => 'payments.calculate'],
         'payments/*/approve' => ['POST' => 'payments.approve'],
@@ -173,6 +174,7 @@ return [
         'payments/*/reverse' => ['POST' => 'payments.reverse'],
         'payments/*/history' => ['GET' => 'payments.view'],
         'payments/*/lines' => ['POST' => 'payments.manage'],
+        'payments/movements/export' => ['GET' => 'payments.view'],
         'payments/movements' => ['GET' => 'payments.view'],
         'payments/beneficiaries' => ['GET' => 'payments.view'],
         'payments' => ['GET' => 'payments.view', 'POST' => 'payments.calculate'],
@@ -187,6 +189,7 @@ return [
         'payments*' => ['GET' => 'payments.view', '*' => 'payments.settle'],
         'payment-user*' => ['GET' => 'payments.view', '*' => 'payments.settle'],
         'transactions*' => ['GET' => 'payments.view', '*' => 'payments.settle'],
+        'expenses/export' => ['GET' => 'expenses.view'],
         'expenses*' => ['GET' => 'expenses.view', '*' => 'expenses.manage'],
         'commissions*' => ['GET' => 'commissions.view', '*' => 'commissions.calculate'],
         'salaries*' => ['GET' => 'payments.view', '*' => 'payments.calculate'],

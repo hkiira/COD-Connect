@@ -241,6 +241,6 @@ class InventoryCostService
     {
         $acctId = (int) $accountId;
 
-        return "COALESCE(NULLIF({$pvaAlias}.wac_cost, 0), NULLIF({$productAlias}.cost_price, 0), (SELECT AVG(sp.price) FROM supplier_pva sp JOIN suppliers s ON s.id = sp.supplier_id WHERE sp.product_variation_attribute_id = {$pvaAlias}.id AND s.account_id = {$acctId} AND sp.price > 0))";
+        return "COALESCE(NULLIF({$pvaAlias}.wac_cost, 0), NULLIF({$productAlias}.cost_price, 0), (SELECT AVG(sp.price) FROM supplier_pva sp JOIN suppliers s ON s.id = sp.supplier_id WHERE sp.product_variation_attribute_id = {$pvaAlias}.id AND s.account_id = {$acctId} AND s.deleted_at IS NULL AND sp.statut = 1 AND sp.price > 0))";
     }
 }

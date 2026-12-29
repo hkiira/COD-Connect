@@ -154,6 +154,7 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
     Route::get('pickups/tickets/{id}', [PickupController::class, 'generateTickets']);
     Route::get('pickups/print/{id}', [PickupController::class, 'generatePdf']);
 
+    Route::get('expenses/export', [ExpenseController::class, 'export']);
     Route::resource('expenses', ExpenseController::class);
     Route::resource('expense_types', ExpenseTypeController::class);
     Route::resource('exitslips', ExitslipController::class);
@@ -350,6 +351,7 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
     Route::get('shipments/print/{id}/pdf', [ShipmentController::class, 'printShipmentPdf']);
     Route::resource('shipment_types', ShipmentTypeController::class);
     Route::resource('transaction_types', TransactionTypeController::class);
+    Route::get('payments/workspace/export', [\App\Http\Controllers\PaymentWorkspaceController::class, 'export']);
     Route::get('payments/workspace', [\App\Http\Controllers\PaymentWorkspaceController::class, 'index']);
     Route::post('payments/workspace/prepare', [\App\Http\Controllers\PaymentWorkspaceController::class, 'prepare']);
     Route::post('payments/workspace/order-commissions/preview', [\App\Http\Controllers\PaymentWorkspaceController::class, 'previewOrderCommission']);
@@ -359,6 +361,7 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
     Route::post('payments/workspace/rules', [\App\Http\Controllers\PaymentWorkspaceController::class, 'saveRule']);
     Route::put('payments/workspace/rules/{id}', [\App\Http\Controllers\PaymentWorkspaceController::class, 'saveRule']);
     Route::post('payments/{id}/lines', [\App\Http\Controllers\PaymentWorkspaceController::class, 'addLine']);
+    Route::get('payments/movements/export', [PaymentController::class, 'exportMovements']);
     Route::get('payments/movements', [PaymentController::class, 'movements']);
     Route::get('payments/beneficiaries', [PaymentController::class, 'beneficiaries']);
     Route::post('payments/{id}/calculate', [PaymentController::class, 'calculate']);

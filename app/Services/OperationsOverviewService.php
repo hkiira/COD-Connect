@@ -965,7 +965,7 @@ class OperationsOverviewService
     {
         $unit = $atCost
             ? InventoryCostService::unitCostSql($accountId, 'pva', 'p')
-            : $this->unitPriceSql(false);
+            : $this->unitPriceSql();
 
         $query = $this->stockQuery($accountId)
             ->join('product_variation_attribute as pva', 'pva.id', '=', 'warehouse_pva.product_variation_attribute_id');
@@ -977,14 +977,12 @@ class OperationsOverviewService
         return (float) $query->sum(DB::raw("GREATEST(warehouse_pva.quantity, 0) * COALESCE($unit, 0)"));
     }
 
-    /** Unit price of a variation (alias "pva" must be in scope): supplier cost or active retail offer. */
-    private function unitPriceSql(bool $atCost): string
+    /** Active retail offer unit price of a variation (alias "pva" must be in scope). */
+    private function unitPriceSql(): string
     {
-        return $atCost
-            ? '(SELECT AVG(sp.price) FROM supplier_pva sp WHERE sp.product_variation_attribute_id = pva.id AND sp.price > 0)'
-            : "(SELECT MAX(o.price) FROM offerables ofr JOIN offers o ON o.id = ofr.offer_id
-                WHERE ofr.offerable_type = 'App\\\\Models\\\\Product' AND ofr.offerable_id = pva.product_id
-                AND ofr.deleted_at IS NULL AND o.deleted_at IS NULL AND o.offer_type_id = 1 AND o.statut = 1)";
+        return "(SELECT MAX(o.price) FROM offerables ofr JOIN offers o ON o.id = ofr.offer_id
+            WHERE ofr.offerable_type = 'App\\\\Models\\\\Product' AND ofr.offerable_id = pva.product_id
+            AND ofr.deleted_at IS NULL AND o.deleted_at IS NULL AND o.offer_type_id = 1 AND o.statut = 1)";
     }
 
     private function deliveredUnits(array $range, int $accountId): float
@@ -1075,7 +1073,7 @@ class OperationsOverviewService
             }
         }
 
-        $unit = $this->unitPriceSql(false);
+        $unit = $this->unitPriceSql();
 
         $rows = DB::table('warehouse_pva')
             ->join('warehouses', 'warehouses.id', '=', 'warehouse_pva.warehouse_id')
@@ -1216,15 +1214,46 @@ class OperationsOverviewService
         ];
     }
 
-    /** (delivered revenue - cost of goods - expenses) / delivered revenue. */
+    /** (delivered revenue - cost of goods - carrier fees - booked commissions - expenses) / delivered revenue. */
     private function netProfitMargin(array $dates, int $accountId, float $expenses, float $previousExpenses): array
     {
         $margin = function (array $range, float $expenses) use ($accountId) {
             $profit = $this->catalog->grossProfit($range, $accountId);
+            if ($profit['revenue'] <= 0) {
+                return null;
+            }
 
-            return $profit['revenue'] > 0
-                ? round((($profit['revenue'] - $profit['cost'] - $expenses) / $profit['revenue']) * 100, 2)
-                : null;
+            $carrierFees = (float) DB::table('orders as o')
+                ->where('o.account_id', $accountId)
+                ->whereNull('o.deleted_at')
+                ->whereIn('o.order_status_id', self::DELIVERED)
+                ->whereBetween('o.created_at', $range)
+                ->selectRaw('COALESCE(SUM(COALESCE(NULLIF(o.real_carrier_price, 0), NULLIF(o.carrier_price, 0), 0)), 0) as total')
+                ->value('total');
+
+            $commissions = (float) DB::table('paymentables as pb')
+                ->leftJoin('payments as p', function ($j) {
+                    $j->on('p.id', '=', 'pb.payment_id')
+                        ->whereNull('p.deleted_at');
+                })
+                ->where('pb.line_type', 'commission')
+                ->where('pb.statut', '!=', 0)
+                ->whereNull('pb.deleted_at')
+                ->whereIn('pb.account_user_id', $this->accountUserIds($accountId))
+                ->whereBetween('pb.created_at', $range)
+                ->where(function ($q) {
+                    $q->whereNull('pb.payment_id')
+                        ->orWhere(function ($pq) {
+                            $pq->whereNotNull('p.id')
+                                ->where('p.statut', '!=', PaymentLedgerService::STATUS_CANCELLED);
+                        });
+                })
+                ->selectRaw('COALESCE(SUM(pb.commission), 0) as total')
+                ->value('total');
+
+            $netProfit = $profit['revenue'] - $profit['cost'] - $carrierFees - $commissions - $expenses;
+
+            return round(($netProfit / $profit['revenue']) * 100, 2);
         };
 
         return $this->rateMetric($margin($dates['current'], $expenses), $margin($dates['previous'], $previousExpenses));
@@ -1243,29 +1272,92 @@ class OperationsOverviewService
 
     private function expensesBreakdown(array $range, int $accountId)
     {
-        $rows = $this->transactions($accountId, $range)
-            ->where('transaction_type_id', self::TX_WITHDRAWAL)
-            ->leftJoin('expenses', function ($j) {
-                $j->on('expenses.id', '=', 'transactions.transaction_id')
-                    ->where('transactions.transaction_type', self::EXPENSE_MODEL);
+        $expenseModel = self::EXPENSE_MODEL;
+        $paymentModel = 'App\\Models\\Payment';
+
+        $rows = DB::table('transactions')
+            ->whereIn('transactions.account_user_id', $this->accountUserIds($accountId))
+            ->where('transactions.statut', 1)
+            ->whereNull('transactions.deleted_at')
+            ->where('transactions.transaction_type_id', self::TX_WITHDRAWAL)
+            ->whereBetween('transactions.created_at', $range)
+            ->where(function ($q) {
+                $q->whereNull('transactions.category')
+                    ->orWhere('transactions.category', '!=', 'legacy_duplicate');
             })
-            ->leftJoin('expense_types', 'expense_types.id', '=', 'expenses.expense_type_id')
-            ->groupBy('expense_types.id', 'expense_types.title')
-            ->selectRaw('expense_types.id as expense_type_id, expense_types.title as expense_title, SUM(transactions.amount) as amount')
+            ->leftJoin('expenses', function ($j) use ($expenseModel) {
+                $j->on('expenses.id', '=', 'transactions.transaction_id')
+                    ->where('transactions.transaction_type', '=', $expenseModel)
+                    ->whereNull('expenses.deleted_at');
+            })
+            ->leftJoin('expense_types', function ($j) {
+                $j->on('expense_types.id', '=', 'expenses.expense_type_id')
+                    ->whereNull('expense_types.deleted_at');
+            })
+            ->leftJoin('payments as pay', function ($j) use ($paymentModel) {
+                $j->on('pay.id', '=', 'transactions.transaction_id')
+                    ->where('transactions.transaction_type', '=', $paymentModel)
+                    ->whereNull('pay.deleted_at');
+            })
+            ->leftJoin('payments as parent_pay', function ($j) {
+                $j->on('parent_pay.id', '=', 'pay.payment_id')
+                    ->whereNull('parent_pay.deleted_at');
+            })
+            ->selectRaw('
+                transactions.id,
+                transactions.amount,
+                transactions.category,
+                transactions.transaction_type,
+                expenses.expense_type_id as expense_type_id,
+                expense_types.title as expense_title,
+                COALESCE(parent_pay.payment_type, pay.payment_type) as payment_type
+            ')
             ->get();
 
-        $total = (float) $rows->sum('amount');
+        $buckets = [];
+        foreach ($rows as $row) {
+            $txCategory = strtolower((string) ($row->category ?? ''));
+            $paymentType = strtolower((string) ($row->payment_type ?? ''));
+            $txType = (string) ($row->transaction_type ?? '');
 
-        return $rows->map(function ($r) use ($total) {
-            $r = (object) [
-                // withdrawals that are not an expense are payouts to the carriers' account
-                'category' => $r->expense_type_id ? OverviewLabels::expenseType($r->expense_type_id, $r->expense_title) : 'Carrier payouts',
-                'amount'   => $r->amount,
+            if ($txCategory === 'reversal') {
+                $label = 'Reversals';
+            } elseif ($txType === $expenseModel || $row->expense_type_id !== null) {
+                $label = OverviewLabels::expenseType(
+                    $row->expense_type_id !== null ? (int) $row->expense_type_id : null,
+                    $row->expense_title
+                ) ?: 'Operating Expenses';
+            } elseif ($txCategory === 'expense' || $paymentType === 'expense') {
+                $label = 'Operating Expenses';
+            } elseif (in_array($paymentType, ['payroll', 'salary'], true) || in_array($txCategory, ['payroll', 'salary'], true)) {
+                $label = 'Payroll';
+            } elseif ($paymentType === 'commission' || $txCategory === 'commission') {
+                $label = 'Commissions';
+            } elseif ($paymentType === 'supplier' || $txCategory === 'supplier') {
+                $label = 'Supplier Payments';
+            } elseif ($paymentType === 'carrier' || in_array($txCategory, ['carrier', 'carrier_fee', 'shipment'], true) || $txType === self::SHIPMENT_MODEL) {
+                $label = 'Carrier Payouts';
+            } else {
+                $label = 'Other Payments';
+            }
+
+            $buckets[$label] = ($buckets[$label] ?? 0.0) + (float) $row->amount;
+        }
+
+        $total = (float) array_sum($buckets);
+        arsort($buckets);
+
+        $result = [];
+        foreach ($buckets as $label => $amount) {
+            $rounded = round($amount, 2);
+            $result[] = (object) [
+                'category'   => $label,
+                'amount'     => $rounded,
+                'percentage' => $total > 0 ? round(($rounded / $total) * 100, 2) : 0.0,
             ];
-            $r->percentage = $total > 0 ? round($r->amount / $total * 100, 2) : 0;
+        }
 
-            return $r;
-        });
+        return collect($result);
     }
 
     private function recentTransactions(int $accountId)
