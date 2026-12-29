@@ -8,6 +8,7 @@ use App\Models\Permission;
 use App\Models\Role;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Spatie\Permission\PermissionRegistrar;
@@ -702,6 +703,45 @@ class AccessPermissionService
         }
 
         return [];
+    }
+
+    public function auditRouteCoverage(): array
+    {
+        $authenticated = collect(Route::getRoutes()->getRoutes())
+            ->filter(fn ($route) => str_starts_with($route->uri(), 'api/'))
+            ->filter(fn ($route) => collect($route->gatherMiddleware())->contains(
+                fn ($middleware) => str_contains($middleware, 'Authenticate:api') || $middleware === 'auth:api'
+            ))
+            ->values();
+
+        $unclassified = $authenticated
+            ->map(function ($route) {
+                $methods = array_values(array_diff($route->methods(), ['HEAD']));
+                $permissions = collect($methods)
+                    ->map(fn ($method) => $this->routePermission($route->uri(), $method));
+
+                return $permissions->filter()->isEmpty() ? [
+                    'methods' => implode('|', $methods),
+                    'uri' => $route->uri(),
+                    'action' => $route->getActionName(),
+                ] : null;
+            })
+            ->filter()
+            ->values();
+
+        $total = $authenticated->count();
+        $unclassifiedCount = $unclassified->count();
+        $protected = max(0, $total - $unclassifiedCount);
+        $coveragePct = $total > 0 ? round(($protected / $total) * 100, 1) : 100.0;
+
+        return [
+            'total_authenticated_routes' => $total,
+            'protected_routes' => $protected,
+            'unclassified_count' => $unclassifiedCount,
+            'coverage_pct' => $coveragePct,
+            'route_fallback' => (string) config('access_control.route_fallback', 'deny'),
+            'unclassified' => $unclassified->all(),
+        ];
     }
 
     public function routePermission(string $path, string $method): ?string

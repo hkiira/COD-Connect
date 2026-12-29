@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Models\AccountCarrier;
 use App\Models\AccountUser;
 use App\Models\Carrier;
+use App\Models\Expense;
 use App\Models\Payment;
 use App\Models\PaymentMethod;
 use App\Models\Paymentable;
@@ -371,9 +372,121 @@ class PaymentController extends Controller
 
     public function print($id)
     {
-        $offer = $this->ledger->findDocument($id);
-        $pdf = FacadePdf::loadView('pdf.offer', compact('offer'));
-        return $pdf->stream('offer.pdf');
+        $numericId = filter_var($id, FILTER_VALIDATE_INT);
+        if ($numericId === false || $numericId <= 0) {
+            return response()->json(['statut' => 0, 'message' => 'Payment not found.'], 404);
+        }
+
+        try {
+            $payment = $this->ledger->findDocument($numericId);
+        } catch (ValidationException) {
+            return response()->json(['statut' => 0, 'message' => 'Payment not found.'], 404);
+        }
+
+        $payment->load([
+            'payee',
+            'accountUser.account',
+            'paymentables.paymentable',
+            'paymentables.compensationable.accountCompensation.compensation.compensationType',
+            'settlements.paymentMethod',
+            'auditEvents',
+            'ledgerTransactions',
+        ]);
+
+        $expenses = $payment->paymentables
+            ->filter(fn (Paymentable $line) => $line->paymentable_type === Expense::class && $line->paymentable instanceof Expense)
+            ->map(fn (Paymentable $line) => $line->paymentable)
+            ->values();
+        if ($expenses->isNotEmpty()) {
+            (new \Illuminate\Database\Eloquent\Collection($expenses->all()))->loadMissing('expenseType');
+        }
+
+        $formatted = $this->ledger->format($payment);
+
+        $lineTypes = collect($formatted['paymentables'] ?? [])->pluck('line_type')->filter();
+        $isAllCommissions = $lineTypes->isNotEmpty() && $lineTypes->every(fn ($type) => $type === 'commission');
+        $paymentType = (string) ($formatted['payment_type'] ?? '');
+
+        [$voucherKind, $voucherTitle] = match (true) {
+            $paymentType === 'payroll' && (!empty($formatted['commission_calculation']) || $isAllCommissions) => ['commission_statement', 'Commission Statement'],
+            $paymentType === 'payroll' => ['payroll_slip', 'Payroll Slip'],
+            $paymentType === 'expense' => ['expense_voucher', 'Expense Voucher'],
+            $paymentType === 'supplier' => ['supplier_receipt', 'Supplier Payment Receipt'],
+            $paymentType === 'carrier' => ['carrier_receipt', 'Carrier Payment Receipt'],
+            default => ['payment_voucher', 'Payment Voucher'],
+        };
+
+        $statusLabels = [
+            PaymentLedgerService::STATUS_DRAFT => 'Draft',
+            PaymentLedgerService::STATUS_APPROVED => 'Approved',
+            PaymentLedgerService::STATUS_PAID => 'Paid',
+            PaymentLedgerService::STATUS_PARTIAL => 'Partial',
+            PaymentLedgerService::STATUS_CANCELLED => 'Cancelled',
+        ];
+        $lineTypeLabels = [
+            'salary' => 'Salaire',
+            'commission' => 'Commission',
+            'bonus' => 'Prime',
+            'deduction' => 'Déduction',
+            'expense' => 'Charge',
+            'supplier' => 'Fournisseur',
+            'carrier' => 'Livreur / Transporteur',
+            'adjustment' => 'Ajustement',
+        ];
+
+        $paymentableModels = $payment->paymentables->keyBy('id');
+        $lines = collect($formatted['paymentables'] ?? [])->map(function (array $line) use ($paymentableModels, $lineTypeLabels) {
+            $model = $paymentableModels->get($line['id']);
+            $expense = ($model && $model->paymentable_type === Expense::class && $model->paymentable instanceof Expense)
+                ? $model->paymentable
+                : null;
+            $lineType = (string) ($line['line_type'] ?? 'adjustment');
+            $label = $expense
+                ? ($expense->description ?: ($expense->expenseType?->title ?: 'Charge ' . $expense->code))
+                : ($model?->compensationable?->accountCompensation?->title
+                    ?: ($line['order']['code'] ?? ($lineTypeLabels[$lineType] ?? ucfirst($lineType))));
+
+            return array_merge($line, [
+                'line_type_label' => $lineTypeLabels[$lineType] ?? ucfirst($lineType),
+                'label' => $label,
+                'expense_code' => $expense?->code,
+                'expense_type' => $expense?->expenseType?->title,
+                'expense_date' => $expense?->date ? (string) $expense->date : null,
+            ]);
+        })->values()->all();
+
+        $payee = $formatted['payee'] ?? null;
+        $payeeName = is_array($payee)
+            ? (trim(($payee['firstname'] ?? '') . ' ' . ($payee['lastname'] ?? '')) ?: ($payee['title'] ?? ''))
+            : '';
+
+        $actor = $this->ledger->actor();
+        $actor->loadMissing('user:id,name,firstname,lastname');
+        $generatedBy = trim(($actor->user?->firstname ?? '') . ' ' . ($actor->user?->lastname ?? ''))
+            ?: (string) ($actor->user?->name ?? '');
+
+        $account = $payment->accountUser?->account;
+        $viewData = [
+            'payment' => $formatted,
+            'voucher_kind' => $voucherKind,
+            'voucher_title' => $voucherTitle,
+            'status_label' => $statusLabels[(int) ($formatted['statut'] ?? 0)] ?? 'Unknown',
+            'account' => [
+                'name' => $account?->name ?? '',
+                'code' => $account?->code ?? '',
+            ],
+            'payee_name' => $payeeName,
+            'lines' => $lines,
+            'settlements' => $formatted['settlements'] ?? [],
+            'generated_at' => now()->setTimezone('Africa/Casablanca')->format('Y-m-d H:i'),
+            'generated_by' => $generatedBy,
+        ];
+
+        $safeCode = preg_replace('/[^A-Za-z0-9._-]+/', '-', (string) ($payment->code ?: 'payment-' . $payment->id));
+        $safeCode = trim((string) $safeCode, '-') ?: ('payment-' . $payment->id);
+
+        $pdf = FacadePdf::loadView('pdf.payment-voucher', $viewData);
+        return $pdf->stream("payment-voucher-{$safeCode}.pdf");
     }
 
     /** Compatibility alias for old callers. */

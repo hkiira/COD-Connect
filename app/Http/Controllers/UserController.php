@@ -14,7 +14,9 @@ use App\Models\Image;
 use App\Models\Role;
 use App\Models\Permission;
 use App\Models\DefaultCode;
+use App\Services\AccessMutationService;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Validation\Rule;
 
 class UserController extends Controller
 {
@@ -143,7 +145,14 @@ class UserController extends Controller
     }
     public static function store(Request $requests, $local = 0, $account = null)
     {
+        $mutations = null;
+        $actor = null;
         if ($local == 0) {
+            $actor = getAccountUser();
+            abort_unless($actor instanceof AccountUser, 401, 'Authenticated account user required.');
+            $mutations = app(AccessMutationService::class);
+            $accountRoleIds = $mutations->accountRoleIds((int) $actor->account_id)->all();
+
             $phoneableType = "App\Models\User";
             $validator = Validator::make($requests->except('_method'), [
                 '*.name' => 'unique:users,name|required|max:255',
@@ -154,15 +163,14 @@ class UserController extends Controller
                 '*.password_confirmation' => 'required',
                 '*.phones.*.title' => [
                     'string',
-                    function ($attribute, $value, $fail) use ($phoneableType) {
-                        $account = getAccountUser()->account_id;
-                        $phone = \App\Models\Phone::where(['title' => $value, 'account_id' => $account])->first();
+                    function ($attribute, $value, $fail) use ($phoneableType, $actor) {
+                        $phone = \App\Models\Phone::where(['title' => $value, 'account_id' => $actor->account_id])->first();
                         if ($phone) {
                             $isUnique = \App\Models\Phoneable::where('phone_id', $phone->id)
                                 ->where('phoneable_type', $phoneableType)
                                 ->first();
                             if ($isUnique) {
-                                $fail("exist.");
+                                $fail('exist.');
                             }
                         }
                     },
@@ -170,27 +178,25 @@ class UserController extends Controller
                 '*.phones.*.phoneTypes.*' => 'required|exists:phone_types,id',
                 '*.addresses.*.title' => 'max:255',
                 '*.addresses.*.city_id' => 'exists:cities,id|max:255',
-                '*.warehouses.*' =>  [ // Validate title field
-                    function ($attribute, $value, $fail) { // Custom validation rule
-                        // Call the function to rename removed records
+                '*.warehouses.*' => [
+                    function ($attribute, $value, $fail) use ($actor) {
                         $warehouse = Warehouse::where(['id' => $value, 'warehouse_type_id' => 1])->first();
                         if ($warehouse == null) {
-                            $fail("not exist");
-                        } elseif ($warehouse->account_id !== getAccountUser()->account_id) {
-                            $fail("not exist");
+                            $fail('not exist');
+                        } elseif ($warehouse->account_id !== $actor->account_id) {
+                            $fail('not exist');
                         }
                     },
                 ],
-                '*.roles.*' => 'exists:roles,id|max:255',
-                '*.permissions.*' => 'exists:permissions,id|max:255',
+                '*.roles.*' => ['integer', Rule::in($accountRoleIds)],
+                '*.permissions.*' => ['integer', Rule::exists('permissions', 'id')->where(fn ($q) => $q->where('guard_name', 'api'))],
                 '*.newPrincipalImage' => 'image|mimes:jpeg,png,jpg,gif,svg|max:2048',
-                '*.principalImage' => [ // Validate title field
-                    'max:255', // Title should not exceed 255 characters
-                    function ($attribute, $value, $fail) { // Custom validation rule
-                        // Call the function to rename removed records
+                '*.principalImage' => [
+                    'max:255',
+                    function ($attribute, $value, $fail) use ($actor) {
                         $principalImage = Image::where('id', $value)->first();
-                        if ($principalImage && $principalImage->account_id !== getAccountUser()->account_id) {
-                            $fail("not exist");
+                        if ($principalImage && $principalImage->account_id !== $actor->account_id) {
+                            $fail('not exist');
                         }
                     },
                 ],
@@ -199,78 +205,115 @@ class UserController extends Controller
                 return response()->json([
                     'statut' => 0,
                     'data' => $validator->errors(),
-                ]);
-            };
+                ], 422);
+            }
         }
-        $users = collect($requests->except('_method'))->map(function ($request) use ($local, $account) {
-            $accountId = ($local == 1) ? $account->id : getAccountUser()->account_id;
+        $users = collect($requests->except('_method'))->map(function ($request) use ($local, $account, $actor, $mutations) {
+            $accountId = ($local == 1) ? $account->id : (int) $actor->account_id;
+            $roleIds = collect($request['roles'] ?? [])
+                ->map(fn ($item) => is_array($item) ? ($item['id'] ?? null) : $item)
+                ->filter(fn ($id) => is_numeric($id))
+                ->map(fn ($id) => (int) $id)
+                ->unique()
+                ->values()
+                ->all();
+            $permissionIds = collect($request['permissions'] ?? [])
+                ->map(fn ($item) => is_array($item) ? ($item['id'] ?? null) : $item)
+                ->filter(fn ($id) => is_numeric($id))
+                ->map(fn ($id) => (int) $id)
+                ->unique()
+                ->values()
+                ->all();
+
+            if ($local == 0 && $mutations !== null && $actor !== null) {
+                $roleIds = $mutations->allowedRoleIds($accountId, $roleIds);
+                $permissionIds = $mutations->allowedPermissionIds($permissionIds);
+                $mutations->ensureAssignable($actor, $roleIds, $permissionIds);
+            }
+
             $request['password'] = Hash::make($request['password']);
             $request['statut'] = 1;
             $request['code'] = DefaultCodeController::getCode('User');
             $user_only = collect($request)->only('name', 'created_at', 'updated_at', 'firstname', 'lastname', 'email', 'cin', 'birthday', 'password', 'statut', 'code');
             $user = User::create($user_only->all());
             $accountUser = AccountUser::create([
-                "code" => $user->cin,
-                "user_id" => $user->id,
-                "account_id" => $accountId,
-                "statut" => 1
+                'code' => $user->cin,
+                'user_id' => $user->id,
+                'account_id' => $accountId,
+                'statut' => 1,
             ]);
             if (isset($request['phones'])) {
                 $request_phone = new Request($request['phones']);
-                $phone = PhoneController::store($request_phone, $local = 1, $user);
+                PhoneController::store($request_phone, 1, $user);
             }
 
             if (isset($request['addresses'])) {
                 $request_address = new Request($request['addresses']);
-                $address = AddressController::store($request_address, $local = 1, $user);
+                AddressController::store($request_address, 1, $user);
             }
 
             if (isset($request['warehouses'])) {
-                foreach ($request['warehouses'] as $key => $warehouseId) {
+                foreach ($request['warehouses'] as $warehouseId) {
                     $warehouse = Warehouse::find($warehouseId);
-                    $warehouse->accountUsers()->attach($accountUser, ['created_at' => now(), 'updated_at' => now()]);
-                    $warehouse->save();
+                    if ($warehouse) {
+                        $warehouse->accountUsers()->attach($accountUser, ['created_at' => now(), 'updated_at' => now()]);
+                        $warehouse->save();
+                    }
                 }
             }
 
-            if (isset($request['roles'])) {
-                foreach ($request['roles'] as $key => $roleId) {
-                    $role = Role::find($roleId); // Assuming you have the role's ID
-                    $accountUser->assignRole($role);
+            if ($local == 0 && $mutations !== null && $actor !== null) {
+                $mutations->syncUserRoles($accountUser, $roleIds);
+                $mutations->syncUserPermissions($accountUser, $permissionIds);
+                $mutations->bumpAccessVersion($accountUser);
+                $mutations->audit($actor, 'user.created', 'AccountUser', (int) $accountUser->id, null, [
+                    'id' => (int) $accountUser->id,
+                    'user_id' => (int) $user->id,
+                    'name' => $user->name,
+                    'email' => $user->email,
+                    'statut' => (int) $accountUser->statut,
+                    'role_ids' => $roleIds,
+                    'direct_permission_ids' => $permissionIds,
+                ]);
+            } else {
+                foreach ($roleIds as $roleId) {
+                    $role = Role::find($roleId);
+                    if ($role) {
+                        $accountUser->assignRole($role);
+                    }
+                }
+                foreach ($permissionIds as $permissionId) {
+                    $permission = Permission::find($permissionId);
+                    if ($permission) {
+                        $accountUser->givePermissionTo($permission);
+                    }
                 }
             }
-            if (isset($request['permissions'])) {
-                foreach ($request['permissions'] as $key => $permissionId) {
-                    $permission = Permission::find($permissionId); // Assuming you have the role's ID
-                    $accountUser->givePermissionTo($permission);
-                }
-            }
-
 
             if (isset($request['principalImage'])) {
                 $image = Image::find($request['principalImage']);
                 $user->images()->syncWithoutDetaching([
                     $image->id => [
                         'created_at' => now(),
-                        'updated_at' => now()
-                    ]
+                        'updated_at' => now(),
+                    ],
                 ]);
             } elseif (isset($request['newPrincipalImage'])) {
-                $images[]["image"] = $request['newPrincipalImage'];
+                $images[]['image'] = $request['newPrincipalImage'];
                 $imageData = [
                     'title' => $user->name,
                     'type' => 'user',
                     'image_type_id' => 5,
-                    'images' => $images
+                    'images' => $images,
                 ];
                 ImageController::store(new Request([$imageData]), $user);
             }
 
-            $user = User::with('images', 'phones', 'addresses')->find($user->id);
-            return $user;
+            return User::with('images', 'phones', 'addresses')->find($user->id);
         });
-        if ($local == 1)
+        if ($local == 1) {
             return $users;
+        }
         return response()->json([
             'statut' => 1,
             'data' => $users,
@@ -343,8 +386,20 @@ class UserController extends Controller
 
     public function update(Request $requests)
     {
+        $actor = getAccountUser();
+        abort_unless($actor instanceof AccountUser, 401, 'Authenticated account user required.');
+        $mutations = app(AccessMutationService::class);
+        $accountRoleIds = $mutations->accountRoleIds((int) $actor->account_id)->all();
+
+        $rawItems = $requests->except('_method');
+        foreach ($rawItems as $item) {
+            if (is_array($item) && isset($item['id']) && !$this->findAccountUser($item['id'])) {
+                return response()->json(['statut' => 0, 'data' => 'not exist'], 404);
+            }
+        }
+
         $phoneableType = "App\Models\User";
-        $validator = Validator::make($requests->except('_method'), [
+        $validator = Validator::make($rawItems, [
             '*.id' => [
                 'required',
                 'integer',
@@ -354,10 +409,9 @@ class UserController extends Controller
                     }
                 },
             ],
-            '*.name' => [ // Validate title field
-                'max:255', // Title should not exceed 255 characters
-                function ($attribute, $value, $fail) use ($requests) { // Custom validation rule
-                    // Call the function to rename removed records
+            '*.name' => [
+                'max:255',
+                function ($attribute, $value, $fail) use ($requests) {
                     RestoreController::renameRemovedRecords('user', 'name', $value);
                     $index = explode('.', $attribute)[0];
                     $accountUserId = $requests->input("{$index}.id");
@@ -365,7 +419,7 @@ class UserController extends Controller
                     $userId = $accountUser ? $accountUser->user_id : null;
                     $nameModel = User::where('name', $value)->orderBy('created_at', 'desc')->first();
                     if ($nameModel && $userId !== null && $userId != $nameModel->id) {
-                        $fail("exist");
+                        $fail('exist');
                     }
                 },
             ],
@@ -385,15 +439,15 @@ class UserController extends Controller
                     }
                 },
             ],
+            '*.statut' => 'nullable|integer|in:0,1',
             '*.password' => 'nullable|string|min:8|confirmed',
             '*.phones.*.title' => [
                 'string',
-                function ($attribute, $value, $fail) use ($phoneableType, $requests) {
+                function ($attribute, $value, $fail) use ($phoneableType, $requests, $actor) {
                     $rowIndex = explode('.', $attribute)[0];
                     $accountUser = $this->findAccountUser($requests->input("{$rowIndex}.id"));
                     $currentUserId = $accountUser?->user_id;
-                    $account = getAccountUser()->account_id;
-                    $phone = \App\Models\Phone::where(['title' => $value, 'account_id' => $account])->first();
+                    $phone = \App\Models\Phone::where(['title' => $value, 'account_id' => $actor->account_id])->first();
                     if ($phone) {
                         $takenByOther = \App\Models\Phoneable::where('phone_id', $phone->id)
                             ->where('phoneable_type', $phoneableType)
@@ -407,43 +461,50 @@ class UserController extends Controller
             ],
             '*.phones.*.phone_type_id' => 'exists:phone_types,id|max:255',
             '*.addresses.*.title' => 'max:255',
-            '*.warehousestoActive.*' => [ // Validate title field
-                'string', // Title should not exceed 255 characters
-                function ($attribute, $value, $fail) { // Custom validation rule
-                    // Call the function to rename removed records
+            '*.warehousestoActive.*' => [
+                function ($attribute, $value, $fail) use ($actor) {
                     $warehouse = Warehouse::where(['id' => $value, 'warehouse_type_id' => 1])->first();
-                    if ($warehouse == null) {
-                        $fail("not exist");
-                    } elseif ($warehouse->account_id !== getAccountUser()->account_id) {
-                        $fail("not exist");
+                    if ($warehouse == null || $warehouse->account_id !== $actor->account_id) {
+                        $fail('not exist');
                     }
                 },
             ],
-            '*.warehousestoInactive.*' => [ // Validate title field
-                'string', // Title should not exceed 255 characters
-                function ($attribute, $value, $fail) { // Custom validation rule
-                    // Call the function to rename removed records
+            '*.warehousestoInactive.*' => [
+                function ($attribute, $value, $fail) use ($actor) {
                     $warehouse = Warehouse::where(['id' => $value, 'warehouse_type_id' => 1])->first();
-                    if ($warehouse == null) {
-                        $fail("not exist");
-                    } elseif ($warehouse->account_id !== getAccountUser()->account_id) {
-                        $fail("not exist");
+                    if ($warehouse == null || $warehouse->account_id !== $actor->account_id) {
+                        $fail('not exist');
                     }
                 },
             ],
-            '*.rolesToActive.*.id' => 'exists:roles,id|max:255',
-            '*.rolesToInactive.*.id' => 'exists:roles,id|max:255',
-            '*.permissionsToActive.*' => 'exists:permissions,id|max:255',
-            '*.permissionsToInactive.*' => 'exists:permissions,id|max:255',
+            '*.rolesToActive' => 'sometimes|array',
+            '*.rolesToActive.*' => [
+                function ($attribute, $value, $fail) use ($accountRoleIds) {
+                    $roleId = is_array($value) ? ($value['id'] ?? null) : $value;
+                    if (!is_numeric($roleId) || !in_array((int) $roleId, $accountRoleIds, true)) {
+                        $fail('not exist');
+                    }
+                },
+            ],
+            '*.rolesToInactive' => 'sometimes|array',
+            '*.rolesToInactive.*' => [
+                function ($attribute, $value, $fail) use ($accountRoleIds) {
+                    $roleId = is_array($value) ? ($value['id'] ?? null) : $value;
+                    if (!is_numeric($roleId) || !in_array((int) $roleId, $accountRoleIds, true)) {
+                        $fail('not exist');
+                    }
+                },
+            ],
+            '*.permissionsToActive.*' => ['integer', Rule::exists('permissions', 'id')->where(fn ($q) => $q->where('guard_name', 'api'))],
+            '*.permissionsToInactive.*' => ['integer', Rule::exists('permissions', 'id')->where(fn ($q) => $q->where('guard_name', 'api'))],
             '*.addresses.*.city_id' => 'exists:cities,id|max:255',
             '*.newPrincipalImage' => 'image|mimes:jpeg,png,jpg,gif,svg|max:2048',
-            '*.principalImage' => [ // Validate title field
-                'max:255', // Title should not exceed 255 characters
-                function ($attribute, $value, $fail) { // Custom validation rule
-                    // Call the function to rename removed records
+            '*.principalImage' => [
+                'max:255',
+                function ($attribute, $value, $fail) use ($actor) {
                     $principalImage = Image::where('id', $value)->first();
-                    if ($principalImage && $principalImage->account_id !== getAccountUser()->account_id) {
-                        $fail("not exist");
+                    if ($principalImage && $principalImage->account_id !== $actor->account_id) {
+                        $fail('not exist');
                     }
                 },
             ],
@@ -453,92 +514,103 @@ class UserController extends Controller
                 'statut' => 0,
                 'data' => $validator->errors(),
             ], 422);
+        }
+
+        $extractIds = static function (mixed $list): array {
+            if (!is_array($list)) {
+                return [];
+            }
+            return collect($list)
+                ->map(fn ($item) => is_array($item) ? ($item['id'] ?? null) : $item)
+                ->filter(fn ($id) => is_numeric($id))
+                ->map(fn ($id) => (int) $id)
+                ->unique()
+                ->values()
+                ->all();
         };
-        $users = collect($requests->except("_method"))->map(function ($request) {
-            $request["account_id"] = getAccountUser()->account_id;
-            $accountUser = $this->accountUser($request['id']);
-            $user = User::findOrFail($accountUser->user_id);
-            $user_only = collect($request)->only('name', 'firstname', 'lastname', 'email', 'cin', 'birthday', 'statut')->all();
-            if (!empty($request['password'])) {
-                $user_only['password'] = Hash::make($request['password']);
+
+        $users = collect($rawItems)->map(function ($request) use ($actor, $mutations, $extractIds) {
+            $accountUser = $this->findAccountUser($request['id']);
+            abort_unless($accountUser !== null, 404, 'User not found in this account.');
+
+            $userOnly = collect($request)->only('name', 'firstname', 'lastname', 'email', 'cin', 'birthday', 'statut', 'password')->all();
+            if (array_key_exists('password', $userOnly) && empty($userOnly['password'])) {
+                unset($userOnly['password']);
             }
-            $user->update($user_only);
+            $newStatut = array_key_exists('statut', $request) && $request['statut'] !== null
+                ? (int) $request['statut']
+                : null;
+
+            $rolesToActive = $extractIds($request['rolesToActive'] ?? []);
+            $rolesToInactive = $extractIds($request['rolesToInactive'] ?? []);
+            $permissionsToActive = $extractIds($request['permissionsToActive'] ?? []);
+            $permissionsToInactive = $extractIds($request['permissionsToInactive'] ?? []);
+
+            $updatedAccountUser = $mutations->updateUserMembership(
+                actor: $actor,
+                target: $accountUser,
+                userData: $userOnly,
+                newStatut: $newStatut,
+                replaceRoleIds: null,
+                replacePermissionIds: null,
+                rolesToActive: $rolesToActive,
+                rolesToInactive: $rolesToInactive,
+                permissionsToActive: $permissionsToActive,
+                permissionsToInactive: $permissionsToInactive,
+            );
+
+            $user = User::findOrFail($updatedAccountUser->user_id);
+
             if (isset($request['phones'])) {
-                $request_phone = new Request($request['phones']);
-                PhoneController::store($request_phone, $local = 1, $user);
+                PhoneController::store(new Request($request['phones']), 1, $user);
             }
-
             if (isset($request['addresses'])) {
-                $request_address = new Request($request['addresses']);
-                AddressController::store($request_address, $local = 1, $user);
+                AddressController::store(new Request($request['addresses']), 1, $user);
             }
-
             if (isset($request['warehousesToInactive'])) {
-                foreach ($request['warehousesToInactive'] as $key => $warehouseId) {
-                    $warehouse = Warehouse::find($warehouseId);
-                    $warehouse->accountUsers()->detach($accountUser);
-                    $warehouse->save();
+                foreach ($request['warehousesToInactive'] as $warehouseId) {
+                    $warehouse = Warehouse::where('account_id', $actor->account_id)->find($warehouseId);
+                    if ($warehouse) {
+                        $warehouse->accountUsers()->detach($updatedAccountUser);
+                        $warehouse->save();
+                    }
                 }
             }
             if (isset($request['warehousesToActive'])) {
-                foreach ($request['warehousesToActive'] as $key => $warehouseId) {
-                    $warehouse = Warehouse::find($warehouseId);
-                    $warehouse->accountUsers()->syncWithoutDetaching([$accountUser->id => ['created_at' => now(), 'updated_at' => now()]]);
-                    $warehouse->save();
-                }
-            }
-
-            if (isset($request['rolesToInactive'])) {
-                foreach ($request['rolesToInactive'] as $key => $roleId) {
-                    $role = Role::find($roleId); // Assuming you have the role's ID
-                    $accountUser->removeRole($role);
-                }
-            }
-
-            if (isset($request['rolesToActive'])) {
-                foreach ($request['rolesToActive'] as $key => $roleId) {
-                    $role = Role::find($roleId); // Assuming you have the role's ID
-                    $accountUser->assignRole($role);
-                }
-            }
-
-            if (isset($request['permissionsToInactive'])) {
-                foreach ($request['permissionsToInactive'] as $key => $permissionId) {
-                    $permission = Permission::find($permissionId); // Assuming you have the role's ID
-                    $accountUser->revokePermissionTo($permission);
-                }
-            }
-
-            if (isset($request['permissionsToActive'])) {
-                foreach ($request['permissionsToActive'] as $key => $permissionId) {
-                    $permission = Permission::find($permissionId); // Assuming you have the role's ID
-                    $accountUser->givePermissionTo($permission);
+                foreach ($request['warehousesToActive'] as $warehouseId) {
+                    $warehouse = Warehouse::where('account_id', $actor->account_id)->find($warehouseId);
+                    if ($warehouse) {
+                        $warehouse->accountUsers()->syncWithoutDetaching([$updatedAccountUser->id => ['created_at' => now(), 'updated_at' => now()]]);
+                        $warehouse->save();
+                    }
                 }
             }
 
             if (isset($request['principalImage'])) {
                 $user->images()->detach($user->images->pluck('id')->toArray());
                 $image = Image::find($request['principalImage']);
-                $user->images()->syncWithoutDetaching([
-                    $image->id => [
-                        'created_at' => now(),
-                        'updated_at' => now()
-                    ]
-                ]);
+                if ($image) {
+                    $user->images()->syncWithoutDetaching([
+                        $image->id => [
+                            'created_at' => now(),
+                            'updated_at' => now(),
+                        ],
+                    ]);
+                }
             } elseif (isset($request['newPrincipalImage'])) {
-                $images[]["image"] = $request['newPrincipalImage'];
+                $images[]['image'] = $request['newPrincipalImage'];
                 $imageData = [
                     'title' => $user->name,
                     'type' => 'user',
                     'image_type_id' => 5,
-                    'images' => $images
+                    'images' => $images,
                 ];
                 ImageController::store(new Request([$imageData]), $user);
             }
 
-            $user = User::with('images', 'phones', 'addresses')->find($user->id);
-            return $user;
+            return User::with('images', 'phones', 'addresses')->find($user->id);
         });
+
         return response()->json([
             'statut' => 1,
             'data' => $users,
@@ -547,14 +619,19 @@ class UserController extends Controller
 
     public function destroy($id)
     {
-        $accountUser = $this->accountUser($id);
-        $accountUser->update(['statut' => 0]);
-        $user = User::findOrFail($accountUser->user_id);
-        // Keep a shared user record alive if it still belongs to another
-        // active account; deleting it here would cross the tenant boundary.
-        if (!$user->accountUsers()->where('statut', 1)->exists()) {
-            $user->update(['statut' => 0]);
+        $actor = getAccountUser();
+        abort_unless($actor instanceof AccountUser, 401, 'Authenticated account user required.');
+
+        $accountUser = $this->findAccountUser($id);
+        if (!$accountUser) {
+            return response()->json([
+                'statut' => 0,
+                'data' => 'not exist',
+            ], 404);
         }
+
+        $user = app(AccessMutationService::class)->deactivateUserMembership($actor, $accountUser);
+
         return response()->json([
             'statut' => 1,
             'data' => $user,

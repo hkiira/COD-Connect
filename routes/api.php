@@ -210,7 +210,9 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
     Route::delete('access-control/users/{accountUserId}/overrides/{permissionId}', [AccessControlController::class, 'deleteOverride']);
     Route::put('access-control/users/{accountUserId}/scope', [AccessControlController::class, 'updateScope']);
     Route::post('access-control/users/{accountUserId}/activation', [AccessControlController::class, 'issueActivation']);
+    Route::get('access-control/audit/export', [AccessControlController::class, 'auditExport']);
     Route::get('access-control/audit', [AccessControlController::class, 'auditIndex']);
+    Route::get('access-control/health', [AccessControlController::class, 'securityHealth']);
     Route::resource('accounts', AccountController::class);
     Route::get('account-merge/accounts', [AccountMergeController::class, 'accounts']);
     Route::get('account-merge/inspect', [AccountMergeController::class, 'inspect']);
@@ -353,6 +355,7 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
     Route::get('shipments/print/{id}/pdf', [ShipmentController::class, 'printShipmentPdf']);
     Route::resource('shipment_types', ShipmentTypeController::class);
     Route::resource('transaction_types', TransactionTypeController::class);
+    Route::post('payments/workspace/expenses/{id}/link', [\App\Http\Controllers\PaymentWorkspaceController::class, 'linkHistoricalExpense']);
     Route::get('payments/workspace/export', [\App\Http\Controllers\PaymentWorkspaceController::class, 'export']);
     Route::get('payments/workspace/meta', [\App\Http\Controllers\PaymentWorkspaceController::class, 'meta']);
     Route::get('payments/workspace', [\App\Http\Controllers\PaymentWorkspaceController::class, 'index']);
@@ -371,6 +374,7 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
     Route::post('payments/{id}/approve', [PaymentController::class, 'approve']);
     Route::post('payments/{id}/settlements', [PaymentController::class, 'settlements']);
     Route::post('payments/{id}/reverse', [PaymentController::class, 'reverse']);
+    Route::get('payments/{id}/print', [PaymentController::class, 'print']);
     Route::get('payments/{id}/history', [PaymentController::class, 'history']);
     Route::resource('payments', PaymentController::class);
     Route::get('dashboard', [DashboardController::class, 'dashboard']);

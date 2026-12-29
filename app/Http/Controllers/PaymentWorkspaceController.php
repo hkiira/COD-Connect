@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Http\Controllers\DefaultCodeController;
 use App\Models\{AccountCarrier, AccountCompensation, AccountUser, Carrier, Compensation, Compensationable, CompensationGoal, ComparisonOperator, Expense, ExpenseType, Payment, Paymentable, PaymentMethod, Supplier, Transaction};
 use App\Services\OperationsOverviewService;
 use App\Services\PaymentLedgerService;
@@ -462,6 +463,125 @@ class PaymentWorkspaceController extends Controller
         }
 
         return response()->json(['statut' => 1, 'data' => $payload]);
+    }
+
+    public function linkHistoricalExpense(Request $request, int $id)
+    {
+        if ($id <= 0) {
+            return response()->json(['statut' => 0, 'message' => 'Expense not found.'], 404);
+        }
+
+        return DB::transaction(function () use ($id) {
+            $expense = Expense::whereIn('account_user_id', $this->ledger->accountUserIds('expenses'))
+                ->whereNull('deleted_at')
+                ->lockForUpdate()
+                ->find($id);
+
+            if (!$expense) {
+                return response()->json(['statut' => 0, 'message' => 'Expense not found.'], 404);
+            }
+
+            $existingLink = Paymentable::where('paymentable_type', Expense::class)
+                ->where('paymentable_id', $expense->id)
+                ->whereNotNull('payment_id')
+                ->whereNull('deleted_at')
+                ->whereHas('payment', fn ($q) => $q->whereNull('payment_id')->whereNull('deleted_at'))
+                ->orderByDesc('id')
+                ->first();
+
+            if ($existingLink) {
+                $existingRoot = Payment::whereNull('payment_id')
+                    ->whereNull('deleted_at')
+                    ->find($existingLink->payment_id);
+                if ($existingRoot) {
+                    return response()->json([
+                        'statut' => 1,
+                        'data' => $this->ledger->format($existingRoot),
+                    ]);
+                }
+            }
+
+            $legacyPaid = round((float) DB::table('transactions')
+                ->where('transaction_type', Expense::class)
+                ->where('transaction_id', $expense->id)
+                ->where('statut', 1)
+                ->whereNull('deleted_at')
+                ->selectRaw("COALESCE(SUM(CASE WHEN direction = 'in' THEN -amount ELSE amount END), 0) as paid")
+                ->value('paid'), 2);
+
+            $expenseAmount = round((float) $expense->amount, 2);
+            $payment = Payment::create([
+                'code' => DefaultCodeController::getAccountCode('Payment', $this->ledger->accountId()),
+                'description' => $expense->description ?: "Expense {$expense->code}",
+                'payment_id' => null,
+                'date_debut' => $expense->date,
+                'date_end' => $expense->date,
+                'payment_method_id' => null,
+                'account_user_id' => (int) $expense->account_user_id,
+                'statut' => PaymentLedgerService::STATUS_APPROVED,
+                'payment_type' => 'expense',
+                'payee_type' => null,
+                'payee_id' => null,
+                'batch_code' => null,
+                'event_type' => 'created',
+            ]);
+
+            Paymentable::create([
+                'account_user_id' => (int) $expense->account_user_id,
+                'paymentable_id' => $expense->id,
+                'paymentable_type' => Expense::class,
+                'payment_id' => $payment->id,
+                'amount' => $expenseAmount,
+                'commission' => $expenseAmount,
+                'statut' => 1,
+                'line_type' => 'expense',
+            ]);
+
+            if ($legacyPaid > 0 && $expenseAmount > 0) {
+                $carryOverAmount = round(min($legacyPaid, $expenseAmount), 2);
+                Payment::create([
+                    'code' => $payment->code . '-LEG-' . $expense->id,
+                    'description' => "Historical carry-over settlement for expense {$expense->code}",
+                    'payment_id' => $payment->id,
+                    'date_debut' => $expense->date,
+                    'date_end' => $expense->date,
+                    'payment_method_id' => null,
+                    'account_user_id' => (int) $expense->account_user_id,
+                    'statut' => PaymentLedgerService::STATUS_APPROVED,
+                    'payment_type' => 'settlement',
+                    'payee_type' => null,
+                    'payee_id' => null,
+                    'batch_code' => null,
+                    'settlement_amount' => $carryOverAmount,
+                    'settlement_reference' => 'LEGACY-EXPENSE-' . $expense->id,
+                    'event_type' => 'settled',
+                ]);
+
+                $payment->update([
+                    'statut' => $legacyPaid >= $expenseAmount
+                        ? PaymentLedgerService::STATUS_PAID
+                        : PaymentLedgerService::STATUS_PARTIAL,
+                    'event_type' => 'settled',
+                ]);
+
+                $this->ledger->appendAudit(
+                    $payment,
+                    'linked',
+                    "Linked historical expense {$expense->code} with carry-over settlement of {$carryOverAmount}."
+                );
+            } else {
+                $this->ledger->appendAudit(
+                    $payment,
+                    'linked',
+                    "Linked historical expense {$expense->code} to payment workspace."
+                );
+            }
+
+            return response()->json([
+                'statut' => 1,
+                'data' => $this->ledger->format($payment->fresh()),
+            ]);
+        });
     }
 
     private function formatHistoricalExpense(Expense $expense): array

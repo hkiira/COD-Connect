@@ -560,6 +560,12 @@ class PaymentLedgerService
                 throw ValidationException::withMessages(['settlement' => 'No active settlement is available for reversal.']);
             }
 
+            if (str_starts_with((string) $settlement->settlement_reference, 'LEGACY-EXPENSE-')) {
+                throw ValidationException::withMessages([
+                    'settlement' => 'Historical carry-over settlements from legacy expense transactions cannot be reversed here.',
+                ]);
+            }
+
             $reference = 'REVERSAL:' . $settlement->id;
             if (Payment::where('settlement_reference', $reference)->exists()) {
                 return $payment->fresh(['paymentables', 'settlements', 'auditEvents', 'payee']);
@@ -671,6 +677,8 @@ class PaymentLedgerService
                 'amount' => $this->decimal($settlement->settlement_amount),
                 'reference' => $settlement->settlement_reference,
                 'payment_method_id' => $settlement->payment_method_id,
+                'payment_method_title' => $settlement->paymentMethod?->title,
+                'is_legacy_carryover' => str_starts_with((string) $settlement->settlement_reference, 'LEGACY-EXPENSE-'),
                 'created_at' => optional($settlement->created_at)->toISOString(),
                 'statut' => (int) $settlement->statut,
                 'reversed' => $payment->auditEvents->contains('settlement_reference', 'REVERSAL:' . $settlement->id),

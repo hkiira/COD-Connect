@@ -9,28 +9,31 @@ use App\Models\PermissionType;
 use App\Models\Role;
 use App\Models\RoleType;
 use App\Models\User;
+use App\Models\Warehouse;
+use App\Services\AccessMutationService;
 use App\Services\AccessPermissionService;
+use App\Services\OperationsOverviewService;
+use App\Support\DateRangeNormalizer;
+use Illuminate\Database\Query\Builder as QueryBuilder;
 use Illuminate\Http\Request;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
-use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Validator;
-use Illuminate\Validation\Rule;
 use Illuminate\Support\Str;
-use Spatie\Permission\PermissionRegistrar;
+use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 
 /**
  * Central account-scoped administration of users, roles and permissions.
- *
- * This controller deliberately uses the existing Spatie pivot tables. The
- * application has no need for a second ACL schema: account_user is the
- * tenant boundary, model_has_roles/model_has_permissions store assignments,
- * and role_has_permissions stores the action matrix.
  */
 class AccessControlController extends Controller
 {
-    public function __construct(private readonly AccessPermissionService $accessPermissions)
-    {
+    public function __construct(
+        private readonly AccessPermissionService $accessPermissions,
+        private readonly AccessMutationService $mutations,
+    ) {
     }
 
     public function index(): \Illuminate\Http\JsonResponse
@@ -40,7 +43,7 @@ class AccessControlController extends Controller
 
         $accountId = (int) $actor->account_id;
         $accountUserIds = AccountUser::where('account_id', $accountId)->pluck('id');
-        $roleIds = $this->accountRoleIds($accountId, $accountUserIds->all());
+        $roleIds = $this->mutations->accountRoleIds($accountId, $accountUserIds->all());
 
         $roles = Role::query()
             ->whereIn('id', $roleIds)
@@ -108,6 +111,14 @@ class AccessControlController extends Controller
             ->get();
         $users = $this->batchUserPayloads($accountId, $accountUsers, $roles, $permissions);
 
+        $warehouses = Warehouse::query()
+            ->where('account_id', $accountId)
+            ->where('warehouse_type_id', 1)
+            ->whereNull('deleted_at')
+            ->where(fn ($q) => $q->whereNull('statut')->orWhere('statut', 1))
+            ->orderBy('title')
+            ->get(['id', 'code', 'title']);
+
         $usedRoleIds = $users->flatMap(fn ($user) => collect($user['role_ids']))->unique()->values();
 
         return response()->json([
@@ -118,6 +129,7 @@ class AccessControlController extends Controller
                 'users' => $users->values(),
                 'roles' => $rolePayload,
                 'permissions' => $permissionPayload,
+                'warehouses' => $warehouses,
                 'profiles' => $this->accessPermissions->profilePayload(),
                 'role_types' => RoleType::query()->where(fn ($query) => $query->whereNull('statut')->orWhere('statut', 1))->orderBy('title')->get(['id', 'title']),
                 'permission_types' => PermissionType::query()->where(fn ($query) => $query->whereNull('statut')->orWhere('statut', 1))->orderBy('title')->get(['id', 'title']),
@@ -138,44 +150,11 @@ class AccessControlController extends Controller
         $this->ensurePermission($actor, 'users.manage');
 
         $data = $this->validatedUserData($request, false);
-        $accountId = (int) $actor->account_id;
-        $roleIds = $this->allowedRoleIds($accountId, $this->ids($request->input('role_ids', $request->input('roles', []))));
-        $permissionIds = $this->allowedPermissionIds($this->ids($request->input('permission_ids', $request->input('permissions', []))));
-        $this->ensureAssignable($actor, $roleIds, $permissionIds);
-
+        $roleIds = $this->ids($request->input('role_ids', $request->input('roles', [])));
+        $permissionIds = $this->ids($request->input('permission_ids', $request->input('permissions', [])));
         $hasPassword = filled($data['password'] ?? null);
-        $accountUser = DB::transaction(function () use ($data, $accountId, $roleIds, $permissionIds, $hasPassword) {
-            $user = User::create([
-                'code' => $data['code'] ?? null,
-                'name' => $data['name'],
-                'firstname' => $data['firstname'],
-                'lastname' => $data['lastname'],
-                'email' => $data['email'],
-                'cin' => $data['cin'] ?? null,
-                'birthday' => $data['birthday'] ?? null,
-                // A user created without a password is activated through the
-                // one-time link returned below. Store an unusable random
-                // secret because the legacy users table is non-nullable.
-                'password' => Hash::make($data['password'] ?? Str::random(64)),
-                'statut' => $hasPassword ? (int) ($data['statut'] ?? 1) : 0,
-            ]);
 
-            $accountUser = AccountUser::create([
-                'code' => $data['cin'] ?? $user->code,
-                'account_id' => $accountId,
-                'user_id' => $user->id,
-                'statut' => $hasPassword ? (int) ($data['statut'] ?? 1) : 0,
-            ]);
-
-            $this->syncUserRoles($accountUser, $roleIds);
-            $this->syncUserPermissions($accountUser, $permissionIds);
-
-            $this->bumpAccessVersion($accountUser);
-
-            return $accountUser->load('user:id,code,name,firstname,lastname,email,cin,statut,created_at');
-        });
-
-        $this->audit($actor, 'user.created', 'AccountUser', $accountUser->id, null, $this->userPayload($accountUser, collect()));
+        $accountUser = $this->mutations->createUserMembership($actor, $data, $roleIds, $permissionIds, $hasPassword);
 
         $payload = $this->userPayload($accountUser, collect());
         if (!$hasPassword) {
@@ -191,29 +170,22 @@ class AccessControlController extends Controller
         $this->ensurePermission($actor, 'users.manage');
 
         $accountUser = $this->accountUser($accountUserId);
-        $before = $this->userPayload($accountUser, collect());
         abort_if($accountUser->id === $actor->id && array_key_exists('role_ids', $request->all()), 422, 'You cannot change your own access assignments.');
+
         $data = $this->validatedUserData($request, true, $accountUser);
-        $roleIds = $this->allowedRoleIds((int) $actor->account_id, $this->ids($request->input('role_ids', $request->input('roles', []))));
-        $permissionIds = $this->allowedPermissionIds($this->ids($request->input('permission_ids', $request->input('permissions', []))));
-        $this->ensureAssignable($actor, $roleIds, $permissionIds);
+        $roleIds = $this->ids($request->input('role_ids', $request->input('roles', [])));
+        $permissionIds = $this->ids($request->input('permission_ids', $request->input('permissions', [])));
+        $userData = collect($data)->only(['name', 'firstname', 'lastname', 'email', 'cin', 'birthday', 'statut', 'password'])->all();
+        $newStatut = isset($data['statut']) ? (int) $data['statut'] : (int) $accountUser->statut;
 
-        $accountUser = DB::transaction(function () use ($accountUser, $data, $roleIds, $permissionIds) {
-            $userData = collect($data)->only(['name', 'firstname', 'lastname', 'email', 'cin', 'birthday', 'statut'])->all();
-            if (!empty($data['password'])) {
-                $userData['password'] = Hash::make($data['password']);
-            }
-            $accountUser->user->update($userData);
-            $accountUser->update(['statut' => (int) ($data['statut'] ?? $accountUser->statut)]);
-            $this->syncUserRoles($accountUser, $roleIds);
-            $this->syncUserPermissions($accountUser, $permissionIds);
-
-            $this->bumpAccessVersion($accountUser);
-
-            return $accountUser->fresh()->load('user:id,code,name,firstname,lastname,email,cin,statut,created_at');
-        });
-
-        $this->audit($actor, 'user.updated', 'AccountUser', $accountUser->id, $before, $this->userPayload($accountUser, collect()));
+        $accountUser = $this->mutations->updateUserMembership(
+            actor: $actor,
+            target: $accountUser,
+            userData: $userData,
+            newStatut: $newStatut,
+            replaceRoleIds: $roleIds,
+            replacePermissionIds: $permissionIds,
+        );
 
         return response()->json(['statut' => 1, 'data' => $this->userPayload($accountUser, collect())]);
     }
@@ -239,25 +211,22 @@ class AccessControlController extends Controller
         $profileKey = $data['access_profile'] ?? null;
         $permissionIds = $autoSync && $profileKey
             ? $this->accessPermissions->permissionIdsForProfile($profileKey)
-            : $this->allowedPermissionIds($this->ids($request->input('permission_ids', [])));
-        $this->ensureAssignable($actor, [], $permissionIds);
-        $role = DB::transaction(function () use ($data, $permissionIds, $actor, $autoSync) {
-            $role = Role::create([
+            : $this->ids($request->input('permission_ids', []));
+
+        $role = $this->mutations->createRole(
+            actor: $actor,
+            attributes: [
                 'name' => $data['name'],
-                'guard_name' => 'api',
                 'statut' => (int) ($data['statut'] ?? 1),
                 'role_type_id' => $data['role_type_id'] ?? null,
-                'access_profile' => $autoSync ? ($data['access_profile'] ?? null) : null,
+                'access_profile' => $autoSync ? $profileKey : null,
                 'auto_sync_permissions' => $autoSync,
-                'template_key' => null,
-                'source_role_id' => null,
-            ]);
-            $this->attachRoleToAccount($role, (int) $actor->account_id);
-            $this->syncRolePermissions($role, $permissionIds);
-            return $role;
-        });
-
-        $this->audit($actor, 'role.created', 'Role', $role->id, null, $this->rolePayload($role));
+            ],
+            permissionIds: $permissionIds,
+            attachToAccount: true,
+            syncDefaults: false,
+            blockAdminPromotion: !$this->accessPermissions->isAdmin($actor),
+        );
 
         return response()->json(['statut' => 1, 'data' => $this->rolePayload($role)], 201);
     }
@@ -268,7 +237,6 @@ class AccessControlController extends Controller
         $this->ensurePermission($actor, 'roles.manage');
         $role = $this->accountRole($roleId, (int) $actor->account_id);
         abort_if($role->template_key, 422, 'Standard roles must be customized before editing.');
-        $before = $this->rolePayload($role);
 
         $data = $request->validate([
             'name' => ['required', 'string', 'max:125', Rule::unique('roles', 'name')->where(fn ($query) => $query->where('guard_name', 'api'))->ignore($role->id)],
@@ -286,21 +254,24 @@ class AccessControlController extends Controller
             : (bool) $role->auto_sync_permissions;
         $permissionIds = $autoSync && $profileKey
             ? $this->accessPermissions->permissionIdsForProfile($profileKey)
-            : $this->allowedPermissionIds($this->ids($request->input('permission_ids', [])));
-        $this->ensureAssignable($actor, [], $permissionIds);
-        $role->update([
-            'name' => $data['name'],
-            'statut' => (int) ($data['statut'] ?? $role->statut ?? 1),
-            'role_type_id' => $data['role_type_id'] ?? null,
-            'access_profile' => $autoSync ? $profileKey : null,
-            'auto_sync_permissions' => $autoSync,
-        ]);
-        $this->syncRolePermissions($role, $permissionIds);
+            : $this->ids($request->input('permission_ids', []));
 
-        $this->bumpRoleUsers($role);
-        $this->audit($actor, 'role.updated', 'Role', $role->id, $before, $this->rolePayload($role->fresh()));
+        $updated = $this->mutations->updateRole(
+            actor: $actor,
+            role: $role,
+            attributes: [
+                'name' => $data['name'],
+                'statut' => (int) ($data['statut'] ?? $role->statut ?? 1),
+                'role_type_id' => $data['role_type_id'] ?? null,
+                'access_profile' => $autoSync ? $profileKey : null,
+                'auto_sync_permissions' => $autoSync,
+            ],
+            replacePermissionIds: $permissionIds,
+            blockAdminRoleEdit: false,
+            blockAdminPromotion: !$this->accessPermissions->isAdmin($actor),
+        );
 
-        return response()->json(['statut' => 1, 'data' => $this->rolePayload($role->fresh())]);
+        return response()->json(['statut' => 1, 'data' => $this->rolePayload($updated)]);
     }
 
     public function customizeRole(Request $request, int $roleId): \Illuminate\Http\JsonResponse
@@ -313,53 +284,7 @@ class AccessControlController extends Controller
             ->where(fn ($query) => $query->whereNull('statut')->orWhere('statut', 1))
             ->findOrFail($roleId);
 
-        $existing = Role::query()
-            ->where('source_role_id', $template->id)
-            ->whereIn('id', $this->accountRoleIds((int) $actor->account_id))
-            ->first();
-        if ($existing) {
-            return response()->json(['statut' => 1, 'data' => $this->rolePayload($existing)]);
-        }
-
-        $baseName = trim($template->name . ' - ' . ($actor->account?->name ?: 'custom'));
-        $name = $baseName;
-        $suffix = 2;
-        while (Role::where('name', $name)->where('guard_name', 'api')->exists()) {
-            $name = $baseName . ' ' . $suffix++;
-        }
-
-        $permissionIds = DB::table('role_has_permissions')
-            ->where('role_id', $template->id)
-            ->pluck('permission_id')
-            ->map(fn ($permissionId) => (int) $permissionId)
-            ->all();
-        $this->ensureAssignable($actor, [], $permissionIds);
-
-        $role = DB::transaction(function () use ($template, $actor, $name, $permissionIds) {
-            $role = Role::create([
-                'name' => $name,
-                'guard_name' => 'api',
-                'statut' => 1,
-                'role_type_id' => $template->role_type_id,
-                'access_profile' => null,
-                'auto_sync_permissions' => false,
-                'template_key' => null,
-                'source_role_id' => $template->id,
-            ]);
-
-            if ($permissionIds !== []) {
-                DB::table('role_has_permissions')->insert(array_map(fn ($permissionId) => [
-                    'role_id' => $role->id,
-                    'permission_id' => $permissionId,
-                ], $permissionIds));
-            }
-
-            $this->attachRoleToAccount($role, (int) $actor->account_id);
-            return $role;
-        });
-
-        $this->bumpAccountAccessVersions((int) $actor->account_id);
-        $this->audit($actor, 'role.customized', 'Role', $role->id, ['source_role_id' => $template->id], $this->rolePayload($role));
+        $role = $this->mutations->customizeRole($actor, $template);
 
         return response()->json(['statut' => 1, 'data' => $this->rolePayload($role)], 201);
     }
@@ -377,19 +302,7 @@ class AccessControlController extends Controller
             'default_profiles.*' => ['string', Rule::in(array_keys($this->accessPermissions->profiles()))],
         ]);
 
-        $permission = Permission::create([
-            'name' => $data['name'],
-            'guard_name' => 'api',
-            'statut' => (int) ($data['statut'] ?? 1),
-            'permission_type_id' => $data['permission_type_id'] ?? null,
-            'default_profiles' => array_values(array_unique($data['default_profiles'] ?? [])),
-        ]);
-
-        $this->accessPermissions->syncNewPermission($permission, (int) $actor->account_id);
-        app(PermissionRegistrar::class)->forgetCachedPermissions();
-
-        $this->bumpAccountAccessVersions((int) $actor->account_id);
-        $this->audit($actor, 'permission.created', 'Permission', $permission->id, null, $permission->only(['id', 'name', 'default_profiles']));
+        $permission = $this->mutations->createPermission($actor, $data);
 
         return response()->json(['statut' => 1, 'data' => [
             'id' => (int) $permission->id,
@@ -409,9 +322,38 @@ class AccessControlController extends Controller
             $this->accountRole($roleId, (int) $actor->account_id);
         }
 
-        $count = $this->accessPermissions->syncAllRoles($roleId, (int) $actor->account_id);
-        $this->bumpAccountAccessVersions((int) $actor->account_id);
+        $count = $this->mutations->syncDefaults($actor, $roleId);
         return response()->json(['statut' => 1, 'data' => ['synchronized_roles' => $count]]);
+    }
+
+    public function securityHealth(Request $request): \Illuminate\Http\JsonResponse
+    {
+        $actor = $this->actor();
+        abort_unless($this->accessPermissions->isAdmin($actor), 403, 'Administrator access required.');
+
+        $routeCoverage = $this->accessPermissions->auditRouteCoverage();
+        $defaultsDrift = $this->accessPermissions->defaultSyncReport(null, (int) $actor->account_id);
+
+        $status = 'healthy';
+        if (($routeCoverage['route_fallback'] ?? 'deny') !== 'deny') {
+            $status = 'critical';
+        } elseif (
+            ($routeCoverage['unclassified_count'] ?? 0) > 0
+            || !empty($defaultsDrift['missing_templates'])
+            || (int) ($defaultsDrift['missing_permission_pairs'] ?? 0) > 0
+        ) {
+            $status = 'warning';
+        }
+
+        return response()->json([
+            'statut' => 1,
+            'data' => [
+                'checked_at' => now()->toIso8601String(),
+                'status' => $status,
+                'route_coverage' => $routeCoverage,
+                'defaults_drift' => $defaultsDrift,
+            ],
+        ]);
     }
 
     public function me(Request $request): \Illuminate\Http\JsonResponse
@@ -451,44 +393,41 @@ class AccessControlController extends Controller
         $actor = $this->actor();
         $this->ensurePermission($actor, 'permissions.manage');
         $target = $this->accountUser($accountUserId);
+
+        $endsAtRules = ['nullable', 'date'];
+        if ($request->filled('starts_at')) {
+            $endsAtRules[] = 'after_or_equal:starts_at';
+        }
+
         $data = $request->validate([
             'permission_id' => ['required', 'integer', 'exists:permissions,id'],
             'effect' => ['required', Rule::in(['allow', 'deny'])],
             'reason' => ['nullable', 'string', 'max:500'],
             'starts_at' => ['nullable', 'date'],
-            'ends_at' => ['nullable', 'date', 'after_or_equal:starts_at'],
+            'ends_at' => $endsAtRules,
         ]);
 
+        $startsAtDb = $this->mutations->parseOverrideTimestamp($data['starts_at'] ?? null);
+        $endsAtDb = $this->mutations->parseOverrideTimestamp($data['ends_at'] ?? null);
+        if ($startsAtDb !== null && $endsAtDb !== null && $endsAtDb < $startsAtDb) {
+            throw ValidationException::withMessages([
+                'ends_at' => ['The end date must be on or after the start date.'],
+            ]);
+        }
+
         $permission = Permission::query()->whereKey($data['permission_id'])->where('guard_name', 'api')->firstOrFail();
-        if ($target->id === $actor->id
-            && $data['effect'] === 'deny'
-            && in_array((string) $permission->name, ['users.manage', 'roles.manage', 'permissions.manage'], true)) {
-            abort(422, 'You cannot remove your own access-management capability.');
-        }
-        if (!$this->accessPermissions->isAdmin($actor)
-            && $data['effect'] === 'allow'
-            && !$this->accessPermissions->can($actor, (string) $permission->name)) {
-            abort(403, 'You cannot grant a permission you do not possess.');
-        }
 
-        abort_unless($this->accessPermissions->hasTable('access_permission_overrides'), 503, 'Access override storage is not available.');
-        DB::table('access_permission_overrides')->updateOrInsert(
-            ['account_user_id' => $target->id, 'permission_id' => $permission->id],
-            [
-                'account_id' => $actor->account_id,
-                'effect' => $data['effect'],
-                'reason' => $data['reason'] ?? null,
-                'created_by' => $actor->id,
-                'starts_at' => $data['starts_at'] ?? null,
-                'ends_at' => $data['ends_at'] ?? null,
-                'updated_at' => now(),
-                'created_at' => now(),
-            ]
+        $effective = $this->mutations->upsertOverride(
+            actor: $actor,
+            target: $target,
+            permission: $permission,
+            effect: $data['effect'],
+            reason: $data['reason'] ?? null,
+            startsAtDb: $startsAtDb,
+            endsAtDb: $endsAtDb,
         );
-        $this->bumpAccessVersion($target);
-        $this->audit($actor, 'permission.override.updated', 'AccountUser', $target->id, null, $data, $data['reason'] ?? null);
 
-        return response()->json(['statut' => 1, 'data' => $this->accessPermissions->effectiveAccess($target->fresh())]);
+        return response()->json(['statut' => 1, 'data' => $effective]);
     }
 
     public function deleteOverride(Request $request, int $accountUserId, int $permissionId): \Illuminate\Http\JsonResponse
@@ -496,12 +435,10 @@ class AccessControlController extends Controller
         $actor = $this->actor();
         $this->ensurePermission($actor, 'permissions.manage');
         $target = $this->accountUser($accountUserId);
-        abort_unless($this->accessPermissions->hasTable('access_permission_overrides'), 503, 'Access override storage is not available.');
-        DB::table('access_permission_overrides')->where('account_user_id', $target->id)->where('permission_id', $permissionId)->delete();
-        $this->bumpAccessVersion($target);
-        $this->audit($actor, 'permission.override.deleted', 'AccountUser', $target->id, ['permission_id' => $permissionId], null);
 
-        return response()->json(['statut' => 1, 'data' => $this->accessPermissions->effectiveAccess($target->fresh())]);
+        $effective = $this->mutations->deleteOverride($actor, $target, $permissionId);
+
+        return response()->json(['statut' => 1, 'data' => $effective]);
     }
 
     public function updateScope(Request $request, int $accountUserId): \Illuminate\Http\JsonResponse
@@ -514,22 +451,16 @@ class AccessControlController extends Controller
             'scope_type' => ['required', Rule::in(['account', 'assigned', 'warehouses', 'self'])],
             'scope_value' => ['nullable', 'array'],
         ]);
-        abort_unless($this->accessPermissions->hasTable('access_user_scopes'), 503, 'Access scope storage is not available.');
-        DB::table('access_user_scopes')->updateOrInsert(
-            ['account_user_id' => $target->id, 'module' => $data['module']],
-            [
-                'account_id' => $actor->account_id,
-                'scope_type' => $data['scope_type'],
-                'scope_value' => isset($data['scope_value']) ? json_encode($data['scope_value']) : null,
-                'created_by' => $actor->id,
-                'updated_at' => now(),
-                'created_at' => now(),
-            ]
-        );
-        $this->bumpAccessVersion($target);
-        $this->audit($actor, 'scope.updated', 'AccountUser', $target->id, null, $data);
 
-        return response()->json(['statut' => 1, 'data' => $this->accessPermissions->effectiveAccess($target->fresh())]);
+        $effective = $this->mutations->updateScope(
+            actor: $actor,
+            target: $target,
+            module: $data['module'],
+            scopeType: $data['scope_type'],
+            scopeValue: $data['scope_value'] ?? [],
+        );
+
+        return response()->json(['statut' => 1, 'data' => $effective]);
     }
 
     public function issueActivation(Request $request, int $accountUserId): \Illuminate\Http\JsonResponse
@@ -537,11 +468,14 @@ class AccessControlController extends Controller
         $actor = $this->actor();
         $this->ensurePermission($actor, 'users.manage');
         $target = $this->accountUser($accountUserId);
-        $activation = $this->createActivationToken($actor, $target);
-        $url = $activation['url'];
-        $this->audit($actor, 'user.activation.issued', 'AccountUser', $target->id, null, ['expires_at' => $activation['expires_at']->toIso8601String()]);
+        $this->mutations->assertActorCanMutateTarget($actor, $target);
 
-        return response()->json(['statut' => 1, 'data' => ['url' => $url, 'expires_at' => $activation['expires_at']]], 201);
+        $activation = $this->createActivationToken($actor, $target);
+        $this->mutations->audit($actor, 'user.activation.issued', 'AccountUser', $target->id, null, [
+            'expires_at' => $activation['expires_at']->toIso8601String(),
+        ]);
+
+        return response()->json(['statut' => 1, 'data' => ['url' => $activation['url'], 'expires_at' => $activation['expires_at']]], 201);
     }
 
     public function activate(Request $request): \Illuminate\Http\JsonResponse
@@ -562,7 +496,7 @@ class AccessControlController extends Controller
             $accountUser = AccountUser::whereKey($activation->account_user_id)->with('user')->firstOrFail();
             $accountUser->user->update(['password' => Hash::make($data['password']), 'statut' => 1]);
             $accountUser->update(['statut' => 1]);
-            $this->bumpAccessVersion($accountUser);
+            $this->mutations->bumpAccessVersion($accountUser);
             DB::table('user_activation_tokens')->where('id', $activation->id)->update(['used_at' => now(), 'updated_at' => now()]);
         });
 
@@ -574,9 +508,249 @@ class AccessControlController extends Controller
         $actor = $this->actor();
         $this->ensurePermission($actor, 'users.view');
         abort_unless($this->accessPermissions->hasTable('access_audit_logs'), 503, 'Access audit storage is not available.');
-        $logs = DB::table('access_audit_logs')->where('account_id', $actor->account_id)->latest('id')->paginate(min($request->integer('per_page', 50), 100));
 
-        return response()->json(['statut' => 1, 'data' => $logs]);
+        $accountId = (int) $actor->account_id;
+        $perPage = min(max(1, $request->integer('per_page', 50)), 100);
+        $paginator = $this->buildAuditQuery($request, $accountId)
+            ->orderByDesc('logs.id')
+            ->paginate($perPage);
+
+        $paginator->setCollection($this->enrichAuditRows($paginator->getCollection()));
+
+        return response()->json(['statut' => 1, 'data' => $paginator]);
+    }
+
+    public function auditExport(Request $request): StreamedResponse
+    {
+        $actor = $this->actor();
+        $this->ensurePermission($actor, 'users.view');
+        abort_unless($this->accessPermissions->hasTable('access_audit_logs'), 503, 'Access audit storage is not available.');
+
+        $accountId = (int) $actor->account_id;
+        $query = $this->buildAuditQuery($request, $accountId)->orderByDesc('logs.id');
+        $filename = 'access-audit-logs-' . now()->format('Y-m-d-His') . '.csv';
+
+        return response()->streamDownload(function () use ($query) {
+            $out = fopen('php://output', 'w');
+            fwrite($out, "\xEF\xBB\xBF");
+            fputcsv($out, [
+                'Date',
+                'Action',
+                'Actor',
+                'Actor Email',
+                'Subject Type',
+                'Subject',
+                'Reason',
+                'Changes Summary',
+                'IP Address',
+            ]);
+
+            $query->chunk(500, function ($rows) use ($out) {
+                $enriched = $this->enrichAuditRows($rows);
+                foreach ($enriched as $entry) {
+                    $changesSummary = collect($entry['changes'] ?? [])
+                        ->map(function (array $change) {
+                            $before = is_scalar($change['before']) || $change['before'] === null
+                                ? ($change['before'] ?? 'null')
+                                : json_encode($change['before']);
+                            $after = is_scalar($change['after']) || $change['after'] === null
+                                ? ($change['after'] ?? 'null')
+                                : json_encode($change['after']);
+                            return "{$change['field']}: {$before} -> {$after}";
+                        })
+                        ->implode('; ');
+
+                    fputcsv($out, [
+                        OperationsOverviewService::csvCell($entry['created_at'] ?? ''),
+                        OperationsOverviewService::csvCell($entry['action'] ?? ''),
+                        OperationsOverviewService::csvCell($entry['actor']['name'] ?? ''),
+                        OperationsOverviewService::csvCell($entry['actor']['email'] ?? ''),
+                        OperationsOverviewService::csvCell($entry['subject_type'] ?? ''),
+                        OperationsOverviewService::csvCell($entry['subject_label'] ?? ''),
+                        OperationsOverviewService::csvCell($entry['reason'] ?? ''),
+                        OperationsOverviewService::csvCell($changesSummary),
+                        OperationsOverviewService::csvCell($entry['ip_address'] ?? ''),
+                    ]);
+                }
+            });
+
+            fclose($out);
+        }, $filename, [
+            'Content-Type' => 'text/csv; charset=UTF-8',
+        ]);
+    }
+
+    private function buildAuditQuery(Request $request, int $accountId): QueryBuilder
+    {
+        $query = DB::table('access_audit_logs as logs')
+            ->leftJoin('account_user as actor_au', 'actor_au.id', '=', 'logs.actor_account_user_id')
+            ->leftJoin('users as actor_u', 'actor_u.id', '=', 'actor_au.user_id')
+            ->where('logs.account_id', $accountId)
+            ->select([
+                'logs.id',
+                'logs.account_id',
+                'logs.actor_account_user_id',
+                'logs.action',
+                'logs.subject_type',
+                'logs.subject_id',
+                'logs.before',
+                'logs.after',
+                'logs.reason',
+                'logs.ip_address',
+                'logs.user_agent',
+                'logs.created_at',
+                'actor_u.name as actor_name',
+                'actor_u.firstname as actor_firstname',
+                'actor_u.lastname as actor_lastname',
+                'actor_u.email as actor_email',
+            ]);
+
+        if ($request->filled('action')) {
+            $query->where('logs.action', (string) $request->input('action'));
+        }
+        if ($request->filled('actor_id')) {
+            $query->where('logs.actor_account_user_id', (int) $request->input('actor_id'));
+        }
+        if ($request->filled('subject_type')) {
+            $query->where('logs.subject_type', (string) $request->input('subject_type'));
+        }
+        if ($request->filled('search')) {
+            $term = trim((string) $request->input('search'));
+            if ($term !== '') {
+                $like = '%' . str_replace(['%', '_'], ['\\%', '\\_'], $term) . '%';
+                $query->where(function ($sub) use ($like) {
+                    $sub->where('logs.action', 'like', $like)
+                        ->orWhere('logs.reason', 'like', $like)
+                        ->orWhere('logs.subject_type', 'like', $like)
+                        ->orWhere('logs.subject_id', 'like', $like)
+                        ->orWhere('actor_u.name', 'like', $like)
+                        ->orWhere('actor_u.firstname', 'like', $like)
+                        ->orWhere('actor_u.lastname', 'like', $like)
+                        ->orWhere('actor_u.email', 'like', $like);
+                });
+            }
+        }
+
+        [$startDate, $endDate] = DateRangeNormalizer::normalize(
+            $request->input('start_date'),
+            $request->input('end_date'),
+        );
+        if ($startDate) {
+            $query->where('logs.created_at', '>=', $startDate->toDateTimeString());
+        }
+        if ($endDate) {
+            $query->where('logs.created_at', '<=', $endDate->toDateTimeString());
+        }
+
+        return $query;
+    }
+
+    private function enrichAuditRows(Collection $rows): Collection
+    {
+        if ($rows->isEmpty()) {
+            return collect();
+        }
+
+        $accountUserIds = $rows->where('subject_type', 'AccountUser')->pluck('subject_id')->filter()->unique()->map(fn ($id) => (int) $id)->values()->all();
+        $roleIds = $rows->where('subject_type', 'Role')->pluck('subject_id')->filter()->unique()->map(fn ($id) => (int) $id)->values()->all();
+        $permissionIds = $rows->where('subject_type', 'Permission')->pluck('subject_id')->filter()->unique()->map(fn ($id) => (int) $id)->values()->all();
+
+        $accountUserLabels = $accountUserIds !== []
+            ? AccountUser::with('user:id,name,firstname,lastname,email')
+                ->whereIn('id', $accountUserIds)
+                ->get()
+                ->mapWithKeys(function (AccountUser $au) {
+                    $fullName = trim(($au->user?->firstname ?? '') . ' ' . ($au->user?->lastname ?? ''))
+                        ?: ($au->user?->name ?? '');
+                    $label = $fullName !== ''
+                        ? ($au->user?->email ? "{$fullName} ({$au->user->email})" : $fullName)
+                        : "AccountUser #{$au->id}";
+                    return [(int) $au->id => $label];
+                })
+                ->all()
+            : [];
+
+        $roleLabels = $roleIds !== []
+            ? Role::whereIn('id', $roleIds)->pluck('name', 'id')->all()
+            : [];
+
+        $permissionLabels = $permissionIds !== []
+            ? Permission::whereIn('id', $permissionIds)->pluck('name', 'id')->all()
+            : [];
+
+        return $rows->map(function ($row) use ($accountUserLabels, $roleLabels, $permissionLabels) {
+            $beforeRaw = is_string($row->before) ? json_decode($row->before, true) : (is_array($row->before) ? $row->before : null);
+            $afterRaw = is_string($row->after) ? json_decode($row->after, true) : (is_array($row->after) ? $row->after : null);
+
+            $before = is_array($beforeRaw) ? AccessMutationService::redactSensitive($beforeRaw) : null;
+            $after = is_array($afterRaw) ? AccessMutationService::redactSensitive($afterRaw) : null;
+
+            $changes = $this->computeAuditChanges($before, $after);
+
+            $subjectType = (string) ($row->subject_type ?? '');
+            $subjectId = $row->subject_id !== null ? (int) $row->subject_id : null;
+            $subjectLabel = match ($subjectType) {
+                'AccountUser' => $accountUserLabels[$subjectId] ?? "AccountUser #{$subjectId}",
+                'Role' => $roleLabels[$subjectId] ?? "Role #{$subjectId}",
+                'Permission' => $permissionLabels[$subjectId] ?? "Permission #{$subjectId}",
+                default => $subjectId !== null ? "{$subjectType} #{$subjectId}" : $subjectType,
+            };
+
+            $actorName = trim(($row->actor_firstname ?? '') . ' ' . ($row->actor_lastname ?? ''))
+                ?: ($row->actor_name ?? null);
+
+            return [
+                'id' => (int) $row->id,
+                'account_id' => (int) $row->account_id,
+                'actor_account_user_id' => $row->actor_account_user_id !== null ? (int) $row->actor_account_user_id : null,
+                'actor' => [
+                    'id' => $row->actor_account_user_id !== null ? (int) $row->actor_account_user_id : null,
+                    'name' => $actorName ?: ($row->actor_account_user_id ? '#' . $row->actor_account_user_id : null),
+                    'email' => $row->actor_email ?? null,
+                ],
+                'action' => (string) $row->action,
+                'subject_type' => $subjectType !== '' ? $subjectType : null,
+                'subject_id' => $subjectId,
+                'subject_label' => $subjectLabel,
+                'before' => $before,
+                'after' => $after,
+                'changes' => $changes,
+                'reason' => $row->reason,
+                'ip_address' => $row->ip_address,
+                'user_agent' => $row->user_agent,
+                'created_at' => $row->created_at ? (string) $row->created_at : null,
+            ];
+        })->values();
+    }
+
+    /**
+     * @return array<int, array{field: string, before: mixed, after: mixed}>
+     */
+    private function computeAuditChanges(?array $before, ?array $after): array
+    {
+        $keys = array_values(array_unique(array_merge(
+            array_keys($before ?? []),
+            array_keys($after ?? [])
+        )));
+
+        $changes = [];
+        foreach ($keys as $key) {
+            $bVal = $before[$key] ?? null;
+            $aVal = $after[$key] ?? null;
+
+            $bCmp = is_array($bVal) ? json_encode($bVal) : $bVal;
+            $aCmp = is_array($aVal) ? json_encode($aVal) : $aVal;
+
+            if ($bCmp !== $aCmp) {
+                $changes[] = [
+                    'field' => (string) $key,
+                    'before' => $bVal,
+                    'after' => $aVal,
+                ];
+            }
+        }
+
+        return $changes;
     }
 
     private function actor(): AccountUser
@@ -598,80 +772,6 @@ class AccessControlController extends Controller
         );
     }
 
-    private function bumpAccessVersion(AccountUser $accountUser): void
-    {
-        if ($this->accessPermissions->hasColumn('account_user', 'access_version')) {
-            $accountUser->increment('access_version');
-        }
-        $this->accessPermissions->forgetRequestCache($accountUser);
-    }
-
-    private function bumpRoleUsers(Role $role): void
-    {
-        if ($this->accessPermissions->hasColumn('account_user', 'access_version')) {
-            $directUserIds = DB::table('model_has_roles')
-                ->where('model_type', AccountUser::class)
-                ->where('role_id', $role->id)
-                ->pluck('model_id')
-                ->map(fn ($id) => (int) $id)
-                ->unique()
-                ->values()
-                ->all();
-
-            if ($directUserIds !== []) {
-                AccountUser::whereIn('id', $directUserIds)->increment('access_version');
-            }
-
-            // Roles attached to an Account are inherited by every active
-            // membership in that tenant, so invalidate their access snapshots as
-            // well when the role matrix changes.
-            $accountIds = DB::table('model_has_roles')
-                ->where('model_type', Account::class)
-                ->where('role_id', $role->id)
-                ->pluck('model_id')
-                ->map(fn ($id) => (int) $id)
-                ->unique()
-                ->values()
-                ->all();
-
-            if ($accountIds !== []) {
-                AccountUser::whereIn('account_id', $accountIds)->increment('access_version');
-            }
-        }
-
-        $this->accessPermissions->forgetRequestCache();
-    }
-
-    private function bumpAccountAccessVersions(int $accountId): void
-    {
-        if ($this->accessPermissions->hasColumn('account_user', 'access_version')) {
-            AccountUser::where('account_id', $accountId)->increment('access_version');
-        }
-        $this->accessPermissions->forgetRequestCache();
-    }
-
-    private function audit(AccountUser $actor, string $action, ?string $subjectType, ?int $subjectId, ?array $before, ?array $after, ?string $reason = null): void
-    {
-        if (! $this->accessPermissions->hasTable('access_audit_logs')) {
-            return;
-        }
-
-        DB::table('access_audit_logs')->insert([
-            'account_id' => $actor->account_id,
-            'actor_account_user_id' => $actor->id,
-            'action' => $action,
-            'subject_type' => $subjectType,
-            'subject_id' => $subjectId,
-            'before' => $before ? json_encode($before) : null,
-            'after' => $after ? json_encode($after) : null,
-            'reason' => $reason,
-            'ip_address' => request()->ip(),
-            'user_agent' => request()->userAgent(),
-            'created_at' => now(),
-            'updated_at' => now(),
-        ]);
-    }
-
     private function accountUser(int $id): AccountUser
     {
         $actor = getAccountUser();
@@ -684,85 +784,8 @@ class AccessControlController extends Controller
 
     private function accountRole(int $id, int $accountId): Role
     {
-        abort_unless($this->accountRoleIds($accountId)->contains($id), 404, 'Role not found in this account.');
+        abort_unless($this->mutations->accountRoleIds($accountId)->contains($id), 404, 'Role not found in this account.');
         return Role::whereKey($id)->where('guard_name', 'api')->firstOrFail();
-    }
-
-    private function accountRoleIds(int $accountId, array $accountUserIds = []): \Illuminate\Support\Collection
-    {
-        if ($accountUserIds === []) {
-            $accountUserIds = AccountUser::where('account_id', $accountId)->pluck('id')->all();
-        }
-
-        $assigned = DB::table('model_has_roles')
-            ->where(function ($query) use ($accountId, $accountUserIds) {
-                $query->where(fn ($nested) => $nested->where('model_type', Account::class)->where('model_id', $accountId));
-                if ($accountUserIds !== []) {
-                    $query->orWhere(fn ($nested) => $nested->where('model_type', AccountUser::class)->whereIn('model_id', $accountUserIds));
-                }
-            })
-            ->pluck('role_id')
-            ->map(fn ($id) => (int) $id)
-            ->all();
-
-        $templates = $this->accessPermissions->hasColumn('roles', 'template_key')
-            ? Role::whereNotNull('template_key')
-                ->where('guard_name', 'api')
-                ->where(fn ($query) => $query->whereNull('statut')->orWhere('statut', 1))
-                ->pluck('id')
-                ->map(fn ($id) => (int) $id)
-                ->all()
-            : [];
-
-        return collect($assigned)->merge($templates)->unique()->values();
-    }
-
-    private function allowedRoleIds(int $accountId, array $requested): array
-    {
-        if ($requested === []) {
-            return [];
-        }
-
-        $allowed = $this->accountRoleIds($accountId);
-        abort_unless(count($requested) === $allowed->intersect($requested)->count(), 422, 'One or more roles are not available in this account.');
-        return array_values(array_unique(array_map('intval', $requested)));
-    }
-
-    private function allowedPermissionIds(array $requested): array
-    {
-        if ($requested === []) {
-            return [];
-        }
-
-        $allowed = Permission::where('guard_name', 'api')
-            ->whereIn('id', $requested)
-            ->where(fn ($query) => $query->whereNull('statut')->orWhere('statut', 1))
-            ->pluck('id')
-            ->map(fn ($id) => (int) $id)
-            ->all();
-        abort_unless(count($requested) === count($allowed), 422, 'One or more permissions are invalid or inactive.');
-        return array_values(array_unique($allowed));
-    }
-
-    private function ensureAssignable(AccountUser $actor, array $roleIds, array $permissionIds): void
-    {
-        if ($this->accessPermissions->isAdmin($actor)) {
-            return;
-        }
-
-        $actorPermissions = collect($this->accessPermissions->permissionNamesFor($actor));
-        $rolePermissions = DB::table('role_has_permissions as role_permission')
-            ->join('permissions', 'permissions.id', '=', 'role_permission.permission_id')
-            ->whereIn('role_permission.role_id', $roleIds)
-            ->pluck('permissions.name');
-        $requestedPermissions = Permission::whereIn('id', $permissionIds)->pluck('name');
-        $allRequested = $rolePermissions->merge($requestedPermissions)->unique()->values();
-        abort_unless($allRequested->diff($actorPermissions)->isEmpty(), 403, 'You cannot grant permissions you do not possess.');
-
-        $protectedRole = Role::whereIn('id', $roleIds)->get(['name'])->contains(function (Role $role) {
-            return in_array($this->accessPermissions->profileKeyForName((string) $role->name), ['admin', 'super_admin'], true);
-        });
-        abort_unless(!$protectedRole, 403, 'Only an administrator can assign an administrator role.');
     }
 
     private function validatedUserData(Request $request, bool $update, ?AccountUser $accountUser = null): array
@@ -825,53 +848,6 @@ class AccessControlController extends Controller
         })->filter(fn ($id) => is_numeric($id))->map(fn ($id) => (int) $id)->unique()->values()->all();
     }
 
-    private function syncUserRoles(AccountUser $accountUser, array $roleIds): void
-    {
-        DB::table('model_has_roles')->where('model_type', AccountUser::class)->where('model_id', $accountUser->id)->delete();
-        if ($roleIds !== []) {
-            DB::table('model_has_roles')->insert(array_map(fn ($roleId) => [
-                'role_id' => $roleId,
-                'model_type' => AccountUser::class,
-                'model_id' => $accountUser->id,
-            ], $roleIds));
-        }
-        app(PermissionRegistrar::class)->forgetCachedPermissions();
-    }
-
-    private function syncUserPermissions(AccountUser $accountUser, array $permissionIds): void
-    {
-        DB::table('model_has_permissions')->where('model_type', AccountUser::class)->where('model_id', $accountUser->id)->delete();
-        if ($permissionIds !== []) {
-            DB::table('model_has_permissions')->insert(array_map(fn ($permissionId) => [
-                'permission_id' => $permissionId,
-                'model_type' => AccountUser::class,
-                'model_id' => $accountUser->id,
-            ], $permissionIds));
-        }
-        app(PermissionRegistrar::class)->forgetCachedPermissions();
-    }
-
-    private function syncRolePermissions(Role $role, array $permissionIds): void
-    {
-        DB::table('role_has_permissions')->where('role_id', $role->id)->delete();
-        if ($permissionIds !== []) {
-            DB::table('role_has_permissions')->insert(array_map(fn ($permissionId) => [
-                'permission_id' => $permissionId,
-                'role_id' => $role->id,
-            ], $permissionIds));
-        }
-        app(PermissionRegistrar::class)->forgetCachedPermissions();
-    }
-
-    private function attachRoleToAccount(Role $role, int $accountId): void
-    {
-        DB::table('model_has_roles')->updateOrInsert([
-            'role_id' => $role->id,
-            'model_type' => Account::class,
-            'model_id' => $accountId,
-        ], []);
-    }
-
     private function rolePayload(Role $role): array
     {
         $profileKey = $this->accessPermissions->profileKeyForRole($role);
@@ -893,17 +869,16 @@ class AccessControlController extends Controller
 
     private function batchUserPayloads(
         int $accountId,
-        \Illuminate\Support\Collection $accountUsers,
-        \Illuminate\Support\Collection $roles,
-        \Illuminate\Support\Collection $permissions
-    ): \Illuminate\Support\Collection {
+        Collection $accountUsers,
+        Collection $roles,
+        Collection $permissions,
+    ): Collection {
         if ($accountUsers->isEmpty()) {
             return collect();
         }
 
         $auIds = $accountUsers->pluck('id')->map(fn ($id) => (int) $id)->values()->all();
 
-        // 1. Direct roles for all account users (1 query)
         $directRoleIdsByAu = DB::table('model_has_roles')
             ->where('model_type', AccountUser::class)
             ->whereIn('model_id', $auIds)
@@ -911,7 +886,6 @@ class AccessControlController extends Controller
             ->groupBy('model_id')
             ->map(fn ($rows) => $rows->pluck('role_id')->map(fn ($id) => (int) $id)->values()->all());
 
-        // 2. Inherited account-level admin roles (1 query shared across all users)
         $inheritedQuery = DB::table('model_has_roles as inherited_role')
             ->join('roles as inherited', 'inherited.id', '=', 'inherited_role.role_id')
             ->where('inherited_role.model_type', Account::class)
@@ -925,7 +899,6 @@ class AccessControlController extends Controller
         }
         $inheritedRoleIds = $inheritedQuery->pluck('inherited_role.role_id')->map(fn ($id) => (int) $id)->values()->all();
 
-        // 3. Direct permissions for all account users (1 query)
         $directPermIdsByAu = DB::table('model_has_permissions')
             ->where('model_type', AccountUser::class)
             ->whereIn('model_id', $auIds)
@@ -933,10 +906,8 @@ class AccessControlController extends Controller
             ->groupBy('model_id')
             ->map(fn ($rows) => $rows->pluck('permission_id')->map(fn ($id) => (int) $id)->values()->all());
 
-        // 4. Effective permissions in constant O(1) queries
         $batchAccess = $this->accessPermissions->batchAccessForAccountUsers($accountId, $accountUsers);
 
-        // 5. Scopes for all account users (1 query)
         $scopesByAu = $this->accessPermissions->hasTable('access_user_scopes')
             ? DB::table('access_user_scopes')
                 ->whereIn('account_user_id', $auIds)
@@ -952,7 +923,6 @@ class AccessControlController extends Controller
                 })->values()->all())
             : collect();
 
-        // 6. Overrides for all account users (1 query)
         $overridesByAu = $this->accessPermissions->hasTable('access_permission_overrides')
             ? DB::table('access_permission_overrides as override')
                 ->join('permissions', 'permissions.id', '=', 'override.permission_id')
@@ -971,11 +941,12 @@ class AccessControlController extends Controller
                 ->map(fn ($rows) => $rows->map(function ($override) {
                     $item = (array) $override;
                     unset($item['account_user_id']);
+                    $item['starts_at'] = $this->mutations->formatOverrideTimestamp($item['starts_at'] ?? null);
+                    $item['ends_at'] = $this->mutations->formatOverrideTimestamp($item['ends_at'] ?? null);
                     return $item;
                 })->values()->all())
             : collect();
 
-        // Reuse already-loaded roles & permissions maps, fetching any missing IDs/names in 1 batch max
         $rolesById = $roles->keyBy('id');
         $permsById = $permissions->keyBy('id');
         $permIdByName = $permissions->pluck('id', 'name');
@@ -1066,7 +1037,7 @@ class AccessControlController extends Controller
         })->values();
     }
 
-    private function userPayload(AccountUser $accountUser, \Illuminate\Support\Collection $rolePermissionIds): array
+    private function userPayload(AccountUser $accountUser, Collection $rolePermissionIds): array
     {
         $roleIds = DB::table('model_has_roles')->where('model_type', AccountUser::class)->where('model_id', $accountUser->id)->pluck('role_id')->map(fn ($id) => (int) $id)->values();
         $inheritedRoleIds = DB::table('model_has_roles as inherited_role')
@@ -1106,7 +1077,12 @@ class AccessControlController extends Controller
                     'override.starts_at',
                     'override.ends_at',
                     'permissions.name as permission_name',
-                ])->map(fn ($override) => (array) $override)->values()->all()
+                ])->map(function ($override) {
+                    $item = (array) $override;
+                    $item['starts_at'] = $this->mutations->formatOverrideTimestamp($item['starts_at'] ?? null);
+                    $item['ends_at'] = $this->mutations->formatOverrideTimestamp($item['ends_at'] ?? null);
+                    return $item;
+                })->values()->all()
             : [];
 
         return [
