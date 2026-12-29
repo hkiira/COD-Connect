@@ -48,6 +48,8 @@ class PaymentWorkspaceController extends Controller
         ] + ($creating ? [
             'preview_hash' => 'required|string|regex:/^[a-f0-9]{64}$/',
             'reference' => 'required|string|max:100',
+            'clawback_order_ids' => 'nullable|array',
+            'clawback_order_ids.*' => 'integer|distinct',
         ] : []));
     }
 
@@ -296,13 +298,8 @@ class PaymentWorkspaceController extends Controller
         ]);
     }
 
-    public function index(Request $request)
+    private function buildWorkspaceMeta(array $accountUsers): array
     {
-        $accountUsers = $this->ledger->accountUserIds();
-        $perPage = min(100, max(1, (int) $request->input('per_page', 20)));
-        $page = max(1, (int) $request->input('page', 1));
-        $today = now()->toDateString();
-
         $options = [
             'users' => $accountUsers === [] ? [] : AccountUser::with('user')->whereIn('id', $accountUsers)->get()->map(fn ($u) => ['id' => $u->id, 'title' => trim($u->user?->firstname . ' ' . $u->user?->lastname)]),
             'suppliers' => Supplier::where('account_id', $this->ledger->accountId())->get(['id', 'title']),
@@ -315,7 +312,59 @@ class PaymentWorkspaceController extends Controller
         ];
 
         if ($accountUsers === []) {
-            return response()->json(['statut' => 1, 'data' => [
+            return [
+                'options' => $options,
+                'rules' => [],
+                'unallocated_lines' => [],
+            ];
+        }
+
+        $rules = AccountCompensation::whereIn('account_user_id', $accountUsers)
+            ->with(['compensation.compensationType', 'compensationable.comparisonOperator'])
+            ->latest('id')
+            ->get();
+
+        $unallocatedLines = Paymentable::whereIn('account_user_id', $accountUsers)
+            ->whereNull('payment_id')
+            ->whereNull('deleted_at')
+            ->with('compensationable.accountCompensation')
+            ->get()
+            ->map(fn ($line) => [
+                'id' => $line->id,
+                'account_user_id' => $line->account_user_id,
+                'line_type' => $line->line_type ?: 'commission',
+                'amount' => (float) $line->commission,
+                'created_at' => $line->created_at?->toISOString(),
+                'title' => $line->compensationable?->accountCompensation?->title ?? class_basename($line->paymentable_type) . ' #' . $line->paymentable_id,
+            ]);
+
+        return [
+            'options' => $options,
+            'rules' => $rules->map(fn ($r) => $this->formatRule($r)),
+            'unallocated_lines' => $unallocatedLines,
+        ];
+    }
+
+    public function meta(Request $request)
+    {
+        $accountUsers = $this->ledger->accountUserIds();
+
+        return response()->json([
+            'statut' => 1,
+            'data' => $this->buildWorkspaceMeta($accountUsers),
+        ]);
+    }
+
+    public function index(Request $request)
+    {
+        $accountUsers = $this->ledger->accountUserIds();
+        $perPage = min(100, max(1, (int) $request->input('per_page', 20)));
+        $page = max(1, (int) $request->input('page', 1));
+        $today = now()->toDateString();
+        $includeMeta = !$request->has('include_meta') || $request->boolean('include_meta');
+
+        if ($accountUsers === []) {
+            $payload = [
                 'summary' => [
                     'remaining' => 0.0,
                     'paid' => 0.0,
@@ -325,10 +374,11 @@ class PaymentWorkspaceController extends Controller
                     'counts' => (object) [],
                 ],
                 'payments' => ['data' => [], 'total' => 0, 'per_page' => $perPage, 'current_page' => $page],
-                'options' => $options,
-                'rules' => [],
-                'unallocated_lines' => [],
-            ]]);
+            ];
+            if ($includeMeta) {
+                $payload = array_merge($payload, $this->buildWorkspaceMeta($accountUsers));
+            }
+            return response()->json(['statut' => 1, 'data' => $payload]);
         }
 
         $docsQuery = $this->buildWorkspaceDocsQuery($request, $accountUsers);
@@ -395,10 +445,7 @@ class PaymentWorkspaceController extends Controller
             return $expense ? $this->formatHistoricalExpense($expense) : null;
         })->filter()->values();
 
-        $rules = AccountCompensation::whereIn('account_user_id', $accountUsers)
-            ->with(['compensation.compensationType', 'compensationable.comparisonOperator'])->latest('id')->get();
-
-        return response()->json(['statut' => 1, 'data' => [
+        $payload = [
             'summary' => [
                 'remaining' => round((float) ($summaryRow->remaining ?? 0), 2),
                 'paid' => round((float) ($summaryRow->paid ?? 0), 2),
@@ -408,15 +455,13 @@ class PaymentWorkspaceController extends Controller
                 'counts' => $typeCounts,
             ],
             'payments' => ['data' => $pageRows, 'total' => $total, 'per_page' => $perPage, 'current_page' => $page],
-            'options' => $options,
-            'rules' => $rules->map(fn ($r) => $this->formatRule($r)),
-            'unallocated_lines' => Paymentable::whereIn('account_user_id', $accountUsers)->whereNull('payment_id')
-                ->whereNull('deleted_at')->with('compensationable.accountCompensation')->get()->map(fn ($line) => [
-                    'id' => $line->id, 'account_user_id' => $line->account_user_id, 'line_type' => $line->line_type ?: 'commission',
-                    'amount' => (float) $line->commission, 'created_at' => $line->created_at?->toISOString(),
-                    'title' => $line->compensationable?->accountCompensation?->title ?? class_basename($line->paymentable_type) . ' #' . $line->paymentable_id,
-                ]),
-        ]]);
+        ];
+
+        if ($includeMeta) {
+            $payload = array_merge($payload, $this->buildWorkspaceMeta($accountUsers));
+        }
+
+        return response()->json(['statut' => 1, 'data' => $payload]);
     }
 
     private function formatHistoricalExpense(Expense $expense): array
@@ -460,8 +505,16 @@ class PaymentWorkspaceController extends Controller
                 ]);
                 if ($data['include_salary']) $this->ledger->ensureSalaryLine($payment, (int) $userId, isset($data['salary_amount']) ? (float) $data['salary_amount'] : null);
                 if ($data['include_commissions']) {
+                    [$rangeStart, $rangeEnd] = DateRangeNormalizer::normalize(
+                        $data['date_debut'],
+                        $data['date_end'],
+                        'date_debut',
+                        'date_end',
+                    );
+                    $appTz = config('app.timezone');
                     $ids = Paymentable::where('account_user_id', $userId)->whereNull('payment_id')->whereNull('deleted_at')
-                        ->where('created_at', '>=', $data['date_debut'] . ' 00:00:00')->where('created_at', '<=', $data['date_end'] . ' 23:59:59')
+                        ->where('created_at', '>=', $rangeStart->setTimezone($appTz)->toDateTimeString())
+                        ->where('created_at', '<=', $rangeEnd->setTimezone($appTz)->toDateTimeString())
                         ->where(fn ($q) => $q->where('line_type', 'commission')->orWhereNull('line_type'))->lockForUpdate()->pluck('id')->all();
                     $this->ledger->attachLines($payment, $ids);
                 }

@@ -15,6 +15,8 @@ class Paymentable extends Model
         'paymentable_type',
         'payment_id',
         'amount',
+        'base_amount',
+        'is_manual_override',
         'commission',
         'compensationable_id',
         'created_at',
@@ -25,6 +27,8 @@ class Paymentable extends Model
 
     protected $casts = [
         'amount' => 'decimal:2',
+        'base_amount' => 'decimal:2',
+        'is_manual_override' => 'boolean',
         'commission' => 'decimal:2',
     ];
 

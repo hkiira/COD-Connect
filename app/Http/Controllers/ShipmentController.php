@@ -16,6 +16,7 @@ use App\Services\AfraShippingClient;
 use App\Services\AfraShippingService;
 use App\Support\DateRangeNormalizer;
 use App\Support\Orders\OrderStatus;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Validator;
 
@@ -49,6 +50,114 @@ class ShipmentController extends Controller
     }
 
     /**
+     * Batch-compute carrier tariff variance for formatted order arrays (zero N+1).
+     *
+     * @param \Illuminate\Support\Collection<int, array<string, mixed>> $orderRows
+     * @param \Illuminate\Support\Collection<int, Order> $orderModels
+     * @return \Illuminate\Support\Collection<int, array<string, mixed>>
+     */
+    private function attachTariffVariance($orderRows, $orderModels, int $accountId, int $carrierId)
+    {
+        if ($orderRows->isEmpty() || $orderModels->isEmpty()) {
+            return $orderRows;
+        }
+
+        $modelsById = $orderModels->keyBy('id');
+
+        $cityIds = $orderModels->pluck('city_id')->filter()->map(fn ($id) => (int) $id)->unique()->values()->all();
+        $carrierIds = $carrierId > 0
+            ? [$carrierId]
+            : $orderModels->map(fn ($o) => (int) ($o->pickup?->carrier_id ?? 0))->filter()->unique()->values()->all();
+
+        $cityTitles = $cityIds
+            ? DB::table('cities')->whereIn('id', $cityIds)->pluck('title', 'id')->all()
+            : [];
+
+        $accountCarrierIdsByCarrier = [];
+        $accountTariffs = [];
+        $defaultTariffs = [];
+
+        if ($carrierIds && $cityIds) {
+            $accountCarrierIdsByCarrier = DB::table('account_carrier')
+                ->where('account_id', $accountId)
+                ->whereIn('carrier_id', $carrierIds)
+                ->whereNull('deleted_at')
+                ->pluck('id', 'carrier_id')
+                ->all();
+
+            $acIds = array_values($accountCarrierIdsByCarrier);
+            if ($acIds) {
+                $accRows = DB::table('account_carrier_city')
+                    ->whereIn('account_carrier_id', $acIds)
+                    ->whereIn('city_id', $cityIds)
+                    ->orderBy('id')
+                    ->get();
+                foreach ($accRows as $row) {
+                    $accountTariffs[(int) $row->account_carrier_id . ':' . (int) $row->city_id] = $row;
+                }
+            }
+
+            $dcRows = DB::table('default_carriers')
+                ->whereIn('carrier_id', $carrierIds)
+                ->whereIn('city_id', $cityIds)
+                ->whereNull('deleted_at')
+                ->orderBy('id')
+                ->get();
+            foreach ($dcRows as $row) {
+                $defaultTariffs[(int) $row->carrier_id . ':' . (int) $row->city_id] = $row;
+            }
+        }
+
+        return $orderRows->map(function ($row) use ($modelsById, $carrierId, $cityTitles, $accountCarrierIdsByCarrier, $accountTariffs, $defaultTariffs) {
+            $order = $modelsById->get((int) ($row['id'] ?? 0));
+            if (!$order) {
+                return $row;
+            }
+
+            $orderCityId = $order->city_id !== null ? (int) $order->city_id : null;
+            $effectiveCarrierId = $carrierId > 0 ? $carrierId : (int) ($order->pickup?->carrier_id ?? 0);
+            $isReturn = (int) $order->order_status_id === OrderStatus::RETURNED;
+            $tariffField = $isReturn ? 'return' : 'price';
+
+            $expected = null;
+            $source = null;
+
+            if ($orderCityId && $effectiveCarrierId > 0) {
+                $acId = $accountCarrierIdsByCarrier[$effectiveCarrierId] ?? null;
+                $accRow = $acId ? ($accountTariffs[(int) $acId . ':' . $orderCityId] ?? null) : null;
+                if ($accRow && $accRow->{$tariffField} !== null) {
+                    $expected = round((float) $accRow->{$tariffField}, 2);
+                    $source = 'account';
+                } else {
+                    $dcRow = $defaultTariffs[$effectiveCarrierId . ':' . $orderCityId] ?? null;
+                    if ($dcRow && $dcRow->{$tariffField} !== null) {
+                        $expected = round((float) $dcRow->{$tariffField}, 2);
+                        $source = 'default';
+                    }
+                }
+            }
+
+            $billed = (float) ($order->real_carrier_price ?? $order->carrier_price ?? 0);
+            if ($expected === null) {
+                $variance = null;
+                $status = 'no_tariff';
+            } else {
+                $variance = round($billed - $expected, 2);
+                $status = abs($variance) < 0.5 ? 'ok' : ($variance >= 0.5 ? 'over' : 'under');
+            }
+
+            $row['expected_tariff'] = $expected;
+            $row['tariff_variance'] = $variance;
+            $row['tariff_status'] = $status;
+            $row['tariff_source'] = $source;
+            $row['city_id'] = $orderCityId;
+            $row['city_title'] = $orderCityId ? ($cityTitles[$orderCityId] ?? null) : null;
+
+            return $row;
+        });
+    }
+
+    /**
      * Compute consistent shipment cash_received vs net_paid vs remaining_balance over active Shipment transactions.
      *
      * @return array{
@@ -58,6 +167,8 @@ class ShipmentController extends Controller
      *     non_fee_outflows: float,
      *     cash_received: float,
      *     net_paid: float,
+     *     adjustment_amount: float,
+     *     adjustment_reason: string|null,
      *     orders_net_expected: float,
      *     remaining_balance: float
      * }
@@ -91,7 +202,8 @@ class ShipmentController extends Controller
         $nonFeeOutflows = max(0.0, $allOutflows - $carrierFeeOutflows);
         $cashReceived = round($inflows - $nonFeeOutflows, 2);
         $netPaid = round($inflows - $allOutflows, 2);
-        $ordersNetExpected = round($ordersGross - $ordersDiscount - $ordersShipping, 2);
+        $adjustmentAmount = round((float) ($shipment->adjustment_amount ?? 0), 2);
+        $ordersNetExpected = round($ordersGross - $ordersDiscount - $ordersShipping + $adjustmentAmount, 2);
         $remainingBalance = round($ordersNetExpected - $cashReceived, 2);
 
         return [
@@ -101,6 +213,8 @@ class ShipmentController extends Controller
             'non_fee_outflows' => round($nonFeeOutflows, 2),
             'cash_received' => $cashReceived,
             'net_paid' => $netPaid,
+            'adjustment_amount' => $adjustmentAmount,
+            'adjustment_reason' => $shipment->adjustment_reason,
             'orders_net_expected' => $ordersNetExpected,
             'remaining_balance' => $remainingBalance,
         ];
@@ -206,6 +320,8 @@ class ShipmentController extends Controller
                 'count' => $orders->count(),
                 'total' => $orderTotals['gross'],
                 'shipping' => $orderTotals['shipping'],
+                'adjustment_amount' => $summary['adjustment_amount'],
+                'adjustment_reason' => $summary['adjustment_reason'],
                 'paid' => $summary['cash_received'],
                 'net_paid' => $summary['net_paid'],
                 'remaining_balance' => $summary['remaining_balance'],
@@ -362,6 +478,12 @@ class ShipmentController extends Controller
                 $orderData['source'] = optional(optional($data->brandSource)->source)->only('id', 'title', 'images');
                 return $orderData;
             });
+            $orderDatas = $this->attachTariffVariance(
+                $orderDatas,
+                $orders,
+                (int) getAccountUser()->account_id,
+                isset($requestOrders['carrier']) ? (int) $requestOrders['carrier'] : 0
+            );
             $inactiveOrders = [
                 'statut' => 1,
                 'data' => $orderDatas,
@@ -491,6 +613,8 @@ class ShipmentController extends Controller
                     }
                 },
             ],
+            '*.adjustment_amount' => 'nullable|numeric|min:-999999.99|max:999999.99',
+            '*.adjustment_reason' => 'nullable|string|max:255',
             '*.orders.*.id' => [
                 'required',
                 'int',
@@ -508,6 +632,18 @@ class ShipmentController extends Controller
                 },*/
             ],
         ]);
+        $storeItems = $requests->except('_method');
+        $validator->after(function ($v) use ($storeItems) {
+            foreach ($storeItems as $index => $item) {
+                if (!is_array($item)) {
+                    continue;
+                }
+                $adj = (float) ($item['adjustment_amount'] ?? 0);
+                if (abs($adj) > 0 && trim((string) ($item['adjustment_reason'] ?? '')) === '') {
+                    $v->errors()->add("{$index}.adjustment_reason", 'An adjustment reason is required when adjustment_amount is non-zero.');
+                }
+            }
+        });
         if ($validator->fails()) {
             return response()->json([
                 'statut' => 0,
@@ -518,8 +654,12 @@ class ShipmentController extends Controller
                 $request["account_user_id"] = getAccountUser()->id;
                 $account_id = getAccountUser()->account_id;
                 $request['code'] = DefaultCodeController::getAccountCode('Shipment', $account_id);
-                $shipment_only = collect($request)->only('code', 'title', 'warehouse_id', 'comment', 'document_path', 'carrier_id', 'statut', 'account_user_id', 'shipment_type_id', 'created_at', 'updated_at');
-                $shipment = Shipment::create($shipment_only->all());
+                $shipment_only = collect($request)->only('code', 'title', 'warehouse_id', 'comment', 'adjustment_amount', 'adjustment_reason', 'document_path', 'carrier_id', 'statut', 'account_user_id', 'shipment_type_id', 'created_at', 'updated_at')->all();
+                $shipment_only['adjustment_amount'] = round((float) ($shipment_only['adjustment_amount'] ?? 0), 2);
+                $shipment_only['adjustment_reason'] = abs($shipment_only['adjustment_amount']) > 0
+                    ? trim((string) ($shipment_only['adjustment_reason'] ?? ''))
+                    : null;
+                $shipment = Shipment::create($shipment_only);
                 $shipmentType = ShipmentType::find($request['shipment_type_id']);
                 $shipmentChild = Shipment::create([
                     'code' => $shipment->code . $shipmentType->code,
@@ -590,8 +730,8 @@ class ShipmentController extends Controller
                 'data' => 'not exist'
             ], 404);
         if (isset($request['shipmentInfo'])) {
-            $shipment['orders'] = $shipment->childShipments->flatMap(function ($childShipment) {
-                return $childShipment->orders->map(function ($order) {
+            $shipmentOrderModels = $shipment->childShipments->flatMap(fn ($childShipment) => $childShipment->orders);
+            $formattedShipmentOrders = $shipmentOrderModels->map(function ($order) {
                     $orderData = $order->only('id', 'code', 'pickup_id', 'comment', 'order_id', 'created_at');
                     $orderData['user'] = $order->userCreated->map(function ($user) {
                     return [
@@ -645,7 +785,12 @@ class ShipmentController extends Controller
                 $orderData['source'] = $order->brandSource->source->only('id', 'title', 'images');
                 return $orderData;
             });
-            });
+            $shipment['orders'] = $this->attachTariffVariance(
+                $formattedShipmentOrders,
+                $shipmentOrderModels,
+                (int) getAccountUser()->account_id,
+                (int) ($shipment->carrier_id ?? 0)
+            );
             $data["shipmentInfo"]['data']  = $shipment;
         }
         // Add transaction.active to response if present in request
@@ -710,6 +855,8 @@ class ShipmentController extends Controller
                     'net_paid' => $summary['net_paid'],
                     'cash_received' => $summary['cash_received'],
                     'withdrawals_total' => $summary['withdrawals_total'],
+                    'adjustment_amount' => $summary['adjustment_amount'],
+                    'adjustment_reason' => $summary['adjustment_reason'],
                     'orders_net_expected' => $summary['orders_net_expected'],
                     'remaining_balance' => $summary['remaining_balance'],
                 ],
@@ -835,6 +982,12 @@ class ShipmentController extends Controller
                 $orderData['source'] = $data->brandSource->source->only('id', 'title', 'images');
                 return $orderData;
             });
+            $orderDatas = $this->attachTariffVariance(
+                $orderDatas,
+                $orders,
+                (int) getAccountUser()->account_id,
+                (int) ($shipment->carrier_id ?? 0)
+            );
 
             $ordersAll = [
                 'statut' => 1,
@@ -965,6 +1118,12 @@ class ShipmentController extends Controller
                 $orderData['source'] = $data->brandSource->source->only('id', 'title', 'images');
                 return $orderData;
             });
+            $orderDatas = $this->attachTariffVariance(
+                $orderDatas,
+                $orders,
+                (int) getAccountUser()->account_id,
+                (int) ($shipment->carrier_id ?? 0)
+            );
             $data['orders']['active'] =  [
                 'statut' => 1,
                 'data' => $orderDatas,
@@ -1101,6 +1260,12 @@ class ShipmentController extends Controller
                 $orderData['source'] = $data->brandSource->source->only('id', 'title', 'images');
                 return $orderData;
             });
+            $orderDatas = $this->attachTariffVariance(
+                $orderDatas,
+                $orders,
+                (int) getAccountUser()->account_id,
+                (int) ($requestOrders['carrier'] ?? $shipment->carrier_id ?? 0)
+            );
             $data['orders']['inactive'] =  [
                 'statut' => 1,
                 'data' => $orderDatas,
@@ -1153,6 +1318,8 @@ class ShipmentController extends Controller
                     }
                 },
             ],
+            '*.adjustment_amount' => 'nullable|numeric|min:-999999.99|max:999999.99',
+            '*.adjustment_reason' => 'nullable|string|max:255',
             '*.ordersToActive.*' => [
                 /*function ($attribute, $value, $fail) use ($requests) {
                     $index = str_replace(['*', '.orders'], '-', $attribute);
@@ -1214,6 +1381,18 @@ class ShipmentController extends Controller
                 },
             ],
         ]);
+        $updateItems = $requests->except('_method');
+        $validator->after(function ($v) use ($updateItems) {
+            foreach ($updateItems as $index => $item) {
+                if (!is_array($item) || !array_key_exists('adjustment_amount', $item)) {
+                    continue;
+                }
+                $adj = (float) ($item['adjustment_amount'] ?? 0);
+                if (abs($adj) > 0 && trim((string) ($item['adjustment_reason'] ?? '')) === '') {
+                    $v->errors()->add("{$index}.adjustment_reason", 'An adjustment reason is required when adjustment_amount is non-zero.');
+                }
+            }
+        });
         if ($validator->fails()) {
             return response()->json([
                 'statut' => 0,
@@ -1222,9 +1401,17 @@ class ShipmentController extends Controller
         };
 
         $shipments = collect($requests->except('_method'))->map(function ($request) {
-            $shipment_only = collect($request)->only('warehouse_id', 'carrier_id', 'title', 'comment', 'statut');
+            $shipment_only = collect($request)->only('warehouse_id', 'carrier_id', 'title', 'comment', 'adjustment_amount', 'adjustment_reason', 'statut')->all();
+            if (array_key_exists('adjustment_amount', $shipment_only)) {
+                $shipment_only['adjustment_amount'] = round((float) ($shipment_only['adjustment_amount'] ?? 0), 2);
+                if (abs($shipment_only['adjustment_amount']) > 0) {
+                    $shipment_only['adjustment_reason'] = trim((string) ($shipment_only['adjustment_reason'] ?? ''));
+                } else {
+                    $shipment_only['adjustment_reason'] = null;
+                }
+            }
             $shipment = $this->accountShipmentsQuery()->findOrFail($request['id']);
-            $shipment->update($shipment_only->all());
+            $shipment->update($shipment_only);
             $shipmentChild = $shipment->childShipments->first();
 
             // --- Handle type 1 (delivery) shipment order changes ---
@@ -1393,7 +1580,7 @@ class ShipmentController extends Controller
         return response()->json([
             'statut' => 1,
             'data' => [
-                'shipment' => $shipment->only('id', 'code', 'title', 'created_at', 'statut'),
+                'shipment' => $shipment->only('id', 'code', 'title', 'created_at', 'statut', 'adjustment_amount', 'adjustment_reason'),
                 'carrier' => $shipment->carrier,
                 'orders' => $ordersData,
                 'transactions' => $transactionsData,
@@ -1401,6 +1588,8 @@ class ShipmentController extends Controller
                     'orders_gross_total' => $orderTotals['gross'],
                     'orders_discount_total' => $orderTotals['discount'],
                     'orders_shipping_total' => $orderTotals['shipping'],
+                    'adjustment_amount' => $summary['adjustment_amount'],
+                    'adjustment_reason' => $summary['adjustment_reason'],
                     'orders_net_total' => $summary['orders_net_expected'],
                     'cash_received' => $summary['cash_received'],
                     'net_paid' => $summary['net_paid'],
@@ -1501,6 +1690,12 @@ class ShipmentController extends Controller
                 . '</tr>';
         }
 
+        $adjustmentRow = $summary['adjustment_amount'] != 0.0
+            ? '<p><strong>Adjustment:</strong> ' . number_format((float) $summary['adjustment_amount'], 2, '.', ' ')
+                . ($summary['adjustment_reason'] ? ' (' . htmlspecialchars((string) $summary['adjustment_reason']) . ')' : '')
+                . '</p>'
+            : '';
+
         $html = '
             <h2>Shipment Print</h2>
             <p><strong>Code:</strong> ' . $shipmentCode . '</p>
@@ -1537,6 +1732,7 @@ class ShipmentController extends Controller
             </table>
 
             <h3 style="margin-top:16px;">Totals</h3>
+            ' . $adjustmentRow . '
             <p><strong>Orders Net Total:</strong> ' . number_format((float) $ordersNetTotal, 2, '.', ' ') . '</p>
             <p><strong>Transactions Impact:</strong> ' . number_format((float) $transactionsImpact, 2, '.', ' ') . '</p>
             <p><strong>Total Amount:</strong> ' . number_format((float) $totalAmount, 2, '.', ' ') . '</p>

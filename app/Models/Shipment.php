@@ -14,6 +14,8 @@ class Shipment extends Model
         'shipment_id',
         'title',
         'comment',
+        'adjustment_amount',
+        'adjustment_reason',
         'document_path',
         'warehouse_id',
         'shipment_type_id',
@@ -25,6 +27,9 @@ class Shipment extends Model
         'statut',
         'created_at',
         'updated_at',
+    ];
+    protected $casts = [
+        'adjustment_amount' => 'decimal:2',
     ];
     public function parentShipment()
     {

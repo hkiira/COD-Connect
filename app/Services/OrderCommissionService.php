@@ -81,12 +81,95 @@ class OrderCommissionService
         $hash = hash('sha256', json_encode([$this->ledger->accountId(), $normalised, array_map(fn ($row) => [
             $row['id'], $row['source_type'], $row['source_id'], $row['eligible_at'], $row['confirmation_source'], $row['confirmation_id'],
         ], $orders)]));
+        $clawbacks = $this->clawbacks((int) $criteria['agent_id'], false);
         return [
             'criteria' => $normalised, 'timezone' => $timezone, 'count' => count($orders),
             'rate' => (float) $rate, 'total' => count($orders) * (int) round((float) $rate * 100) / 100,
             'excluded_count' => count($excluded), 'orders' => $orders, 'excluded_orders' => $excluded, 'preview_hash' => $hash,
+            'clawbacks' => $clawbacks,
+            'clawback_count' => count($clawbacks),
+            'clawback_total' => round(array_sum(array_column($clawbacks, 'amount')), 2),
             'diagnostics' => $lock ? null : $this->diagnostics($criteria, $orders, $excluded, $byAgent, $missingConfirmation),
         ];
+    }
+
+    /** Previously remunerated commission lines for orders that are now returned or cancelled and not yet clawed back. */
+    public function clawbacks(int $agentId, bool $lock = false): array
+    {
+        $accountId = $this->ledger->accountId();
+
+        $query = DB::table('paymentables as line')
+            ->join('payments as p', 'p.id', '=', 'line.payment_id')
+            ->join('account_user as owner', 'owner.id', '=', 'p.account_user_id')
+            ->leftJoin('account_user_order_status as s', fn (JoinClause $join) => $join
+                ->on('s.id', '=', 'line.paymentable_id')
+                ->where('line.paymentable_type', AccountUserOrderStatus::class))
+            ->leftJoin('order_comment as c', fn (JoinClause $join) => $join
+                ->on('c.id', '=', 'line.paymentable_id')
+                ->where('line.paymentable_type', OrderComment::class))
+            ->join('orders as o', fn (JoinClause $join) => $join
+                ->on('o.id', '=', DB::raw('COALESCE(s.order_id, c.order_id, line.paymentable_id)')))
+            ->leftJoin('order_statuses as st', 'st.id', '=', 'o.order_status_id')
+            ->where('owner.account_id', $accountId)
+            ->where('o.account_id', $accountId)
+            ->whereNull('o.deleted_at')
+            ->whereNull('p.payment_id')
+            ->whereNull('p.deleted_at')
+            ->whereNull('line.deleted_at')
+            ->where('line.account_user_id', $agentId)
+            ->where(fn ($q) => $q->whereNull('p.statut')->orWhere('p.statut', '!=', PaymentLedgerService::STATUS_CANCELLED))
+            ->where(fn ($q) => $q->where('line.line_type', 'commission')->orWhereNull('line.line_type'))
+            ->whereIn('line.paymentable_type', [Order::class, OrderComment::class, AccountUserOrderStatus::class])
+            ->whereIn('o.order_status_id', [S::RETURNED, S::CANCELLED])
+            ->where('line.commission', '>', 0)
+            ->whereNotExists(function ($sub) use ($accountId, $agentId) {
+                $sub->select(DB::raw(1))
+                    ->from('paymentables as ded')
+                    ->join('payments as dp', 'dp.id', '=', 'ded.payment_id')
+                    ->join('account_user as downer', 'downer.id', '=', 'dp.account_user_id')
+                    ->where('downer.account_id', $accountId)
+                    ->whereNull('dp.payment_id')
+                    ->whereNull('dp.deleted_at')
+                    ->whereNull('ded.deleted_at')
+                    ->where(fn ($q) => $q->whereNull('dp.statut')->orWhere('dp.statut', '!=', PaymentLedgerService::STATUS_CANCELLED))
+                    ->where('ded.line_type', 'deduction')
+                    ->where('ded.paymentable_type', Order::class)
+                    ->whereColumn('ded.paymentable_id', 'o.id')
+                    ->where('ded.account_user_id', $agentId);
+            })
+            ->orderBy('o.id')
+            ->orderByDesc('line.id')
+            ->select([
+                'o.id as order_id',
+                'o.code',
+                'o.order_status_id as status',
+                'st.title as status_title',
+                'p.id as original_payment_id',
+                'p.code as original_payment_code',
+                'p.statut as original_payment_statut',
+                'line.id as original_line_id',
+                'line.commission as amount',
+            ]);
+
+        if ($lock) {
+            $query->lockForUpdate();
+        }
+
+        return $query->get()
+            ->unique('order_id')
+            ->map(fn ($row) => [
+                'order_id' => (int) $row->order_id,
+                'code' => $row->code,
+                'status' => (int) $row->status,
+                'status_title' => $row->status_title,
+                'original_payment_id' => (int) $row->original_payment_id,
+                'original_payment_code' => $row->original_payment_code,
+                'original_payment_statut' => (int) $row->original_payment_statut,
+                'original_line_id' => (int) $row->original_line_id,
+                'amount' => round((float) $row->amount, 2),
+            ])
+            ->values()
+            ->all();
     }
 
     /** Paginated historical orders of this exact confirmation account, including non-payable orders. */
@@ -170,6 +253,23 @@ class OrderCommissionService
             }
             if (!$preview['count']) throw ValidationException::withMessages(['orders' => 'Aucune commande éligible non rémunérée sur cette période.']);
 
+            $requestedClawbackIds = array_values(array_map('intval', $data['clawback_order_ids'] ?? []));
+            $selectedClawbacks = [];
+            if ($requestedClawbackIds !== []) {
+                if (count($requestedClawbackIds) !== count(array_unique($requestedClawbackIds))) {
+                    throw ValidationException::withMessages(['clawback_order_ids' => 'Doublon détecté dans les régularisations sélectionnées.']);
+                }
+                $availableClawbacks = collect($this->clawbacks((int) $data['agent_id'], true))->keyBy('order_id');
+                foreach ($requestedClawbackIds as $cbOrderId) {
+                    if (!$availableClawbacks->has($cbOrderId)) {
+                        throw ValidationException::withMessages([
+                            'clawback_order_ids' => "La commande #{$cbOrderId} n'est pas éligible à une régularisation (déjà régularisée ou statut invalide).",
+                        ]);
+                    }
+                    $selectedClawbacks[] = $availableClawbacks->get($cbOrderId);
+                }
+            }
+
             $payment = $this->ledger->createDocument([
                 'payment_type' => 'payroll', 'payee_type' => AccountUser::class, 'payee_id' => $data['agent_id'],
                 'date_debut' => $data['date_debut'], 'date_end' => $data['date_end'], 'batch_code' => $data['reference'],
@@ -182,7 +282,22 @@ class OrderCommissionService
                     'amount' => $preview['rate'], 'line_amount' => $preview['rate'],
                 ]);
             }
+            foreach ($selectedClawbacks as $cb) {
+                $this->ledger->addLine($payment, [
+                    'line_type' => 'deduction',
+                    'paymentable_type' => Order::class,
+                    'paymentable_id' => $cb['order_id'],
+                    'account_user_id' => $data['agent_id'],
+                    'amount' => $cb['amount'],
+                    'line_amount' => -$cb['amount'],
+                ]);
+            }
             $payment = $this->ledger->calculate($payment->fresh());
+            if ($this->ledger->totalAmount($payment->fresh()) <= 0) {
+                throw ValidationException::withMessages([
+                    'clawback_order_ids' => 'Le montant net après régularisation doit être strictement positif.',
+                ]);
+            }
             // Compact calculation snapshot fits the existing varchar(255).
             $this->ledger->appendAudit($payment, 'calculated', json_encode([
                 'kind' => 'order_commission', 'agent' => (int) $data['agent_id'], 'basis' => $data['basis'],

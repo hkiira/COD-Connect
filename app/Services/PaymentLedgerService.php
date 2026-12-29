@@ -184,6 +184,13 @@ class PaymentLedgerService
             $lineAmount *= -1;
         }
 
+        $isManualOverride = array_key_exists('is_manual_override', $line)
+            ? (bool) $line['is_manual_override']
+            : ($lineType === 'salary' && empty($line['compensationable_id']));
+        $baseAmount = array_key_exists('base_amount', $line) && $line['base_amount'] !== null
+            ? $this->decimal($line['base_amount'])
+            : ($lineType === 'salary' && $amount > 0 ? $amount : null);
+
         $this->assertAccountUserId((int) ($line['account_user_id'] ?? $payment->account_user_id));
         return Paymentable::create([
             'account_user_id' => (int) ($line['account_user_id'] ?? $payment->account_user_id),
@@ -191,6 +198,8 @@ class PaymentLedgerService
             'paymentable_type' => $sourceType,
             'payment_id' => $payment->id,
             'amount' => $amount,
+            'base_amount' => $baseAmount,
+            'is_manual_override' => $isManualOverride,
             'commission' => $lineAmount,
             'compensationable_id' => $line['compensationable_id'] ?? null,
             'statut' => (int) ($line['statut'] ?? 1),
@@ -236,6 +245,8 @@ class PaymentLedgerService
             'account_user_id' => $accountUserId,
             'compensationable_id' => $amount === null ? $compensationable?->id : null,
             'amount' => $lineAmount,
+            'base_amount' => $lineAmount,
+            'is_manual_override' => $amount !== null,
             'line_amount' => $lineAmount,
         ]);
     }
@@ -291,22 +302,106 @@ class PaymentLedgerService
 
         return DB::transaction(function () use ($payment) {
             $payment->load(['paymentables.compensationable.accountCompensation.compensation.compensationType', 'paymentables.compensationable.accountCompensation.defaultCompensations.comparisonOperator']);
-            $groupCounts = $payment->paymentables->groupBy('compensationable_id')->map->count();
+
+            $beneficiaryId = ($payment->payee_type === AccountUser::class && $payment->payee_id)
+                ? (int) $payment->payee_id
+                : (int) $payment->account_user_id;
+
+            $commissionCompIds = $payment->paymentables
+                ->filter(fn (Paymentable $line) => ($line->line_type ?: $this->inferLineTypeFromPaymentable($line)) === 'commission' && $line->compensationable_id)
+                ->pluck('compensationable_id')
+                ->unique()
+                ->values()
+                ->all();
+
+            $periodGroupCounts = [];
+            if ($commissionCompIds !== []) {
+                $periodStart = Carbon::parse($payment->date_debut)->toDateString();
+                $periodEnd = Carbon::parse($payment->date_end)->toDateString();
+
+                $periodGroupCounts = DB::table('paymentables as pl')
+                    ->join('payments as p', 'p.id', '=', 'pl.payment_id')
+                    ->whereIn('pl.compensationable_id', $commissionCompIds)
+                    ->whereNull('pl.deleted_at')
+                    ->where(fn ($q) => $q->where('pl.line_type', 'commission')->orWhereNull('pl.line_type'))
+                    ->whereNull('p.payment_id')
+                    ->whereNull('p.deleted_at')
+                    ->where(fn ($q) => $q->whereNull('p.statut')->orWhere('p.statut', '!=', self::STATUS_CANCELLED))
+                    ->where(function ($q) use ($beneficiaryId) {
+                        $q->where(fn ($sub) => $sub->where('p.payee_type', AccountUser::class)->where('p.payee_id', $beneficiaryId))
+                            ->orWhere(fn ($sub) => $sub->whereNull('p.payee_id')->where('p.account_user_id', $beneficiaryId));
+                    })
+                    ->where(function ($q) use ($payment, $periodStart, $periodEnd) {
+                        $q->where('p.id', $payment->id)
+                            ->orWhere(fn ($ov) => $ov->whereDate('p.date_debut', '<=', $periodEnd)->whereDate('p.date_end', '>=', $periodStart));
+                    })
+                    ->groupBy('pl.compensationable_id')
+                    ->selectRaw('pl.compensationable_id, COUNT(DISTINCT pl.id) as cnt')
+                    ->pluck('cnt', 'compensationable_id')
+                    ->all();
+            }
+
+            $accountUsersCache = [];
 
             foreach ($payment->paymentables as $line) {
                 $type = $line->line_type ?: $this->inferLineTypeFromPaymentable($line);
                 $amount = $this->decimal($line->amount);
                 $lineAmount = $this->decimal($line->commission);
                 $compensationable = $line->compensationable;
+                $updates = [
+                    'line_type' => $type,
+                ];
 
                 if ($type === 'salary') {
-                    $baseSalary = $this->decimal($compensationable?->amount);
-                    $lineAmount = $lineAmount != 0.0 ? $lineAmount : ($baseSalary ?: $amount);
-                    if ($baseSalary > 0 && abs($lineAmount - $baseSalary) < 0.01) {
-                        $lineAmount = $this->prorateSalary($baseSalary, $payment->date_debut, $payment->date_end);
+                    if (!(bool) $line->is_manual_override) {
+                        $baseSalary = $this->decimal($line->base_amount) > 0
+                            ? $this->decimal($line->base_amount)
+                            : ($this->decimal($compensationable?->amount) > 0
+                                ? $this->decimal($compensationable?->amount)
+                                : ($lineAmount != 0.0 ? $lineAmount : $amount));
+
+                        if ($line->base_amount === null && $baseSalary > 0) {
+                            $updates['base_amount'] = $baseSalary;
+                        }
+
+                        $salaryBeneficiaryId = ($payment->payee_type === AccountUser::class && $payment->payee_id)
+                            ? (int) $payment->payee_id
+                            : (int) $line->account_user_id;
+
+                        if (!array_key_exists($salaryBeneficiaryId, $accountUsersCache)) {
+                            $accountUsersCache[$salaryBeneficiaryId] = AccountUser::find($salaryBeneficiaryId);
+                        }
+                        $salaryUser = $accountUsersCache[$salaryBeneficiaryId];
+
+                        $effectiveStart = Carbon::parse($payment->date_debut)->startOfDay();
+                        $effectiveEnd = Carbon::parse($payment->date_end)->startOfDay();
+
+                        if ($salaryUser?->hired_at) {
+                            $hiredAt = Carbon::parse($salaryUser->hired_at)->startOfDay();
+                            if ($hiredAt->gt($effectiveStart)) {
+                                $effectiveStart = $hiredAt;
+                            }
+                        }
+                        if ($salaryUser?->terminated_at) {
+                            $terminatedAt = Carbon::parse($salaryUser->terminated_at)->startOfDay();
+                            if ($terminatedAt->lt($effectiveEnd)) {
+                                $effectiveEnd = $terminatedAt;
+                            }
+                        }
+
+                        if ($effectiveStart->gt($effectiveEnd)) {
+                            $lineAmount = 0.00;
+                        } else {
+                            $lineAmount = $baseSalary > 0
+                                ? $this->prorateSalary($baseSalary, $effectiveStart, $effectiveEnd)
+                                : 0.00;
+                        }
                     }
                 } elseif ($type === 'commission') {
-                    $ruleAmount = $this->commissionFromRule($compensationable, (int) ($groupCounts[$line->compensationable_id] ?? 1));
+                    $tierCount = $line->compensationable_id
+                        ? (int) ($periodGroupCounts[$line->compensationable_id] ?? 1)
+                        : 1;
+                    $ruleAmount = $this->commissionFromRule($compensationable, $tierCount);
                     if ($ruleAmount !== null) {
                         $lineAmount = $ruleAmount;
                     }
@@ -316,10 +411,8 @@ class PaymentLedgerService
                     $lineAmount = $amount;
                 }
 
-                $line->update([
-                    'line_type' => $type,
-                    'commission' => $lineAmount,
-                ]);
+                $updates['commission'] = $lineAmount;
+                $line->update($updates);
             }
 
             $payment->update([
@@ -851,14 +944,40 @@ class PaymentLedgerService
             return $this->decimal($compensationable->commission) ?: null;
         }
 
-        foreach ($rules->sortBy('amount') as $rule) {
+        $exactRules = $rules->filter(fn ($rule) => in_array($rule->comparisonOperator?->symbol, ['=', '=='], true));
+        foreach ($exactRules as $rule) {
+            if ($this->compareValues($sourceCount, $rule->comparisonOperator->symbol, $this->decimal($rule->amount))) {
+                return $this->decimal($rule->commission);
+            }
+        }
+
+        $greaterRules = $rules
+            ->filter(fn ($rule) => in_array($rule->comparisonOperator?->symbol, ['>', '>='], true))
+            ->sortByDesc(fn ($rule) => $this->decimal($rule->amount));
+        foreach ($greaterRules as $rule) {
+            if ($this->compareValues($sourceCount, $rule->comparisonOperator->symbol, $this->decimal($rule->amount))) {
+                return $this->decimal($rule->commission);
+            }
+        }
+
+        $lessRules = $rules
+            ->filter(fn ($rule) => in_array($rule->comparisonOperator?->symbol, ['<', '<='], true))
+            ->sortBy(fn ($rule) => $this->decimal($rule->amount));
+        foreach ($lessRules as $rule) {
+            if ($this->compareValues($sourceCount, $rule->comparisonOperator->symbol, $this->decimal($rule->amount))) {
+                return $this->decimal($rule->commission);
+            }
+        }
+
+        $otherRules = $rules->filter(fn ($rule) => !in_array($rule->comparisonOperator?->symbol, ['=', '==', '>', '>=', '<', '<='], true));
+        foreach ($otherRules as $rule) {
             $operator = $rule->comparisonOperator?->symbol;
             if (!$operator || $this->compareValues($sourceCount, $operator, $this->decimal($rule->amount))) {
                 return $this->decimal($rule->commission);
             }
         }
 
-        return $this->decimal($rules->last()->commission);
+        return $this->decimal($compensationable->commission) ?: null;
     }
 
     protected function compareValues(float|int $left, string $operator, float|int $right): bool
@@ -883,7 +1002,7 @@ class PaymentLedgerService
         $startDate = Carbon::parse($start)->startOfDay();
         $endDate = Carbon::parse($end)->startOfDay();
         if ($endDate->lt($startDate)) {
-            return round($monthlySalary, 2);
+            return 0.00;
         }
 
         $total = 0.0;
@@ -894,7 +1013,7 @@ class PaymentLedgerService
             $activeStart = $startDate->greaterThan($monthStart) ? $startDate : $monthStart;
             $activeEnd = $endDate->lessThan($monthEnd) ? $endDate : $monthEnd;
             if ($activeEnd->gte($activeStart)) {
-                $days = $activeStart->diffInDays($activeEnd) + 1;
+                $days = max(0, $activeStart->diffInDays($activeEnd) + 1);
                 $total += $monthlySalary * ($days / $month->daysInMonth);
             }
             $month->addMonth()->startOfMonth();

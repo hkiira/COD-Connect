@@ -155,6 +155,8 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
     Route::get('pickups/print/{id}', [PickupController::class, 'generatePdf']);
 
     Route::get('expenses/export', [ExpenseController::class, 'export']);
+    Route::get('expenses/{id}/receipt', [ExpenseController::class, 'downloadReceipt']);
+    Route::post('expenses/{id}/receipt', [ExpenseController::class, 'uploadReceipt']);
     Route::resource('expenses', ExpenseController::class);
     Route::resource('expense_types', ExpenseTypeController::class);
     Route::resource('exitslips', ExitslipController::class);
@@ -352,6 +354,7 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
     Route::resource('shipment_types', ShipmentTypeController::class);
     Route::resource('transaction_types', TransactionTypeController::class);
     Route::get('payments/workspace/export', [\App\Http\Controllers\PaymentWorkspaceController::class, 'export']);
+    Route::get('payments/workspace/meta', [\App\Http\Controllers\PaymentWorkspaceController::class, 'meta']);
     Route::get('payments/workspace', [\App\Http\Controllers\PaymentWorkspaceController::class, 'index']);
     Route::post('payments/workspace/prepare', [\App\Http\Controllers\PaymentWorkspaceController::class, 'prepare']);
     Route::post('payments/workspace/order-commissions/preview', [\App\Http\Controllers\PaymentWorkspaceController::class, 'previewOrderCommission']);
@@ -491,6 +494,7 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
     // POST endpoint to submit the review form
     Route::post('/orders/{order}/reviews', [ReviewController::class, 'store']);
     Route::apiResource('review-questions', ReviewQuestionController::class);
+    Route::get('/analytics/export', [AnalyticsController::class, 'export']);
     Route::get('/analytics/kpi', [AnalyticsController::class, 'kpi']);
     Route::get('/analytics/sales-vs-refusals', [AnalyticsController::class, 'salesVsRefusals']);
     Route::get('/analytics/size-matrix', [AnalyticsController::class, 'sizeMatrix']);
@@ -534,5 +538,3 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
 // Route::post('old_sys', [OldSysController::class, 'index']);
 // Route::post('import', [ImportController::class, 'import']);
 // Route::post('importInventories', [ImportController::class, 'importInventories']);
-Route::prefix('analytics')->middleware('auth:sanctum')->group(function () {
-});

@@ -14,6 +14,7 @@ use App\Support\DateRangeNormalizer;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
 use Symfony\Component\HttpFoundation\StreamedResponse;
@@ -236,22 +237,11 @@ class ExpenseController extends Controller
     public function update(Request $request, $id)
     {
         try {
-            $expense = $this->findExpense($id);
-            $posted = Transaction::where('transaction_type', Expense::class)
-                ->where('transaction_id', $expense->id)
-                ->where('statut', 1)
-                ->exists();
-
-            if ($posted) {
-                throw ValidationException::withMessages([
-                    'expense' => 'A paid expense is immutable; use a payment adjustment or reversal.',
-                ]);
-            }
-
             $item = $this->items($request)[0] ?? [];
             $validator = Validator::make($item, [
                 'amount' => 'nullable|numeric|min:0',
                 'date' => 'nullable|date',
+                'description' => 'nullable|string',
                 'statut' => 'nullable|integer',
                 'expense_type_id' => [
                     'nullable',
@@ -267,36 +257,94 @@ class ExpenseController extends Controller
                 return response()->json(['statut' => 0, 'data' => $validator->errors()], 422);
             }
 
-            $expense->update(array_filter([
-                'amount' => $item['amount'] ?? null,
-                'date' => $item['date'] ?? null,
-                'description' => $item['description'] ?? null,
-                'expense_type_id' => $item['expense_type_id'] ?? null,
-                'statut' => $item['statut'] ?? null,
-            ], static fn ($value) => $value !== null));
+            $expense = DB::transaction(function () use ($id, $item) {
+                $expense = $this->findExpense($id);
+                $posted = Transaction::where('transaction_type', Expense::class)
+                    ->where('transaction_id', $expense->id)
+                    ->where('statut', 1)
+                    ->exists();
 
-            $line = Paymentable::where('paymentable_type', Expense::class)
-                ->where('paymentable_id', $expense->id)
-                ->whereHas('payment', fn ($query) => $query->whereNull('payment_id'))
-                ->first();
-            if ($line) {
-                $line->update([
-                    'amount' => $expense->amount,
-                    'commission' => $expense->amount,
-                    'line_type' => 'expense',
-                ]);
-            }
+                if ($posted) {
+                    throw ValidationException::withMessages([
+                        'expense' => 'A paid expense is immutable; use a payment adjustment or reversal.',
+                    ]);
+                }
 
-            return response()->json(['statut' => 1, 'data' => $this->format($expense->fresh())]);
+                $lines = Paymentable::where('paymentable_type', Expense::class)
+                    ->where('paymentable_id', $expense->id)
+                    ->whereNotNull('payment_id')
+                    ->get();
+
+                $paymentIds = $lines->pluck('payment_id')->unique()->values();
+                $rootPayments = $paymentIds->isEmpty()
+                    ? collect()
+                    : Payment::whereIn('id', $paymentIds)
+                        ->whereNull('payment_id')
+                        ->lockForUpdate()
+                        ->get();
+
+                foreach ($rootPayments as $payment) {
+                    if ($this->ledger->paidAmount($payment) > 0) {
+                        throw ValidationException::withMessages([
+                            'expense' => 'A paid expense is immutable; use a payment adjustment or reversal.',
+                        ]);
+                    }
+                    if ((int) $payment->statut === PaymentLedgerService::STATUS_CANCELLED) {
+                        throw ValidationException::withMessages([
+                            'expense' => 'A cancelled expense cannot be modified.',
+                        ]);
+                    }
+                }
+
+                $expense->update(array_filter([
+                    'amount' => $item['amount'] ?? null,
+                    'date' => $item['date'] ?? null,
+                    'description' => $item['description'] ?? null,
+                    'expense_type_id' => $item['expense_type_id'] ?? null,
+                    'statut' => $item['statut'] ?? null,
+                ], static fn ($value) => $value !== null));
+
+                foreach ($rootPayments as $payment) {
+                    $payment->update([
+                        'date_debut' => $expense->date,
+                        'date_end' => $expense->date,
+                        'description' => $expense->description ?: "Expense {$expense->code}",
+                        'event_type' => 'updated',
+                    ]);
+
+                    Paymentable::where('payment_id', $payment->id)
+                        ->where('paymentable_type', Expense::class)
+                        ->where('paymentable_id', $expense->id)
+                        ->update([
+                            'amount' => $expense->amount,
+                            'commission' => $expense->amount,
+                            'line_type' => 'expense',
+                        ]);
+
+                    $this->ledger->appendAudit($payment, 'updated', "Updated from expense {$expense->code} (amount: {$expense->amount}).");
+                }
+
+                return $expense->fresh();
+            });
+
+            return response()->json(['statut' => 1, 'data' => $this->format($expense)]);
         } catch (ValidationException $exception) {
             return response()->json(['statut' => 0, 'data' => $exception->errors()], 422);
         }
     }
 
-    public function destroy($id)
+    public function destroy(Request $request, $id)
     {
+        $validated = $request->validate([
+            'reason' => 'nullable|string|max:255',
+        ]);
+        $reason = isset($validated['reason']) ? trim($validated['reason']) : null;
+        if ($reason === '') {
+            $reason = null;
+        }
+
         try {
-            $expense = DB::transaction(function () use ($id) {
+            $expense = DB::transaction(function () use ($id, $reason) {
                 $expense = $this->findExpense($id);
                 $posted = Transaction::where('transaction_type', Expense::class)
                     ->where('transaction_id', $expense->id)
@@ -336,11 +384,17 @@ class ExpenseController extends Controller
                             'statut' => PaymentLedgerService::STATUS_CANCELLED,
                             'event_type' => 'cancelled',
                         ]);
-                        $this->ledger->appendAudit($payment, 'cancelled', "Cancelled because expense {$expense->code} was deleted.");
+                        $auditMessage = $reason !== null
+                            ? "Cancelled because expense {$expense->code} was deleted. Reason: {$reason}"
+                            : "Cancelled because expense {$expense->code} was deleted.";
+                        $this->ledger->appendAudit($payment, 'cancelled', $auditMessage);
                     }
                 }
 
-                $expense->update(['statut' => 0]);
+                $expense->update([
+                    'statut' => 0,
+                    'void_reason' => $reason,
+                ]);
                 $expense->delete();
 
                 return $expense;
@@ -350,6 +404,60 @@ class ExpenseController extends Controller
         } catch (ValidationException $exception) {
             return response()->json(['statut' => 0, 'data' => $exception->errors()], 422);
         }
+    }
+
+    public function uploadReceipt(Request $request, $id)
+    {
+        try {
+            $expense = $this->findExpense($id);
+        } catch (ValidationException $exception) {
+            return response()->json(['statut' => 0, 'data' => $exception->errors()], 404);
+        }
+
+        $request->validate([
+            'file' => 'required|file|mimes:pdf,jpg,jpeg,png,webp|max:10240',
+        ]);
+
+        if ($expense->receipt_path && Storage::disk('local')->exists($expense->receipt_path)) {
+            Storage::disk('local')->delete($expense->receipt_path);
+        }
+
+        $path = $request->file('file')->store('expenses/receipts/' . $this->ledger->accountId(), 'local');
+        $expense->receipt_path = $path;
+        $expense->save();
+
+        return response()->json([
+            'statut' => 1,
+            'data' => [
+                'receipt_path' => $path,
+                'has_receipt' => true,
+            ],
+        ]);
+    }
+
+    public function downloadReceipt($id)
+    {
+        try {
+            $expense = $this->findExpense($id);
+        } catch (ValidationException $exception) {
+            return response()->json(['statut' => 0, 'data' => $exception->errors()], 404);
+        }
+
+        if (!$expense->receipt_path || !Storage::disk('local')->exists($expense->receipt_path)) {
+            return response()->json([
+                'statut' => 0,
+                'message' => 'No receipt attached to this expense.',
+            ], 404);
+        }
+
+        $ext = pathinfo($expense->receipt_path, PATHINFO_EXTENSION) ?: 'bin';
+        $filename = 'Receipt-' . ($expense->code ?: $expense->id) . '.' . $ext;
+        $mime = Storage::disk('local')->mimeType($expense->receipt_path) ?: 'application/octet-stream';
+
+        return Storage::disk('local')->response($expense->receipt_path, $filename, [
+            'Content-Type' => $mime,
+            'Content-Disposition' => 'inline; filename="' . $filename . '"',
+        ]);
     }
 
     protected function createOne(array $data): array
@@ -425,6 +533,9 @@ class ExpenseController extends Controller
             'date' => $expense->date,
             'amount' => (float) $expense->amount,
             'statut' => (int) $expense->statut,
+            'receipt_path' => $expense->receipt_path,
+            'has_receipt' => !empty($expense->receipt_path),
+            'void_reason' => $expense->void_reason,
             'expense_type' => $expense->expenseType?->only(['id', 'code', 'title']),
             'payment' => $payment ? $this->ledger->format($payment) : null,
         ];

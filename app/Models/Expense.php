@@ -13,6 +13,8 @@ class Expense extends Model
         'id',
         'code',
         'description',
+        'receipt_path',
+        'void_reason',
         'date',
         'amount',
         'account_user_id',

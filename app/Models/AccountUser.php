@@ -16,11 +16,15 @@ class AccountUser extends Model
         'code',
         'account_id',
         'user_id',
-        'statut'
+        'statut',
+        'hired_at',
+        'terminated_at',
     ];
     protected $casts = [
         'statut' => 'integer',
         'access_version' => 'integer',
+        'hired_at' => 'date',
+        'terminated_at' => 'date',
     ];
 
     public function deplacements()
