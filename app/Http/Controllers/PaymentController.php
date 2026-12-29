@@ -2,6 +2,8 @@
 
 namespace App\Http\Controllers;
 
+use App\Services\NavBadgeService;
+
 use App\Models\AccountCarrier;
 use App\Models\AccountUser;
 use App\Models\Carrier;
@@ -183,6 +185,7 @@ class PaymentController extends Controller
         try {
             $payments = DB::transaction(fn () => collect($items)->map(fn (array $item) => $this->createOne($item))->values());
 
+            NavBadgeService::forget($this->ledger->accountId(), 'pending_payments');
             return response()->json(['statut' => 1, 'data' => $payments]);
         } catch (ValidationException $exception) {
             return response()->json(['statut' => 0, 'data' => $exception->errors()], 422);
@@ -251,6 +254,7 @@ class PaymentController extends Controller
                 $updated = $this->ledger->settle($updated, $this->settlementData($item));
             }
 
+            NavBadgeService::forget($this->ledger->accountId(), 'pending_payments');
             return response()->json(['statut' => 1, 'data' => [$this->ledger->format($updated)]]);
         } catch (ValidationException $exception) {
             return response()->json(['statut' => 0, 'data' => $exception->errors()], 422);
@@ -261,6 +265,7 @@ class PaymentController extends Controller
     {
         try {
             $payment = $this->ledger->calculate($this->ledger->findDocument($id));
+            NavBadgeService::forget($this->ledger->accountId(), 'pending_payments');
             return response()->json(['statut' => 1, 'data' => $this->ledger->format($payment)]);
         } catch (ValidationException $exception) {
             return response()->json(['statut' => 0, 'data' => $exception->errors()], 422);
@@ -271,6 +276,7 @@ class PaymentController extends Controller
     {
         try {
             $payment = $this->ledger->approve($this->ledger->findDocument($id));
+            NavBadgeService::forget($this->ledger->accountId(), 'pending_payments');
             return response()->json(['statut' => 1, 'data' => $this->ledger->format($payment)]);
         } catch (ValidationException $exception) {
             return response()->json(['statut' => 0, 'data' => $exception->errors()], 422);
@@ -281,6 +287,7 @@ class PaymentController extends Controller
     {
         try {
             $payment = $this->ledger->settle($this->ledger->findDocument($id), $request->all());
+            NavBadgeService::forget($this->ledger->accountId(), 'pending_payments');
             return response()->json(['statut' => 1, 'data' => $this->ledger->format($payment)]);
         } catch (ValidationException $exception) {
             return response()->json(['statut' => 0, 'data' => $exception->errors()], 422);
@@ -291,6 +298,7 @@ class PaymentController extends Controller
     {
         try {
             $payment = $this->ledger->reverse($this->ledger->findDocument($id), $request->all());
+            NavBadgeService::forget($this->ledger->accountId(), 'pending_payments');
             return response()->json(['statut' => 1, 'data' => $this->ledger->format($payment)]);
         } catch (ValidationException $exception) {
             return response()->json(['statut' => 0, 'data' => $exception->errors()], 422);
@@ -518,6 +526,7 @@ class PaymentController extends Controller
             $payment->update(['statut' => PaymentLedgerService::STATUS_CANCELLED, 'event_type' => 'cancelled']);
             $this->ledger->appendAudit($payment, 'cancelled', 'Payment document cancelled.');
 
+            NavBadgeService::forget($this->ledger->accountId(), 'pending_payments');
             return response()->json(['statut' => 1, 'data' => $this->ledger->format($payment)]);
         } catch (ValidationException $exception) {
             return response()->json(['statut' => 0, 'data' => $exception->errors()], 422);

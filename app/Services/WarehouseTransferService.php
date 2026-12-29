@@ -992,6 +992,7 @@ class WarehouseTransferService
             'dispatched_at' => now(),
             'dispatched_by' => (int) $actor->id,
         ]);
+        NavBadgeService::forget($accountId, 'in_transit_transfers', 'low_stock_alerts');
     }
 
     public function receive(int $id, int $accountId, AccountUser $actor, array $payload = []): array
@@ -1167,6 +1168,7 @@ class WarehouseTransferService
             'discrepancy_mouvement_id' => $discrepancyMouvementId,
         ]);
 
+        NavBadgeService::forget($accountId, 'in_transit_transfers', 'low_stock_alerts');
         // Fire back-in-stock hook ONLY for usable units received into normal rayon
         $uniqueUsable = array_values(array_unique($usableReceivedPvaIds));
         if ($uniqueUsable !== []) {
@@ -1195,6 +1197,7 @@ class WarehouseTransferService
                     'cancelled_by' => (int) $actor->id,
                 ]);
 
+                NavBadgeService::forget($accountId, 'in_transit_transfers', 'low_stock_alerts');
                 return $this->formatTransferDetail($transfer->fresh(), $accountId);
             }
 
@@ -1347,6 +1350,7 @@ class WarehouseTransferService
                 'cancelled_by' => (int) $actor->id,
             ]);
 
+            NavBadgeService::forget($accountId, 'in_transit_transfers', 'low_stock_alerts');
             return $this->formatTransferDetail($transfer->fresh(), $accountId);
         });
     }
@@ -1362,6 +1366,7 @@ class WarehouseTransferService
             }
 
             MouvementPva::where('mouvement_id', $transfer->id)->delete();
+            NavBadgeService::forget($accountId, 'in_transit_transfers', 'low_stock_alerts');
             $transfer->delete();
 
             return ['id' => (int) $transfer->id, 'deleted' => true];

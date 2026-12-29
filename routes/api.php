@@ -429,6 +429,7 @@ Route::get('orders/{id}/swap-candidates', [OrderController::class, 'swapCandidat
     Route::resource('customer', CustomerController::class);
     Route::resource('brand_source', SourceController::class);
     Route::resource('delivery_men', DeliveryMenController::class);
+    Route::get('overviews/nav-badges', [OverviewController::class, 'navBadges']);
     Route::get('overviews/sales', [OverviewController::class, 'sales']);
     Route::get('overviews/logistics', [OverviewController::class, 'logistics']);
     Route::get('overviews/logistics/exceptions', [OverviewController::class, 'logisticsExceptions']);

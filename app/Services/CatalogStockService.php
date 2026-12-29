@@ -356,6 +356,7 @@ class CatalogStockService
                 });
             }
 
+            NavBadgeService::forget($accountId, 'low_stock_alerts');
             return ['old' => $oldQuantity, 'new' => $newQuantity, 'mouvement_id' => $mouvementId];
         });
     }

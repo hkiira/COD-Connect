@@ -25,6 +25,11 @@ class OverviewController extends Controller
     //endregion
 
     //region API Methods
+    public function navBadges(\App\Services\NavBadgeService $badges)
+    {
+        return response()->json(['status' => 'success', 'data' => (object) $badges->counts(getAccountUser())]);
+    }
+
     public function sales(Request $request)
     {
         return $this->buildResponse($request, 'sales', function ($dates, $accountId) {

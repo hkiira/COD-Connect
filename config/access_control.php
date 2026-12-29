@@ -310,6 +310,7 @@ return [
         'overviews/logistics/exceptions/export' => ['GET' => 'reports.view'],
         'overviews/logistics/billing/orders' => ['GET' => 'reports.view'],
         'overviews/logistics/billing/dispute-export' => ['GET' => 'reports.view'],
+        'overviews/nav-badges' => ['GET' => 'workspace.view'],
         'overviews*' => ['GET' => 'reports.view', '*' => 'reports.view'],
         'catalog-tools/inventory-settings' => [
             'GET' => ['catalog.view', 'inventory.view', 'settings.manage'],

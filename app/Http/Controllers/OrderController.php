@@ -2,6 +2,8 @@
 
 namespace App\Http\Controllers;
 
+use App\Services\NavBadgeService;
+
 use Barryvdh\DomPDF\Facade\Pdf as PDF;
 use SimpleSoftwareIO\QrCode\Facades\QrCode;
 use App\Models\Customer;
@@ -1290,6 +1292,7 @@ class OrderController extends Controller
             });
 
             // Return success payload with all created order ids.
+            NavBadgeService::forget((int) $accountId, 'pending_confirmation', 'low_stock_alerts');
             return response()->json([
                 'statut' => 1,
                 'data' => $orderIds,
@@ -2189,6 +2192,7 @@ class OrderController extends Controller
 
         if ($local == 1 || $local == 2)
             return $orders;
+        NavBadgeService::forget((int) getAccountUser()->account_id, 'pending_confirmation', 'low_stock_alerts');
         return response()->json([
             'statut' => 1,
             'data' => $orders,
@@ -2221,6 +2225,7 @@ class OrderController extends Controller
             $order->delete();
         });
 
+        NavBadgeService::forget((int) getAccountUser()->account_id, 'pending_confirmation', 'low_stock_alerts');
         return response()->json([
             'statut' => 1,
             'data' => $order,
@@ -2504,6 +2509,7 @@ class OrderController extends Controller
                 external: false,
             );
 
+            NavBadgeService::forget((int) getAccountUser()->account_id, 'pending_confirmation', 'low_stock_alerts');
             return response()->json([
                 'statut' => 1,
                 'data' => $result,
@@ -2727,6 +2733,7 @@ class OrderController extends Controller
                 $response['afra_sync'][$swapped->id]['update'] = app(AfraShippingService::class)->update($swapped, getAccountUser()->id);
             }
 
+            NavBadgeService::forget((int) getAccountUser()->account_id, 'pending_confirmation', 'low_stock_alerts');
             return response()->json($response);
 
         } catch (\Throwable $e) {
@@ -3201,6 +3208,7 @@ class OrderController extends Controller
             }
         }
 
+        NavBadgeService::forget((int) getAccountUser()->account_id, 'pending_confirmation', 'low_stock_alerts');
         return response()->json([
             'statut' => 1,
             'data' => [

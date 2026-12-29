@@ -2,6 +2,8 @@
 
 namespace App\Http\Controllers;
 
+use App\Services\NavBadgeService;
+
 use App\Http\Controllers\DefaultCodeController;
 use App\Models\{AccountCarrier, AccountCompensation, AccountUser, Carrier, Compensation, Compensationable, CompensationGoal, ComparisonOperator, Expense, ExpenseType, Payment, Paymentable, PaymentMethod, Supplier, Transaction};
 use App\Services\OperationsOverviewService;
@@ -577,6 +579,7 @@ class PaymentWorkspaceController extends Controller
                 );
             }
 
+            NavBadgeService::forget($this->ledger->accountId(), 'pending_payments');
             return response()->json([
                 'statut' => 1,
                 'data' => $this->ledger->format($payment->fresh()),
@@ -644,6 +647,7 @@ class PaymentWorkspaceController extends Controller
                 $payment = $this->ledger->calculate($payment->fresh());
                 $results[] = $this->ledger->format($payment);
             }
+            NavBadgeService::forget($this->ledger->accountId(), 'pending_payments');
             return response()->json(['statut' => 1, 'data' => $results]);
         });
     }
@@ -666,6 +670,7 @@ class PaymentWorkspaceController extends Controller
                 ]);
                 $result[] = $this->ledger->format($payment);
             }
+            NavBadgeService::forget($this->ledger->accountId(), 'pending_payments');
             return response()->json(['statut' => 1, 'data' => $result]);
         });
     }
@@ -678,6 +683,7 @@ class PaymentWorkspaceController extends Controller
             $this->ledger->addLine($payment, $data);
             $payment = $this->ledger->calculate($payment->fresh());
             $this->ledger->appendAudit($payment, 'updated', 'Ligne ' . $data['line_type'] . ' ajoutée : ' . $data['line_amount']);
+            NavBadgeService::forget($this->ledger->accountId(), 'pending_payments');
             return response()->json(['statut' => 1, 'data' => $this->ledger->format($payment)]);
         });
     }

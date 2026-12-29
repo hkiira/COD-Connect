@@ -958,6 +958,7 @@ class CycleCountService
                 });
             }
 
+            NavBadgeService::forget($accountId, 'low_stock_alerts');
             return $this->show((int) $session->id, $accountId);
         });
     }

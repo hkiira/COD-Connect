@@ -149,6 +149,7 @@ class SupplierProcurementService
                 Mouvement::whereIn('id', $existingMovementIds)->update(['statut' => 0]);
                 MouvementPva::whereIn('mouvement_id', $existingMovementIds)->delete();
             }
+            NavBadgeService::forget($accountId, 'low_stock_alerts');
             return [];
         }
 
@@ -355,6 +356,7 @@ class SupplierProcurementService
             });
         }
 
+        NavBadgeService::forget($accountId, 'low_stock_alerts');
         return $activatedDraftProducts;
     }
 
